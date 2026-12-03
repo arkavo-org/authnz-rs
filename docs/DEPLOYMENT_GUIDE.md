@@ -532,6 +532,27 @@ sudo chmod 640 /etc/letsencrypt/live/identity.arkavo.net/privkey.pem
 sudo chown root:authnz /etc/letsencrypt/live/identity.arkavo.net/privkey.pem
 ```
 
+### macOS: run as a service user
+
+macOS lets an unprivileged process bind a port below 1024 on all addresses, but
+not on one specific address. When `BIND_ADDRESS` names one, start the server
+through `authnz-launch` from a LaunchDaemon:
+
+```
+authnz-launch <user> <address:port> <start script>
+```
+
+It runs as root only to open the TCP and UDP sockets. It then switches to
+`<user>` for good and becomes the start script, which must `exec` the server.
+`BIND_ADDRESS` and `PORT` must match `<address:port>`, or startup fails.
+
+Set `KeepAlive` in the LaunchDaemon: if the address is not up yet, the launcher
+exits and launchd starts it again. Don't use launchd's own `Sockets` key. It
+never retries a failed bind, and hands over an unbound socket instead.
+
+Keep the launcher, the start script and the server binary owned by root and
+writable only by root.
+
 ## Application Deployment
 
 ### Build and Deploy the Application

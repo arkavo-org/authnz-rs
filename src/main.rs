@@ -79,6 +79,7 @@ mod game;
 mod google_signin;
 mod guardian;
 mod identity;
+mod listeners;
 mod market;
 mod oidc;
 mod owner_kas;
@@ -103,6 +104,7 @@ mod webvh;
 #[cfg(feature = "http3")]
 async fn run_h3_server(
     addr: &str,
+    inherited: Option<std::net::UdpSocket>,
     app: Router,
     cert_path: &str,
     key_path: &str,
@@ -111,7 +113,11 @@ async fn run_h3_server(
     let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(key_path)?;
 
-    serve_h3(std::net::UdpSocket::bind(addr)?, app, certs, key).await
+    let socket = match inherited {
+        Some(socket) => socket,
+        None => std::net::UdpSocket::bind(addr)?,
+    };
+    serve_h3(socket, app, certs, key).await
 }
 
 /// Serve HTTP/3 on `socket` until the endpoint closes.
@@ -1130,6 +1136,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr = format!("{}:{}", settings.bind_address, settings.port);
+    let (inherited_tcp, inherited_udp) = match listeners::inherited(&addr)? {
+        Some(sockets) => (Some(sockets.tcp), Some(sockets.udp)),
+        None => (None, None),
+    };
+    #[cfg(not(feature = "http3"))]
+    drop(inherited_udp);
     println!("Listening on: {} (HTTP/1.1, HTTP/2, HTTP/3)", addr);
 
     if let Some(tls_acceptor) = tls_acceptor {
@@ -1145,7 +1157,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let log_addr = h3_addr.clone();
             tokio::spawn(async move {
-                if let Err(e) = run_h3_server(&h3_addr, h3_app, &h3_cert_path, &h3_key_path).await {
+                if let Err(e) =
+                    run_h3_server(&h3_addr, inherited_udp, h3_app, &h3_cert_path, &h3_key_path)
+                        .await
+                {
                     eprintln!("HTTP/3 server error: {}", e);
                 }
             });
@@ -1158,15 +1173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // HTTP/2 server on TCP
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| format!("Failed to bind to {}: {}", addr, e))?;
+        let listener = tcp_listener(inherited_tcp, &addr).await?;
         serve_tcp(listener, app, Some(tls_acceptor), tcp_limits()).await;
     } else {
         // HTTP mode without TLS
-        let listener = tokio::net::TcpListener::bind(&addr)
-            .await
-            .map_err(|e| format!("Failed to bind to {}: {}", addr, e))?;
+        let listener = tcp_listener(inherited_tcp, &addr).await?;
         serve_tcp(listener, app, None, tcp_limits()).await;
     }
 
@@ -1198,6 +1209,18 @@ fn connection_builder() -> hyper_util::server::conn::auto::Builder<hyper_util::r
         .keep_alive_interval(Some(std::time::Duration::from_secs(30)))
         .keep_alive_timeout(std::time::Duration::from_secs(20));
     builder
+}
+
+/// The inherited TCP listener, or a new one on `addr`.
+async fn tcp_listener(
+    inherited: Option<std::net::TcpListener>,
+    addr: &str,
+) -> Result<tokio::net::TcpListener, String> {
+    match inherited {
+        Some(listener) => tokio::net::TcpListener::from_std(listener),
+        None => tokio::net::TcpListener::bind(addr).await,
+    }
+    .map_err(|e| format!("Failed to bind to {}: {}", addr, e))
 }
 
 /// The TCP connection limits, sized to the open-file limit (edge.rs).
