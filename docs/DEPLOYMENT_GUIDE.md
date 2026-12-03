@@ -543,7 +543,8 @@ authnz-launch <user> <address:port> <start script>
 ```
 
 It runs as root only to open the TCP and UDP sockets. It then switches to
-`<user>` for good and becomes the start script, which must `exec` the server.
+`<user>` for good, with that user's groups, and becomes the start script, which
+must `exec` the server.
 `BIND_ADDRESS` and `PORT` must match `<address:port>`, or startup fails.
 
 Set `KeepAlive` in the LaunchDaemon: if the address is not up yet, the launcher

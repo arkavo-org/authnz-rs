@@ -41,16 +41,43 @@ fn launch(user: &str, addr: &str, program: &str, args: &[String]) -> Result<()> 
     let udp = UdpSocket::bind(addr).map_err(|e| bind_error("UDP", e))?;
     pass_on(tcp.into_raw_fd(), udp.into_raw_fd())?;
 
-    // With `uid` set, std also clears root's supplementary groups.
+    become_user(user, uid, gid)?;
     Err(Command::new(program)
         .args(args)
         .env("LISTEN_FDS", "2")
         .env("USER", user)
         .env("LOGNAME", user)
         .env("HOME", "/var/empty")
-        .gid(gid)
-        .uid(uid)
         .exec())
+}
+
+/// Switches from root to `user` for good, with that user's own groups.
+///
+/// Not `Command::uid`: std clears the group list after setting the group, and
+/// on macOS the first entry of that list is the effective group.
+fn become_user(user: &str, uid: u32, gid: u32) -> Result<()> {
+    let name = CString::new(user)?;
+    // SAFETY: plain calls on this single-threaded process; `name` is a valid
+    // C string.
+    unsafe {
+        if libc::geteuid() == 0 {
+            if libc::initgroups(name.as_ptr(), gid as _) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+            {
+                return Err(Error::last_os_error());
+            }
+            if libc::setuid(0) == 0 {
+                return Err(Error::other("root could be regained"));
+            }
+        }
+        if (libc::getuid(), libc::geteuid()) != (uid, uid)
+            || (libc::getgid(), libc::getegid()) != (gid, gid)
+        {
+            return Err(Error::other(format!("not running as {user}")));
+        }
+    }
+    Ok(())
 }
 
 /// Puts the sockets on descriptors 3 and 4 and keeps them open across `exec`.

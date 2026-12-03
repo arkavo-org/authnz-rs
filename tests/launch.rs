@@ -59,3 +59,17 @@ fn root_is_refused() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to run as root"));
 }
+
+/// Needs root: `sudo -E cargo test --test launch -- --ignored`.
+#[test]
+#[ignore = "needs root"]
+fn root_is_given_up() {
+    let out = Command::new(env!("CARGO_BIN_EXE_authnz-launch"))
+        .args(["nobody", "127.0.0.1:0", "/usr/bin/id"])
+        .output()
+        .unwrap();
+    let ids = String::from_utf8(out.stdout).unwrap();
+    assert!(ids.contains("(nobody)"), "{ids}");
+    assert!(!ids.contains("euid=") && !ids.contains("egid="), "{ids}");
+    assert!(!ids.contains("(root)") && !ids.contains("(wheel)"), "{ids}");
+}
