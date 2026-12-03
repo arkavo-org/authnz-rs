@@ -60,7 +60,8 @@ fn root_is_refused() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to run as root"));
 }
 
-/// Needs root: `sudo -E cargo test --test launch -- --ignored`.
+/// Needs root. Build it with `cargo test --test launch --no-run`, then run the
+/// binary that names as `sudo <binary> --ignored`, so cargo never runs as root.
 #[test]
 #[ignore = "needs root"]
 fn root_is_given_up() {
