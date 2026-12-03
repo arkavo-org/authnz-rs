@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -36,13 +36,13 @@ struct Device(SigningKey);
 
 impl Device {
     fn new() -> Self {
-        Self(SigningKey::random(&mut OsRng))
+        Self(SigningKey::generate())
     }
 
     fn public_key(&self) -> Vec<u8> {
         self.0
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec()
     }

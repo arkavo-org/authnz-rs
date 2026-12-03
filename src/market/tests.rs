@@ -29,16 +29,17 @@ const AUDIENCE: &str = "https://identity.example";
 const ISSUER: &str = "https://market.example";
 
 fn key() -> SigningKey {
-    SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+    use p256::elliptic_curve::Generate;
+    SigningKey::generate()
 }
 
 fn kid_of(key: &SigningKey) -> String {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     thumbprint(point.x().unwrap(), point.y().unwrap())
 }
 
 fn jwk_of(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -421,11 +422,12 @@ fn a_high_s_signature_verifies() {
     let (input, sig_b64) = signed.rsplit_once('.').unwrap();
     let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(sig_b64).unwrap()).unwrap();
     // p256 does not normalise S when it signs: start from the low one.
-    let low = sig.normalize_s().unwrap_or(sig);
+    let low = sig.normalize_s();
     let (r, s) = low.split_scalars();
     let high = Signature::from_scalars(r, -*s).unwrap();
-    assert!(
-        high.normalize_s().is_some(),
+    assert_ne!(
+        high.normalize_s(),
+        high,
         "the negated S is the high one"
     );
     for sig in [low, high] {
@@ -481,10 +483,8 @@ fn claims_signed_the_way_the_market_signs_verify_high_s_and_low_s() {
     let (mut high, mut low) = (None, None);
     for _ in 0..200 {
         let sig = pair.sign(&rng, input.as_bytes()).unwrap();
-        let is_high = Signature::from_slice(sig.as_ref())
-            .unwrap()
-            .normalize_s()
-            .is_some();
+        let parsed = Signature::from_slice(sig.as_ref()).unwrap();
+        let is_high = parsed.normalize_s() != parsed;
         let claim = format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
         if is_high {
             high.get_or_insert(claim);

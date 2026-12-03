@@ -1036,7 +1036,7 @@ mod tests {
     use axum::http::header::LOCATION;
     use jsonwebtoken::jwk::{CommonParameters, EllipticCurveKeyParameters, EllipticCurveKeyType};
     use jsonwebtoken::{EncodingKey, Header};
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::pkcs8::EncodePrivateKey;
 
     fn test_redis() -> fred::clients::RedisClient {
@@ -1073,7 +1073,7 @@ mod tests {
         let secret = p256::SecretKey::from_slice(&raw).unwrap();
         let der = secret.to_pkcs8_der().unwrap();
         let encoding_key = EncodingKey::from_ec_der(der.as_bytes());
-        let point = secret.public_key().to_encoded_point(false);
+        let point = secret.public_key().to_sec1_point(false);
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let jwk = Jwk {
             common: CommonParameters {

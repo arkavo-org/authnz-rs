@@ -332,7 +332,7 @@ impl MarketConfig {
 
     #[cfg(test)]
     pub(crate) fn for_tests(issuer: &str, audience: &str, key: &p256::ecdsa::SigningKey) -> Self {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let kid = thumbprint(point.x().unwrap(), point.y().unwrap());
         Self {
             issuer: issuer.to_string(),

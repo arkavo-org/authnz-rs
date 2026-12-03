@@ -291,14 +291,14 @@ pub(crate) fn parse_cnf(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"owner-kas-test-kid";
     const ROUTE: &str = "01JC0000000000000000000000";
 
     fn request_key() -> ([u8; 32], [u8; 32], String) {
-        let sk = SigningKey::random(&mut OsRng);
-        let point = sk.verifying_key().to_encoded_point(false);
+        let sk = SigningKey::generate();
+        let point = sk.verifying_key().to_sec1_point(false);
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(point.as_bytes());
         (
             (*point.x().unwrap()).into(),
@@ -323,7 +323,7 @@ mod tests {
     }
 
     fn signer() -> (SigningKey, crate::keys::KeySet) {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let set = crate::keys::KeySet::new(*sk.verifying_key(), KID.to_vec());
         (sk, set)
     }

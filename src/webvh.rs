@@ -114,7 +114,7 @@ fn p256_xy_to_compressed(x: &[u8], y: &[u8]) -> Result<[u8; 33], WebvhError> {
     sec1.extend_from_slice(y);
     let vk = VerifyingKey::from_sec1_bytes(&sec1)
         .map_err(|e| WebvhError::KeyFormat(format!("invalid P-256 point: {e}")))?;
-    let compressed = vk.to_encoded_point(true);
+    let compressed = vk.to_sec1_point(true);
     let bytes = compressed.as_bytes();
     if bytes.len() != 33 {
         return Err(WebvhError::KeyFormat("compression failed".into()));

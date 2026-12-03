@@ -19,7 +19,7 @@ use p256::{NistP256, SecretKey};
 #[cfg(feature = "http3")]
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::ServerConfig;
-use rustls_pemfile::{certs, private_key};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::sync::RwLock;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
@@ -108,17 +108,8 @@ async fn run_h3_server(
     key_path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Load certificates for QUIC
-    let certs = {
-        let cert_file = File::open(cert_path)?;
-        let mut cert_reader = std::io::BufReader::new(cert_file);
-        certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?
-    };
-
-    let key = {
-        let key_file = File::open(key_path)?;
-        let mut key_reader = std::io::BufReader::new(key_file);
-        private_key(&mut key_reader)?.ok_or("No private key found")?
-    };
+    let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
 
     serve_h3(std::net::UdpSocket::bind(addr)?, app, certs, key).await
 }
@@ -581,24 +572,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Set up TLS if enabled
     let tls_acceptor = if settings.tls_enabled {
-        let certs = {
-            let cert_file = File::open(&settings.tls_cert_path).map_err(|e| {
-                format!("Failed to open cert file {}: {}", settings.tls_cert_path, e)
-            })?;
-            let mut cert_reader = std::io::BufReader::new(cert_file);
-            certs(&mut cert_reader)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to parse certificates: {}", e))?
-        };
+        let certs = CertificateDer::pem_file_iter(&settings.tls_cert_path)
+            .map_err(|e| format!("Failed to open cert file {}: {}", settings.tls_cert_path, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to parse certificates: {}", e))?;
 
-        let key = {
-            let key_file = File::open(&settings.tls_key_path)
-                .map_err(|e| format!("Failed to open key file {}: {}", settings.tls_key_path, e))?;
-            let mut key_reader = std::io::BufReader::new(key_file);
-            private_key(&mut key_reader)
-                .map_err(|e| format!("Failed to parse private key: {}", e))?
-                .ok_or_else(|| "No private key found in file".to_string())?
-        };
+        let key = PrivateKeyDer::from_pem_file(&settings.tls_key_path)
+            .map_err(|e| format!("Failed to load private key {}: {}", settings.tls_key_path, e))?;
 
         // ML-KEM-1024 first, then the X25519MLKEM768 hybrid (pq_tls).
         let mut server_config =
@@ -2393,8 +2373,7 @@ pub(crate) mod test_helpers {
         use p256::pkcs8::EncodePrivateKey;
 
         // Use a fixed [0x42u8; 32] scalar so test signatures are stable.
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[0x42u8; 32]).unwrap();
-        let secret = p256::SecretKey::new(scalar);
+        let secret = p256::SecretKey::from_slice(&[0x42u8; 32]).unwrap();
 
         // SigningKey for attestation envelope.
         let signing_key: ecdsa::SigningKey<p256::NistP256> = (&secret).into();
@@ -2412,7 +2391,7 @@ pub(crate) mod test_helpers {
 
         // CWT kid: RFC 7638 thumbprint (raw 32 bytes).
         let cwt_kid: Vec<u8> = {
-            let encoded = cwt_verifying_key.to_encoded_point(false);
+            let encoded = cwt_verifying_key.to_sec1_point(false);
             let x = encoded.x().unwrap();
             let y = encoded.y().unwrap();
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;

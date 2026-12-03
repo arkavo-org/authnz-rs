@@ -169,8 +169,8 @@ pub fn signature_verifies(x: &[u8; 32], y: &[u8; 32], message: &str, signature: 
     let Ok(signature) = Signature::from_slice(&bytes) else {
         return false;
     };
-    let point = p256::EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-    let Ok(key) = VerifyingKey::from_encoded_point(&point) else {
+    let point = p256::Sec1Point::from_affine_coordinates(x.into(), y.into(), false);
+    let Ok(key) = VerifyingKey::from_sec1_point(&point) else {
         return false;
     };
     key.verify(message.as_bytes(), &signature).is_ok()
@@ -361,7 +361,7 @@ fn parse_payload(bytes: &[u8]) -> Result<GameToken, CwtError> {
 mod tests {
     use super::*;
     use crate::owner_kas_token::{self, OwnerKasToken};
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"game-test-kid";
     const ISS: &str = "https://identity.example";
@@ -369,8 +369,8 @@ mod tests {
 
     /// A fresh device key: the signer and its coordinates.
     fn device_key() -> (SigningKey, [u8; 32], [u8; 32]) {
-        let sk = SigningKey::random(&mut OsRng);
-        let point = sk.verifying_key().to_encoded_point(false);
+        let sk = SigningKey::generate();
+        let point = sk.verifying_key().to_sec1_point(false);
         let (x, y) = ((*point.x().unwrap()).into(), (*point.y().unwrap()).into());
         (sk, x, y)
     }
@@ -393,7 +393,7 @@ mod tests {
     }
 
     fn signer() -> (SigningKey, crate::keys::KeySet) {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let set = crate::keys::KeySet::new(*sk.verifying_key(), KID.to_vec());
         (sk, set)
     }

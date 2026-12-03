@@ -445,7 +445,7 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer, signat
 
 /// Convert a P-256 VerifyingKey into a COSE_Key (RFC 9052 §7).
 pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset::CoseKey {
-    let encoded = vk.to_encoded_point(false);
+    let encoded = vk.to_sec1_point(false);
     let x = encoded
         .x()
         .expect("uncompressed P-256 point has x")
@@ -1433,10 +1433,10 @@ pub fn decode_from_header(s: &str) -> Result<Vec<u8>, CwtError> {
 mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
 
     fn test_keypair() -> (SigningKey, p256::ecdsa::VerifyingKey) {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let vk = *sk.verifying_key();
         (sk, vk)
     }
@@ -2288,7 +2288,7 @@ mod tests {
     fn cnf_from_app_attest_rejects_a_bare_sec1_point() {
         // A binding never stores one; accepting it would mean two formats.
         let (_sk, vk) = test_keypair();
-        let point = vk.to_encoded_point(false).as_bytes().to_vec();
+        let point = vk.to_sec1_point(false).as_bytes().to_vec();
         assert!(matches!(
             cnf_from_app_attest(&point, b"id"),
             Err(CwtError::Malformed)

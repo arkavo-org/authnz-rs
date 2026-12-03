@@ -45,7 +45,7 @@ pub fn load_cwt_keys(
 
 /// `kid` = RFC 7638 JWK thumbprint of `vk`, as the raw 32-byte SHA-256 hash.
 pub fn thumbprint_kid(vk: &p256::ecdsa::VerifyingKey) -> Result<Vec<u8>, String> {
-    let encoded = vk.to_encoded_point(false);
+    let encoded = vk.to_sec1_point(false);
     let x = encoded
         .x()
         .ok_or_else(|| "EC public key missing x coordinate".to_string())?;
@@ -135,8 +135,7 @@ mod tests {
     /// PEM blocks in source (GitGuardian flags a literal PEM private key
     /// even when it's test-only and derived from a trivially-fixed scalar).
     fn test_key_pems(scalar_byte: u8) -> (String, String) {
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[scalar_byte; 32]).unwrap();
-        let secret = p256::SecretKey::new(scalar);
+        let secret = p256::SecretKey::from_slice(&[scalar_byte; 32]).unwrap();
         let encoding_pem = secret
             .to_pkcs8_pem(LineEnding::LF)
             .expect("encode PKCS8 PEM")

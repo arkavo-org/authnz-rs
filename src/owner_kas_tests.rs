@@ -12,7 +12,7 @@ use axum::routing::post;
 use axum::{Extension, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -20,8 +20,8 @@ use tower::ServiceExt;
 const ROUTE: &str = "01JC5Z8Q4M7N2P3R6S9T0V1W2X";
 
 fn request_key() -> String {
-    let sk = p256::ecdsa::SigningKey::random(&mut OsRng);
-    URL_SAFE_NO_PAD.encode(sk.verifying_key().to_encoded_point(false).as_bytes())
+    let sk = p256::ecdsa::SigningKey::generate();
+    URL_SAFE_NO_PAD.encode(sk.verifying_key().to_sec1_point(false).as_bytes())
 }
 
 async fn post_token(
