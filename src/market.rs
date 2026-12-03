@@ -544,7 +544,7 @@ pub struct MarketSource {
 
 impl MarketSource {
     pub fn new(config: MarketConfig) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = crate::pq_tls::http_client_builder()
             .timeout(Duration::from_secs(MARKET_FETCH_DEADLINE_SECONDS))
             // A redirect is "any other status": the claim is served at one URL.
             .redirect(reqwest::redirect::Policy::none())

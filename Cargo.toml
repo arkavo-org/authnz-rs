@@ -51,7 +51,9 @@ aws-config = "1.8"
 aws-sdk-dynamodb = { version = "1.98", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-kms = { version = "1.98", default-features = false, features = ["default-https-client", "rt-tokio"] }
 bytes = "1.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# No-provider build: reqwest uses the aws-lc-rs default `main` installs (X25519MLKEM768
+# first), not its own ring provider, which offers no post-quantum group.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 url = "2.5"
 # Security-critical dependencies - versions locked for audit trail
 ciborium = "=0.2.2"      # CBOR parsing for attestation objects

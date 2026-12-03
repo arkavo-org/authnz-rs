@@ -29,6 +29,7 @@ fn did_key(sk: &SigningKey) -> String {
 #[ignore = "requires AUTHNZ_TEST_BASE_URL + DynamoDB Local"]
 async fn authorize_challenge_token_refresh_revoke() {
     let Some(base) = base() else { return };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::new();
     let human_cwt = std::env::var("AUTHNZ_TEST_HUMAN_CWT").expect("seeded human CWT");
     let service_cwt = std::env::var("AUTHNZ_TEST_SERVICE_CWT").expect("seeded service CWT");
@@ -317,6 +318,7 @@ async fn guardian_post(
 #[ignore = "requires AUTHNZ_TEST_BASE_URL + DynamoDB Local"]
 async fn quarantine_stops_issuance_and_only_a_guardian_re_appraises() {
     let Some(base) = base() else { return };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::new();
     let (a1, a2, guardian) = (random_agent(), random_agent(), random_agent());
     let did = did_key(&a1);

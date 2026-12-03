@@ -349,7 +349,7 @@ impl AppleTokens {
         endpoints: AppleEndpoints,
         timeout: Duration,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::pq_tls::http_client_builder()
             .user_agent(concat!("authnz-rs/", env!("CARGO_PKG_VERSION")))
             .timeout(timeout)
             // The forms carry the client secret and a code or refresh token:

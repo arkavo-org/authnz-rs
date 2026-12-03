@@ -87,6 +87,7 @@ mod passkeys;
 #[cfg(test)]
 mod passkeys_tests;
 mod patreon;
+mod pq_tls;
 mod publishing;
 #[cfg(test)]
 mod publishing_tests;
@@ -130,8 +131,9 @@ async fn serve_h3(
     certs: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Build rustls ServerConfig for QUIC
-    let mut server_config = ServerConfig::builder()
+    // Build rustls ServerConfig for QUIC: TLS 1.3, ML-KEM-1024 first (pq_tls).
+    let mut server_config = ServerConfig::builder_with_provider(Arc::new(pq_tls::server_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
@@ -545,12 +547,10 @@ fn parse_platform_audience(raw: Option<String>) -> Result<Option<String>, String
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
-    // rustls 0.23 is linked against both `aws-lc-rs` and `ring`, so it cannot
-    // auto-pick a crypto provider and `ServerConfig::builder()` panics unless
-    // a provider is installed first.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("failed to install rustls crypto provider");
+    // The process-wide rustls default serves outbound clients (reqwest is built
+    // without a provider of its own): aws-lc-rs, X25519MLKEM768 first. The
+    // listeners use `pq_tls::server_provider()`, ML-KEM-1024 first.
+    pq_tls::install_client_default();
 
     // Load configuration
     let settings = load_config()?;
@@ -600,10 +600,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or_else(|| "No private key found in file".to_string())?
         };
 
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("Failed to build TLS config: {}", e))?;
+        // ML-KEM-1024 first, then the X25519MLKEM768 hybrid (pq_tls).
+        let mut server_config =
+            ServerConfig::builder_with_provider(Arc::new(pq_tls::server_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("Failed to build TLS config: {}", e))?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("Failed to build TLS config: {}", e))?;
 
         server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 

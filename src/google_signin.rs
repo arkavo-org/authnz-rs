@@ -535,7 +535,7 @@ impl GoogleSignin {
         redis: fred::clients::RedisClient,
         timeout: std::time::Duration,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::pq_tls::http_client_builder()
             .timeout(timeout)
             .build()
             // TLS backend failing to initialize is a fatal startup condition.
