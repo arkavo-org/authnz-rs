@@ -349,7 +349,7 @@ impl AppleTokens {
         endpoints: AppleEndpoints,
         timeout: Duration,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::pq_tls::http_client_builder()
             .user_agent(concat!("authnz-rs/", env!("CARGO_PKG_VERSION")))
             .timeout(timeout)
             // The forms carry the client secret and a code or refresh token:
@@ -579,7 +579,7 @@ pub(crate) mod test_support {
         Jwk,
     };
     use jsonwebtoken::{DecodingKey, Validation};
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::pkcs8::EncodePrivateKey;
 
     pub(crate) const TEAM_ID: &str = "TEAM123456";
@@ -599,7 +599,7 @@ pub(crate) mod test_support {
             &pem::Pem::new("PRIVATE KEY", der.as_bytes().to_vec()),
             pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
         );
-        let point = secret.public_key().to_encoded_point(false);
+        let point = secret.public_key().to_sec1_point(false);
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let jwk = Jwk {
             common: CommonParameters {

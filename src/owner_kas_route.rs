@@ -267,7 +267,7 @@ pub fn verify_assertion(
 mod tests {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer};
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
 
     const RP: &str = "identity.arkavo.net";
     const ORIGIN: &str = "https://identity.arkavo.net";
@@ -275,9 +275,9 @@ mod tests {
     const OWNER: &str = "0a1b2c3d-0000-4000-8000-000000000001";
 
     fn point() -> Vec<u8> {
-        SigningKey::random(&mut OsRng)
+        SigningKey::generate()
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec()
     }
@@ -333,7 +333,7 @@ mod tests {
     }
 
     fn coords(key: &SigningKey) -> ([u8; 32], [u8; 32]) {
-        let p = key.verifying_key().to_encoded_point(false);
+        let p = key.verifying_key().to_sec1_point(false);
         ((*p.x().unwrap()).into(), (*p.y().unwrap()).into())
     }
 
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn an_assertion_over_the_record_verifies() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = SigningKey::generate();
         let (x, y) = coords(&key);
         let record = encode(entries(1));
         let a = sign(&key, client_data(&record), FLAG_UP | FLAG_UV);
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn assertions_that_do_not_bind_the_record_are_refused() {
-        let key = SigningKey::random(&mut OsRng);
+        let key = SigningKey::generate();
         let (x, y) = coords(&key);
         let record = encode(entries(1));
         let other = encode(entries(2));
@@ -487,7 +487,7 @@ mod tests {
         bad(&sign(&key, client_data(&record), FLAG_UP), "flags");
         bad(&sign(&key, client_data(&record), FLAG_UV), "flags");
 
-        let wrong_key = SigningKey::random(&mut OsRng);
+        let wrong_key = SigningKey::generate();
         bad(
             &sign(&wrong_key, client_data(&record), FLAG_UP | FLAG_UV),
             "signature",

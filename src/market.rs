@@ -332,7 +332,7 @@ impl MarketConfig {
 
     #[cfg(test)]
     pub(crate) fn for_tests(issuer: &str, audience: &str, key: &p256::ecdsa::SigningKey) -> Self {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let kid = thumbprint(point.x().unwrap(), point.y().unwrap());
         Self {
             issuer: issuer.to_string(),
@@ -544,7 +544,7 @@ pub struct MarketSource {
 
 impl MarketSource {
     pub fn new(config: MarketConfig) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = crate::pq_tls::http_client_builder()
             .timeout(Duration::from_secs(MARKET_FETCH_DEADLINE_SECONDS))
             // A redirect is "any other status": the claim is served at one URL.
             .redirect(reqwest::redirect::Policy::none())

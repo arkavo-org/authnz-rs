@@ -13,7 +13,7 @@ use axum::routing::{delete, get, post, put};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::value::Value;
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -200,9 +200,9 @@ impl Owner {
     fn record(route: &str, owner: &str, seq: u64) -> Vec<u8> {
         let t = |s: &str| Value::Text(s.into());
         let point = || {
-            p256::ecdsa::SigningKey::random(&mut OsRng)
+            p256::ecdsa::SigningKey::generate()
                 .verifying_key()
-                .to_encoded_point(false)
+                .to_sec1_point(false)
                 .as_bytes()
                 .to_vec()
         };
@@ -283,9 +283,9 @@ impl Owner {
 
 fn cnf_key() -> String {
     URL_SAFE_NO_PAD.encode(
-        p256::ecdsa::SigningKey::random(&mut OsRng)
+        p256::ecdsa::SigningKey::generate()
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes(),
     )
 }

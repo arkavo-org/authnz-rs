@@ -19,7 +19,7 @@ use p256::{NistP256, SecretKey};
 #[cfg(feature = "http3")]
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::ServerConfig;
-use rustls_pemfile::{certs, private_key};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::sync::RwLock;
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
@@ -87,6 +87,7 @@ mod passkeys;
 #[cfg(test)]
 mod passkeys_tests;
 mod patreon;
+mod pq_tls;
 mod publishing;
 #[cfg(test)]
 mod publishing_tests;
@@ -107,17 +108,8 @@ async fn run_h3_server(
     key_path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Load certificates for QUIC
-    let certs = {
-        let cert_file = File::open(cert_path)?;
-        let mut cert_reader = std::io::BufReader::new(cert_file);
-        certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?
-    };
-
-    let key = {
-        let key_file = File::open(key_path)?;
-        let mut key_reader = std::io::BufReader::new(key_file);
-        private_key(&mut key_reader)?.ok_or("No private key found")?
-    };
+    let certs = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key_path)?;
 
     serve_h3(std::net::UdpSocket::bind(addr)?, app, certs, key).await
 }
@@ -130,8 +122,9 @@ async fn serve_h3(
     certs: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Build rustls ServerConfig for QUIC
-    let mut server_config = ServerConfig::builder()
+    // Build rustls ServerConfig for QUIC: TLS 1.3, ML-KEM-1024 first (pq_tls).
+    let mut server_config = ServerConfig::builder_with_provider(Arc::new(pq_tls::server_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
 
@@ -545,12 +538,10 @@ fn parse_platform_audience(raw: Option<String>) -> Result<Option<String>, String
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
 
-    // rustls 0.23 is linked against both `aws-lc-rs` and `ring`, so it cannot
-    // auto-pick a crypto provider and `ServerConfig::builder()` panics unless
-    // a provider is installed first.
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("failed to install rustls crypto provider");
+    // The process-wide rustls default serves outbound clients (reqwest is built
+    // without a provider of its own): aws-lc-rs, X25519MLKEM768 first. The
+    // listeners use `pq_tls::server_provider()`, ML-KEM-1024 first.
+    pq_tls::install_client_default();
 
     // Load configuration
     let settings = load_config()?;
@@ -581,29 +572,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Set up TLS if enabled
     let tls_acceptor = if settings.tls_enabled {
-        let certs = {
-            let cert_file = File::open(&settings.tls_cert_path).map_err(|e| {
-                format!("Failed to open cert file {}: {}", settings.tls_cert_path, e)
-            })?;
-            let mut cert_reader = std::io::BufReader::new(cert_file);
-            certs(&mut cert_reader)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to parse certificates: {}", e))?
-        };
+        let certs = CertificateDer::pem_file_iter(&settings.tls_cert_path)
+            .map_err(|e| format!("Failed to open cert file {}: {}", settings.tls_cert_path, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to parse certificates: {}", e))?;
 
-        let key = {
-            let key_file = File::open(&settings.tls_key_path)
-                .map_err(|e| format!("Failed to open key file {}: {}", settings.tls_key_path, e))?;
-            let mut key_reader = std::io::BufReader::new(key_file);
-            private_key(&mut key_reader)
-                .map_err(|e| format!("Failed to parse private key: {}", e))?
-                .ok_or_else(|| "No private key found in file".to_string())?
-        };
+        let key = PrivateKeyDer::from_pem_file(&settings.tls_key_path)
+            .map_err(|e| format!("Failed to load private key {}: {}", settings.tls_key_path, e))?;
 
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("Failed to build TLS config: {}", e))?;
+        // ML-KEM-1024 first, then the X25519MLKEM768 hybrid (pq_tls).
+        let mut server_config =
+            ServerConfig::builder_with_provider(Arc::new(pq_tls::server_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("Failed to build TLS config: {}", e))?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("Failed to build TLS config: {}", e))?;
 
         server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
@@ -2389,8 +2373,7 @@ pub(crate) mod test_helpers {
         use p256::pkcs8::EncodePrivateKey;
 
         // Use a fixed [0x42u8; 32] scalar so test signatures are stable.
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[0x42u8; 32]).unwrap();
-        let secret = p256::SecretKey::new(scalar);
+        let secret = p256::SecretKey::from_slice(&[0x42u8; 32]).unwrap();
 
         // SigningKey for attestation envelope.
         let signing_key: ecdsa::SigningKey<p256::NistP256> = (&secret).into();
@@ -2408,7 +2391,7 @@ pub(crate) mod test_helpers {
 
         // CWT kid: RFC 7638 thumbprint (raw 32 bytes).
         let cwt_kid: Vec<u8> = {
-            let encoded = cwt_verifying_key.to_encoded_point(false);
+            let encoded = cwt_verifying_key.to_sec1_point(false);
             let x = encoded.x().unwrap();
             let y = encoded.y().unwrap();
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;

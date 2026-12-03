@@ -35,7 +35,7 @@ use fred::interfaces::{ClientLike, KeysInterface};
 use jsonwebtoken::{Algorithm, Header, encode};
 use log::{debug, error, info, warn};
 use p256::PublicKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -602,7 +602,7 @@ where
 ///
 /// The `kid` is the SHA-256 thumbprint per RFC 7638, base64url-encoded.
 pub fn ec_public_key_to_jwk(pub_key: &PublicKey) -> Result<Jwk, String> {
-    let encoded = pub_key.to_encoded_point(false);
+    let encoded = pub_key.to_sec1_point(false);
     let x_bytes = encoded
         .x()
         .ok_or_else(|| "EC public key missing x coordinate".to_string())?;
@@ -2900,8 +2900,7 @@ pub(crate) mod tests {
 
     fn test_jwk() -> Jwk {
         // Deterministic test key derived from a fixed seed.
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[0x42u8; 32]).unwrap();
-        let secret = SecretKey::new(scalar);
+        let secret = SecretKey::from_slice(&[0x42u8; 32]).unwrap();
         let pub_key = secret.public_key();
         ec_public_key_to_jwk(&pub_key).unwrap()
     }
@@ -3555,8 +3554,7 @@ pub(crate) mod tests {
             std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
         }
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[0x42u8; 32]).unwrap();
-        let secret = SecretKey::new(scalar);
+        let secret = SecretKey::from_slice(&[0x42u8; 32]).unwrap();
         let der = secret.to_pkcs8_der().unwrap();
         let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
 
@@ -3564,7 +3562,7 @@ pub(crate) mod tests {
         let cwt_verifying_key = *cwt_signing_key.verifying_key();
         let cwt_kid: Vec<u8> = {
             use base64::Engine;
-            let encoded = cwt_verifying_key.to_encoded_point(false);
+            let encoded = cwt_verifying_key.to_sec1_point(false);
             let x = encoded.x().unwrap();
             let y = encoded.y().unwrap();
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -3811,8 +3809,7 @@ pub(crate) mod tests {
             // reachability to AWS.
             std::env::set_var("AWS_ENDPOINT_URL_DYNAMODB", "http://127.0.0.1:1");
         }
-        let scalar = p256::elliptic_curve::ScalarPrimitive::from_slice(&[0x42u8; 32]).unwrap();
-        let secret = SecretKey::new(scalar);
+        let secret = SecretKey::from_slice(&[0x42u8; 32]).unwrap();
         let der = secret.to_pkcs8_der().unwrap();
         let encoding_key = jsonwebtoken::EncodingKey::from_ec_der(der.as_bytes());
 
@@ -3820,7 +3817,7 @@ pub(crate) mod tests {
         let cwt_verifying_key = *cwt_signing_key.verifying_key();
         let cwt_kid: Vec<u8> = {
             use base64::Engine;
-            let encoded = cwt_verifying_key.to_encoded_point(false);
+            let encoded = cwt_verifying_key.to_sec1_point(false);
             let x = encoded.x().unwrap();
             let y = encoded.y().unwrap();
             let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;

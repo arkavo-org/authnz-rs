@@ -27,7 +27,8 @@ use std::time::Duration;
 const AUDIENCE: &str = "https://identity.example";
 
 fn key() -> SigningKey {
-    SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+    use p256::elliptic_curve::Generate;
+    SigningKey::generate()
 }
 
 /// A fresh token of the shape the market requires.
@@ -36,7 +37,7 @@ fn token_text() -> String {
 }
 
 fn kid_of(key: &SigningKey) -> String {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     crate::market::thumbprint(point.x().unwrap(), point.y().unwrap())
 }
 

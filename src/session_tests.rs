@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
@@ -35,13 +35,13 @@ struct Device {
 impl Device {
     fn new() -> Self {
         Self {
-            key: SigningKey::random(&mut OsRng),
+            key: SigningKey::generate(),
         }
     }
 
     /// The 65-byte X9.63 point, base64url.
     fn public_key(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.key.verifying_key().to_encoded_point(false).as_bytes())
+        URL_SAFE_NO_PAD.encode(self.key.verifying_key().to_sec1_point(false).as_bytes())
     }
 
     /// Raw r||s over `message`, base64url.
@@ -328,7 +328,7 @@ impl Harness {
             public_key: device
                 .key
                 .verifying_key()
-                .to_encoded_point(false)
+                .to_sec1_point(false)
                 .as_bytes()
                 .to_vec(),
             assertion_at,
@@ -523,7 +523,7 @@ async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
 
     let fresh = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 0);
     let compressed =
-        URL_SAFE_NO_PAD.encode(device.key.verifying_key().to_encoded_point(true).as_bytes());
+        URL_SAFE_NO_PAD.encode(device.key.verifying_key().to_sec1_point(true).as_bytes());
     for bad_key in [compressed, "BAAA".into(), URL_SAFE_NO_PAD.encode([4u8; 65])] {
         let (st, b) = h
             .post(

@@ -235,10 +235,10 @@ fn parse_public_key(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
 
     fn sample(credential_key: &VerifyingKey) -> CredentialAttestation {
-        let point = credential_key.to_encoded_point(false);
+        let point = credential_key.to_sec1_point(false);
         CredentialAttestation {
             iss: "https://identity.arkavo.net".into(),
             sub: "0a1b2c3d-0000-4000-8000-000000000001".into(),
@@ -251,9 +251,9 @@ mod tests {
     }
 
     fn keys() -> (SigningKey, VerifyingKey, CredentialAttestation) {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let vk = *sk.verifying_key();
-        let cred = SigningKey::random(&mut OsRng);
+        let cred = SigningKey::generate();
         (sk, vk, sample(cred.verifying_key()))
     }
 
@@ -284,7 +284,7 @@ mod tests {
         let (sk, a) = golden();
         let bytes = mint(&a, &sk, GOLDEN_KID).unwrap();
         assert_eq!(hex::encode(&bytes), GOLDEN_ATTESTATION);
-        let issuer = sk.verifying_key().to_encoded_point(false);
+        let issuer = sk.verifying_key().to_sec1_point(false);
         assert_eq!(
             hex::encode(issuer.as_bytes()),
             "043ad3861a95621392516bb593ef05583ed2e5866f5cb6260a3017237fd89b90af\
@@ -384,7 +384,7 @@ mod tests {
     fn wrong_key_is_refused() {
         let (sk, _, a) = keys();
         let bytes = mint(&a, &sk, b"kid").unwrap();
-        let other = *SigningKey::random(&mut OsRng).verifying_key();
+        let other = *SigningKey::generate().verifying_key();
         assert!(matches!(
             verify(&bytes, &set(&other, b"kid")),
             Err(CwtError::InvalidSignature)
@@ -400,7 +400,7 @@ mod tests {
         let kid_a = crate::keys::thumbprint_kid(&vk_a).unwrap();
         let before = mint(&a, &sk_a, &kid_a).unwrap();
 
-        let sk_b = SigningKey::random(&mut OsRng);
+        let sk_b = SigningKey::generate();
         let vk_b = *sk_b.verifying_key();
         let kid_b = crate::keys::thumbprint_kid(&vk_b).unwrap();
         let mut rotated = crate::keys::KeySet::new(vk_b, kid_b.clone());
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn a_cwt_never_verifies_as_an_attestation() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate();
         let vk = *sk.verifying_key();
         let claims = crate::cwt::ArkavoClaims::auth("https://identity.arkavo.net", "u", 1, None);
         let token = crate::cwt::mint(&claims, &sk, b"kid").unwrap();

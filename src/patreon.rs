@@ -591,11 +591,11 @@ impl PatreonState {
         Self {
             oauth,
             sealer,
-            http: reqwest::Client::builder()
+            http: crate::pq_tls::http_client_builder()
                 .user_agent("authnz-rs/0.6")
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+                .unwrap_or_else(|_| crate::pq_tls::http_client()),
             cache: MembershipCache::new(redis),
             token_url: PATREON_TOKEN_URL.to_string(),
             identity_url: PATREON_IDENTITY_URL.to_string(),
@@ -3841,7 +3841,7 @@ mod tests {
     /// reqwest client whose DNS for the Patreon host resolves to a dead local
     /// port, so any outbound Patreon call fails fast and offline.
     fn unreachable_patreon_http() -> reqwest::Client {
-        reqwest::Client::builder()
+        crate::pq_tls::http_client_builder()
             .resolve(
                 "www.patreon.com",
                 "127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap(),
@@ -4033,7 +4033,7 @@ mod tests {
                 }],
             }),
             sealer: Some(sealer.clone()),
-            http: reqwest::Client::new(),
+            http: crate::pq_tls::http_client(),
             cache: MembershipCache::new(redis),
             token_url,
             identity_url,
@@ -4116,7 +4116,7 @@ mod tests {
                 }],
             }),
             sealer: Some(sealer.clone()),
-            http: reqwest::Client::new(),
+            http: crate::pq_tls::http_client(),
             cache: MembershipCache::new(redis),
             token_url,
             identity_url,
@@ -4403,7 +4403,7 @@ mod tests {
         let sealer = TokenSealer::Plaintext;
         let link =
             creator_link_with_token(&sealer, b"old-access", "identity identity.memberships").await;
-        let state = enabled_state(&sealer, reqwest::Client::new(), token_url, identity_url);
+        let state = enabled_state(&sealer, crate::pq_tls::http_client(), token_url, identity_url);
 
         let (snap, refreshed) = materialize_from_link(&state, &link)
             .await
@@ -4555,7 +4555,7 @@ mod tests {
         let (identity_url, hits) = spawn_creator_mock(Some("42"), "HTTP/1.1 200 OK").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4605,7 +4605,7 @@ mod tests {
             spawn_creator_mock(Some("42"), "HTTP/1.1 503 Service Unavailable").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4636,7 +4636,7 @@ mod tests {
         let (identity_url, hits) = spawn_creator_mock(Some("42"), "HTTP/1.1 200 OK").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4658,7 +4658,7 @@ mod tests {
         let (identity_url, hits) = spawn_creator_mock(None, "HTTP/1.1 200 OK").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4682,7 +4682,7 @@ mod tests {
             spawn_creator_mock_refusing(Some("42"), "HTTP/1.1 200 OK", true).await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4728,7 +4728,7 @@ mod tests {
             spawn_creator_mock(Some("42"), "HTTP/1.1 503 Service Unavailable").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4757,7 +4757,7 @@ mod tests {
         let (identity_url, hits) = spawn_creator_mock(Some("42"), "HTTP/1.1 200 OK").await;
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -4962,7 +4962,7 @@ mod tests {
         app_state.db_store.put_patreon_link(&link).await.unwrap();
         let state = enabled_state(
             &sealer,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             PATREON_TOKEN_URL.into(),
             identity_url,
         );
@@ -5636,7 +5636,7 @@ mod tests {
     #[tokio::test]
     async fn link_mock_names_the_patreon_user_of_each_code() {
         let (token_url, identity_url) = spawn_link_mock().await;
-        let http = reqwest::Client::new();
+        let http = crate::pq_tls::http_client();
         let client = PatreonClient {
             client_id: "c".into(),
             client_secret: "s".into(),
@@ -5667,7 +5667,7 @@ mod tests {
         let (token_url, identity_url) = spawn_link_mock().await;
         let state = enabled_state(
             &TokenSealer::Plaintext,
-            reqwest::Client::new(),
+            crate::pq_tls::http_client(),
             token_url,
             identity_url,
         );

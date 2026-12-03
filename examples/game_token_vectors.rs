@@ -24,7 +24,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use coset::AsCborValue;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use serde_json::{Value, json};
 
 const SKEW: i64 = 60;
@@ -56,7 +56,7 @@ fn main() {
     let now = chrono::Utc::now().timestamp();
 
     // Identity's signing key and the set a verifier fetches.
-    let identity = SigningKey::random(&mut OsRng);
+    let identity = SigningKey::generate();
     let kid = thumbprint_kid(identity.verifying_key()).expect("kid");
     let keys = KeySet::new(*identity.verifying_key(), kid.clone());
     let cose_key = cwt::cose_key_from_p256_verifying_key(identity.verifying_key(), &kid)
@@ -70,8 +70,8 @@ fn main() {
     .expect("cose key set");
 
     // The session's device key: what `cnf` names and what signs requests.
-    let device = SigningKey::random(&mut OsRng);
-    let point = device.verifying_key().to_encoded_point(false);
+    let device = SigningKey::generate();
+    let point = device.verifying_key().to_sec1_point(false);
     let (x, y): ([u8; 32], [u8; 32]) = ((*point.x().unwrap()).into(), (*point.y().unwrap()).into());
 
     let token = |online_play: bool, aud: &str, iat: i64, exp: i64| GameToken {
@@ -157,7 +157,7 @@ fn main() {
     .collect();
 
     // Refused.
-    let stranger = SigningKey::random(&mut OsRng);
+    let stranger = SigningKey::generate();
     let stranger_kid = thumbprint_kid(stranger.verifying_key()).expect("kid");
     let ok = token(true, audience, now, now + 900);
     let mut refused = Vec::new();

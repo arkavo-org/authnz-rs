@@ -293,7 +293,7 @@ impl AppleJwksCache {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&s| s > 0)
             .unwrap_or(APPLE_JWKS_HTTP_TIMEOUT_SECS);
-        let client = reqwest::Client::builder()
+        let client = crate::pq_tls::http_client_builder()
             .timeout(std::time::Duration::from_secs(timeout_secs))
             .build()
             // A failure here means the TLS backend can't initialize, which is a
@@ -388,7 +388,7 @@ impl AppleJwksCache {
             refresh_lock: tokio::sync::Mutex::new(()),
             refresh_cooldown_secs: 0,
             client_ids: client_ids.iter().map(|s| s.to_string()).collect(),
-            client: reqwest::Client::builder()
+            client: crate::pq_tls::http_client_builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .unwrap(),
@@ -1920,7 +1920,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::builder()
+        let client = crate::pq_tls::http_client_builder()
             .timeout(std::time::Duration::from_millis(300))
             .build()
             .unwrap();
