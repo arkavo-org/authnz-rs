@@ -260,7 +260,7 @@ pub async fn open_session(
         last_renewed_at: now,
         generation: 1,
         credential_hash: hash,
-        age_range: None,
+        age_range_tdf: None,
     };
     if app_state.db_store.open_session(&session, now).await? == SessionOpened::Exists {
         return Err(SessionError::SessionExists);
@@ -400,18 +400,34 @@ pub async fn refresh_session(
         crate::authn::passkey_auth_claims(&app_state, &session.user_id, record.apple_linked)
             .with_arkavo_user(&arkavo_user)
             .with_auth_time(session.assertion_at);
-    if let Some(loc) = app_state.lookup_location(peer.map(|ConnectInfo(a)| a)) {
-        claims = claims.with_arkavo_location(loc);
-    }
-    if let Some(age_range) = session.age_range.clone() {
-        claims = claims.with_arkavo_age_range(age_range);
-    }
     // The await above may have crossed the 24h deadline; never sign a CWT
     // whose iat >= exp (which cwt::verify rejects as Malformed).
     if claims.iat >= deadline {
         return Err(end(&app_state, &session, Ended::Expired).await?);
     }
     claims.exp = claims.exp.min(deadline);
+
+    let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
+    let facts_id = crate::facts::store_facts_bundle(
+        &app_state,
+        &session.user_id,
+        claims.exp,
+        session.age_range_tdf.as_deref(),
+        location.as_ref(),
+    )
+    .await
+    .map_err(|e| {
+        error!(
+            "Session {} renewal facts bundle failed: {e}",
+            session.session_id
+        );
+        SessionError::Internal
+    })?;
+    if let Some(id) = facts_id {
+        claims = claims
+            .with_arkavo_facts_id(&id)
+            .with_arkavo_age_shared(session.age_range_tdf.is_some());
+    }
     let token =
         crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid).map_err(|e| {
             error!("Session {} renewal mint failed: {e}", session.session_id);

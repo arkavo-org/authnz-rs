@@ -286,7 +286,7 @@ impl Fixture {
             last_renewed_at: now - since_renewal,
             generation: 1,
             credential_hash: vec![7; 32],
-            age_range: None,
+            age_range_tdf: None,
         };
         assert_eq!(
             store.open_session(&row, now).await.unwrap(),

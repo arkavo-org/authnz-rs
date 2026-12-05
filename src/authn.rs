@@ -1010,18 +1010,34 @@ async fn signed_in(
     let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(app_state, patreon, &user).await;
     let location = app_state.lookup_location(peer);
+    let mut claims = passkey_auth_claims(app_state, &record.user_id, record.apple_linked)
+        .with_arkavo_user(&arkavo_user);
+    if let Some(loc) = location.as_ref() {
+        match crate::facts::store_facts_bundle(
+            app_state,
+            &record.user_id,
+            claims.exp,
+            None,
+            Some(loc),
+        )
+        .await
+        {
+            Ok(Some(facts_id)) => claims = claims.with_arkavo_facts_id(&facts_id),
+            Ok(None) => {}
+            Err(e) => {
+                error!(
+                    "Failed to seal location TDF bundle for {}: {e}",
+                    record.user_id
+                );
+                return Err(Unknown);
+            }
+        }
+    }
     // Generate CWT auth token (1-hour, no cnf binding at this point;
     // cnf binding is added in Task 15 once the passkey is retrieved from DB).
     // Age-range facts are per device session and are attached via POST /age-range.
-    let token = mint_auth_token_with_facts(
-        app_state,
-        &record.user_id,
-        record.apple_linked,
-        Some(&arkavo_user),
-        None,
-        location.as_ref(),
-        None,
-    )?;
+    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let token = crate::cwt::encode_for_header(&bytes);
     info!("Authentication successful for user: {}", record.user_id);
 
     Ok((
@@ -1108,20 +1124,19 @@ pub fn mint_auth_token(
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
     cnf: Option<crate::cwt::Cnf>,
 ) -> Result<String, WebauthnError> {
-    mint_auth_token_with_facts(app_state, user_id, apple_linked, arkavo_user, cnf, None, None)
+    mint_auth_token_with_facts_id(app_state, user_id, apple_linked, arkavo_user, cnf, None)
 }
 
-/// Like [`mint_auth_token`], attaching optional plain-fact claims
-/// (`arkavo_location` resolved from the peer IP and `arkavo_age_range` stored
-/// on the account row). Passkey auth CWTs only.
-pub fn mint_auth_token_with_facts(
+/// Like [`mint_auth_token`], attaching an optional opaque `arkavo_facts_id`
+/// referencing an ML-KEM-1024 TDF-CBOR facts bundle. Passkey auth CWTs only.
+#[cfg(test)]
+pub fn mint_auth_token_with_facts_id(
     app_state: &AppState,
     user_id: &Uuid,
     apple_linked: bool,
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
     cnf: Option<crate::cwt::Cnf>,
-    location: Option<&authnz_rs::cwt::ArkavoLocation>,
-    age_range: Option<&authnz_rs::cwt::ArkavoAgeRange>,
+    facts_id: Option<&str>,
 ) -> Result<String, WebauthnError> {
     let mut claims = passkey_auth_claims(app_state, user_id, apple_linked);
     if let Some(u) = arkavo_user {
@@ -1130,11 +1145,8 @@ pub fn mint_auth_token_with_facts(
     if let Some(c) = cnf {
         claims = claims.with_cnf(c);
     }
-    if let Some(loc) = location {
-        claims = claims.with_arkavo_location(loc.clone());
-    }
-    if let Some(age) = age_range {
-        claims = claims.with_arkavo_age_range(age.clone());
+    if let Some(id) = facts_id {
+        claims = claims.with_arkavo_facts_id(id);
     }
     let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
     Ok(crate::cwt::encode_for_header(&bytes))

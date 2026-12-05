@@ -3636,6 +3636,7 @@ pub(crate) mod tests {
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
             geo_ip: Arc::new(None),
+            facts_sealer: Arc::new(None),
         };
 
         let mut oidc = (*test_oidc_config()).clone();
@@ -3894,6 +3895,7 @@ pub(crate) mod tests {
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
             geo_ip: Arc::new(None),
+            facts_sealer: Arc::new(None),
         };
 
         let mut oidc = (*test_oidc_config()).clone();

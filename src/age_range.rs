@@ -5,13 +5,13 @@
 //! - `POST /age-range`: authenticated with a passkey auth CWT in
 //!   `X-Auth-Token`; verifies an Apple App Attest assertion from one of the
 //!   account's bound devices whose `clientDataHash` commits to the challenge,
-//!   the target `sessionId`, and the exact age-range fields, attaches the plain
-//!   facts to that device-bound passkey session (`identity_links`,
-//!   `session#<id>`), and returns a fresh passkey auth CWT carrying
-//!   `arkavo_age_range` (and current `arkavo_location`, if GeoIP is configured).
+//!   the target `sessionId`, and the exact age-range fields, encrypts the
+//!   facts as an ML-KEM-1024 TDF-CBOR envelope to `opentdf-platform`'s KAS key,
+//!   stores the TDF bytes on that device-bound passkey session (`session#<id>`),
+//!   and returns a fresh passkey auth CWT carrying `arkavo_facts_id`.
 //!
-//! Identity stores and emits plain facts only — OpenTDF policy decides access.
-//! Neither the age answer nor the location is ever logged.
+//! Identity stores and emits encrypted TDF-CBOR facts only — never plaintext
+//! in DynamoDB or in the CWT — and never logs the age answer or location.
 //! Contract: [docs/age-range-and-location.md](../docs/age-range-and-location.md).
 
 use crate::AppState;
@@ -19,6 +19,7 @@ use crate::constants::{SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS};
 use crate::db::DynamoDBError;
 use crate::device_check::{DeviceCheckError, verify_assertion};
 use crate::ephemeral::DEVICE_CHECK_CHALLENGE_TTL_SECONDS;
+use crate::facts::store_facts_bundle;
 use authnz_rs::cwt::ArkavoAgeRange;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -120,6 +121,8 @@ pub enum AgeRangeError {
     BadRequest(String),
     #[error("{0}")]
     Forbidden(String),
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("internal error")]
     Internal,
 }
@@ -130,6 +133,7 @@ impl IntoResponse for AgeRangeError {
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::ServiceUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
         };
         let body = serde_json::json!({
@@ -252,6 +256,12 @@ pub async fn submit_age_range(
         crate::agent::verify_passkey_auth_claims(&app_state, &headers)
             .map_err(|_| AgeRangeError::Unauthorized("valid passkey auth CWT required".into()))?;
 
+    let Some(sealer) = app_state.facts_sealer.as_ref().as_ref() else {
+        return Err(AgeRangeError::ServiceUnavailable(
+            "facts TDF encryption is not configured".into(),
+        ));
+    };
+
     let now = Utc::now().timestamp();
     let age_range = validate_age_range(
         req.lower_bound,
@@ -370,9 +380,16 @@ pub async fn submit_age_range(
         .update_device_counter(&req.key_id, auth_data.counter, binding.counter)
         .await?;
 
+    let age_range_tdf = sealer
+        .seal_age_range(&user_id, &req.session_id, session_deadline, &age_range)
+        .map_err(|e| {
+            error!("Failed to seal age_range TDF-CBOR for {user_id}: {e}");
+            AgeRangeError::Internal
+        })?;
+
     let attached = app_state
         .db_store
-        .set_session_age_range(&req.session_id, &user_id, &age_range)
+        .set_session_age_range_tdf(&req.session_id, &user_id, &age_range_tdf)
         .await?;
     if !attached {
         return Err(AgeRangeError::Forbidden("session not found".into()));
@@ -390,11 +407,7 @@ pub async fn submit_age_range(
     let mut claims =
         crate::authn::passkey_auth_claims(&app_state, &record.user_id, record.apple_linked)
             .with_arkavo_user(&arkavo_user)
-            .with_auth_time(asserted_at)
-            .with_arkavo_age_range(age_range.clone());
-    if let Some(loc) = location {
-        claims = claims.with_arkavo_location(loc);
-    }
+            .with_auth_time(asserted_at);
     // Never extend token lifetime past the caller's existing token or session
     // deadline: session renewal (`POST /session/refresh`) is the only path
     // that extends expiry.
@@ -403,6 +416,24 @@ pub async fn submit_age_range(
         return Err(AgeRangeError::Unauthorized("token has expired".into()));
     }
     claims.exp = claims.exp.min(cap);
+
+    let facts_id = store_facts_bundle(
+        &app_state,
+        &record.user_id,
+        claims.exp,
+        Some(&age_range_tdf),
+        location.as_ref(),
+    )
+    .await
+    .map_err(|e| {
+        error!("Failed to store facts bundle for {user_id}: {e}");
+        AgeRangeError::Internal
+    })?;
+    if let Some(id) = facts_id {
+        claims = claims
+            .with_arkavo_facts_id(&id)
+            .with_arkavo_age_shared(true);
+    }
 
     let token_bytes = authnz_rs::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
         .map_err(|e| {

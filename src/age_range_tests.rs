@@ -1,4 +1,5 @@
-//! Tests for App Attest–bound Declared Age Range and server-side IP geolocation.
+//! Tests for App Attest–bound Declared Age Range, server-side IP geolocation,
+//! and ML-KEM-1024 TDF-CBOR by-reference subject facts (`GET /facts/:facts_id`).
 //!
 //! Pure tests always run; tests exercising DynamoDB Local return early unless
 //! `AUTHNZ_TEST_DYNAMODB_ENDPOINT` is set (as CI's `test` job sets it).
@@ -7,6 +8,8 @@ use crate::AppState;
 use crate::age_range::{age_range_message, issue_challenge, submit_age_range};
 use crate::authentication_tests::{registered_account, unique_name};
 use crate::device_check::{AppEnv, DeviceBinding, verify_assertion};
+use crate::facts::test_support::TestFactsKas;
+use crate::facts::{get_facts, store_facts_bundle};
 use crate::geo::test_support::test_geo_ip;
 use crate::session::{open_message, open_session, refresh_message, refresh_session};
 use authnz_rs::cwt::{ArkavoAgeRange, ArkavoLocation};
@@ -122,10 +125,20 @@ fn claims_of(state: &AppState, token: &str) -> crate::cwt::ArkavoClaims {
     .unwrap()
 }
 
+fn service_cwt(state: &AppState, client: &str) -> String {
+    let claims =
+        authnz_rs::cwt::ArkavoClaims::auth(&state.issuer, &format!("client:{client}"), 1, None)
+            .with_arkavo_roles(vec!["service-account".into()]);
+    authnz_rs::cwt::encode_for_header(
+        &authnz_rs::cwt::mint(&claims, &state.cwt_signing_key, &state.cwt_kid).unwrap(),
+    )
+}
+
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/age-range/challenge", get(issue_challenge))
         .route("/age-range", post(submit_age_range))
+        .route("/facts/:facts_id", get(get_facts))
         .route("/session", post(open_session))
         .route("/session/refresh", post(refresh_session))
         .layer(Extension(state))
@@ -136,13 +149,13 @@ async fn send_json(
     app: &Router,
     method: &str,
     uri: &str,
-    token: Option<&str>,
+    auth_header: Option<(&str, &str)>,
     peer: Option<SocketAddr>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(t) = token {
-        builder = builder.header("X-Auth-Token", t);
+    if let Some((k, v)) = auth_header {
+        builder = builder.header(k, v);
     }
     let req_body = match body {
         Some(v) => {
@@ -206,12 +219,16 @@ fn app_attest_assertion_binds_session_and_every_age_range_field() {
 }
 
 #[tokio::test]
-async fn mint_auth_token_with_facts_emits_location_and_age_range_only_on_passkey_cwt() {
+async fn facts_endpoint_serves_mlkem_tdf_cbor_only_to_entity_service_clients() {
     fake_aws();
     let mut state = crate::test_helpers::build_test_app_state().await;
+    let kas = TestFactsKas::generate();
     state.geo_ip = Arc::new(Some(test_geo_ip()));
-    let uid = Uuid::new_v4();
+    state.facts_sealer = Arc::new(Some(kas.sealer.clone()));
 
+    let uid = Uuid::new_v4();
+    let sid = Uuid::new_v4();
+    let exp = Utc::now().timestamp() + 3600;
     let loc = state
         .lookup_location(Some(SocketAddr::from((
             Ipv4Addr::new(203, 0, 113, 10),
@@ -233,37 +250,36 @@ async fn mint_auth_token_with_facts_emits_location_and_age_range_only_on_passkey
         declaration: Some("self_declared".into()),
         verified_at: 1_790_000_000,
     };
+    let age_tdf = kas
+        .sealer
+        .seal_age_range(&uid, &sid, exp + 82_800, &age)
+        .unwrap();
 
-    let token = crate::authn::mint_auth_token_with_facts(
+    let facts_id = store_facts_bundle(&state, &uid, exp, Some(&age_tdf), Some(&loc))
+        .await
+        .unwrap()
+        .expect("facts_id issued");
+
+    // Passkey CWT carries only the compact opaque facts_id — never plaintext facts.
+    let token = crate::authn::mint_auth_token_with_facts_id(
         &state,
         &uid,
         false,
         None,
         None,
-        Some(&loc),
-        Some(&age),
+        Some(&facts_id),
     )
     .unwrap();
     let claims = claims_of(&state, &token);
-    assert_eq!(claims.custom.arkavo_location, Some(loc));
-    assert_eq!(claims.custom.arkavo_age_range, Some(age));
-
-    // Unmapped IP and disabled GeoIP both yield None (claim omitted).
     assert_eq!(
-        state.lookup_location(Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 443)))),
-        None
+        claims.custom.arkavo_facts_id.as_deref(),
+        Some(facts_id.as_str())
     );
-    assert_eq!(state.lookup_location(None), None);
-    state.geo_ip = Arc::new(None);
-    assert_eq!(
-        state.lookup_location(Some(SocketAddr::from((
-            Ipv4Addr::new(203, 0, 113, 10),
-            443
-        )))),
-        None
-    );
+    let raw_cwt = crate::cwt::decode_from_header(&token).unwrap();
+    assert!(!raw_cwt.windows(5).any(|w| w == b"US-TX"));
+    assert!(!raw_cwt.windows(13).any(|w| w == b"self_declared"));
 
-    // OIDC access token never carries location or age_range.
+    // OIDC access token never carries arkavo_facts_id.
     let oidc = crate::oidc::mint_access_token(&state, &uid.to_string(), "rp", None, None).unwrap();
     let oidc_claims = crate::cwt::verify(
         &crate::cwt::decode_from_header(&oidc).unwrap(),
@@ -276,16 +292,128 @@ async fn mint_auth_token_with_facts_emits_location_and_age_range_only_on_passkey
         },
     )
     .unwrap();
-    assert_eq!(oidc_claims.custom.arkavo_location, None);
-    assert_eq!(oidc_claims.custom.arkavo_age_range, None);
+    assert_eq!(oidc_claims.custom.arkavo_facts_id, None);
+    assert_eq!(oidc_claims.custom.arkavo_age_shared, None);
+
+    let app = router(state.clone());
+    let path = format!("/facts/{facts_id}");
+
+    // Unauthenticated -> 401.
+    let (st, _) = send_json(&app, "GET", &path, None, None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Human passkey token -> 403 (not a service client).
+    let (st, _) = send_json(
+        &app,
+        "GET",
+        &path,
+        Some(("X-Auth-Token", &token)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Non-allowlisted service client -> 403.
+    let other_svc = service_cwt(&state, "unlisted-client");
+    let (st, _) = send_json(
+        &app,
+        "GET",
+        &path,
+        Some(("X-Auth-Token", &other_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Allowlisted ENTITY_CLIENT_IDS (`entity-reader`) -> 200 with valid ML-KEM-1024 TDF-CBORs.
+    let platform_svc = service_cwt(&state, "entity-reader");
+    let (st, body) = send_json(
+        &app,
+        "GET",
+        &path,
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["factsId"], facts_id);
+    assert_eq!(body["sub"], uid.to_string());
+
+    let got_age_tdf = URL_SAFE_NO_PAD
+        .decode(body["ageRangeTdf"].as_str().unwrap())
+        .unwrap();
+    let got_loc_tdf = URL_SAFE_NO_PAD
+        .decode(body["locationTdf"].as_str().unwrap())
+        .unwrap();
+    let opened_age = kas.open_tdf_cbor(&got_age_tdf);
+    assert_eq!(opened_age["sub"], uid.to_string());
+    assert_eq!(opened_age["session_id"], sid.to_string());
+    assert_eq!(opened_age["age_range"]["bracket"], "18+");
+    let opened_loc = kas.open_tdf_cbor(&got_loc_tdf);
+    assert_eq!(opened_loc["sub"], uid.to_string());
+    assert_eq!(opened_loc["facts_id"], facts_id);
+    assert_eq!(opened_loc["location"]["country"], "US");
+    assert_eq!(opened_loc["location"]["region"], "US-TX");
+
+    // Non-destructive read: a second platform replica can fetch the same bundle.
+    let (st2, _) = send_json(
+        &app,
+        "GET",
+        &path,
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // Unknown facts_id -> 404.
+    let (st, _) = send_json(
+        &app,
+        "GET",
+        "/facts/does-not-exist",
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
-async fn age_range_endpoints_reject_unauthenticated_and_malformed_requests() {
+async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
     fake_aws();
-    let state = crate::test_helpers::build_test_app_state().await;
-    let app = router(state.clone());
+    let mut state = crate::test_helpers::build_test_app_state().await;
+    let uid = Uuid::new_v4();
     let sid = Uuid::new_v4();
+    let cwt = crate::authn::mint_auth_token(&state, &uid, false, None, None).unwrap();
+
+    // Without facts_sealer configured -> 503 (never falls back to plaintext).
+    let unconfigured_app = router(state.clone());
+    let (st, body) = send_json(
+        &unconfigured_app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &cwt)),
+        None,
+        Some(json!({
+            "sessionId": sid,
+            "challenge": "c",
+            "keyId": "k",
+            "assertion": "a",
+            "lowerBound": 18
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    // With facts_sealer enabled, test auth and input validation.
+    let kas = TestFactsKas::generate();
+    state.facts_sealer = Arc::new(Some(kas.sealer));
+    let app = router(state.clone());
 
     let (st, _) = send_json(&app, "GET", "/age-range/challenge", None, None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -307,14 +435,12 @@ async fn age_range_endpoints_reject_unauthenticated_and_malformed_requests() {
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // Authenticated with bad bounds -> 400 before touching DB or EphemeralStore.
-    let uid = Uuid::new_v4();
-    let cwt = crate::authn::mint_auth_token(&state, &uid, false, None, None).unwrap();
+    // Bad bounds -> 400.
     let (st, body) = send_json(
         &app,
         "POST",
         "/age-range",
-        Some(&cwt),
+        Some(("X-Auth-Token", &cwt)),
         None,
         Some(json!({
             "sessionId": sid,
@@ -331,7 +457,7 @@ async fn age_range_endpoints_reject_unauthenticated_and_malformed_requests() {
         &app,
         "POST",
         "/age-range",
-        Some(&cwt),
+        Some(("X-Auth-Token", &cwt)),
         None,
         Some(json!({
             "sessionId": sid,
@@ -348,13 +474,15 @@ async fn age_range_endpoints_reject_unauthenticated_and_malformed_requests() {
 // ---- DynamoDB Local integration tests ----
 
 #[tokio::test]
-async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
+async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip() {
     let Some(acct) = registered_account(&unique_name()).await else {
         return;
     };
     let mut state =
         crate::test_helpers::build_test_app_state_with_store(acct.ceremony.store.clone());
+    let kas = TestFactsKas::generate();
     state.geo_ip = Arc::new(Some(test_geo_ip()));
+    state.facts_sealer = Arc::new(Some(kas.sealer.clone()));
     let key = AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo");
     state.app_attest_app_id = Arc::new(vec![key.app_id.clone()]);
 
@@ -367,6 +495,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
     let app = router(state.clone());
     let us_tx = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443));
     let gb = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 443));
+    let platform_svc = service_cwt(&state, "entity-reader");
 
     // 1. Open a device-bound passkey session (uses original passkey auth CWT).
     let dev_key = SigningKey::generate();
@@ -378,7 +507,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "POST",
         "/session",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         Some(json!({
             "publicKey": dev_pub,
@@ -395,7 +524,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "GET",
         "/age-range/challenge",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         None,
     )
@@ -415,7 +544,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "POST",
         "/age-range",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
@@ -430,33 +559,66 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(resp["ageRange"]["bracket"], "18+");
 
-    let updated_claims = claims_of(&state, resp["token"].as_str().unwrap());
-    assert_eq!(
-        updated_claims.custom.arkavo_location,
-        Some(ArkavoLocation {
-            country: "US".into(),
-            region: Some("US-TX".into()),
-        })
-    );
-    let claimed_age = updated_claims
-        .custom
-        .arkavo_age_range
+    // Session row stores opaque TDF-CBOR bytes (never plaintext age bracket).
+    let stored_session = state
+        .db_store
+        .get_session(&session_id)
+        .await
+        .unwrap()
+        .expect("live session");
+    let stored_tdf = stored_session
+        .age_range_tdf
         .as_ref()
-        .expect("arkavo_age_range present");
-    assert_eq!(claimed_age.bracket, "18+");
-    assert_eq!(claimed_age.lower_bound, Some(18));
-    assert_eq!(claimed_age.upper_bound, None);
-    assert_eq!(claimed_age.declaration.as_deref(), Some("self_declared"));
-    // Preserves passkey assertion time and does not extend expiry.
+        .expect("age_range_tdf stored");
+    assert!(opentdf_protocol::tdf_cbor::TdfCbor::has_magic_bytes(
+        stored_tdf
+    ));
+    assert!(!stored_tdf.windows(13).any(|w| w == b"self_declared"));
+
+    // Returned CWT carries arkavo_facts_id + presence-only arkavo_age_shared,
+    // preserves auth_time, and clamps exp.
+    let updated_claims = claims_of(&state, resp["token"].as_str().unwrap());
+    let facts_id_1 = updated_claims
+        .custom
+        .arkavo_facts_id
+        .as_deref()
+        .expect("arkavo_facts_id present");
+    assert_eq!(updated_claims.custom.arkavo_age_shared, Some(true));
     assert_eq!(updated_claims.custom.auth_time, Some(orig_claims.iat));
     assert!(updated_claims.exp <= orig_claims.exp);
+
+    // Platform fetches GET /facts/:facts_id and decrypts ML-KEM-1024 TDF-CBORs.
+    let (st, f1) = send_json(
+        &app,
+        "GET",
+        &format!("/facts/{facts_id_1}"),
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f1}");
+    let age_tdf_1 = URL_SAFE_NO_PAD
+        .decode(f1["ageRangeTdf"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&age_tdf_1, stored_tdf);
+    let opened_age_1 = kas.open_tdf_cbor(&age_tdf_1);
+    assert_eq!(opened_age_1["age_range"]["bracket"], "18+");
+    assert_eq!(opened_age_1["age_range"]["declaration"], "self_declared");
+    let opened_loc_1 = kas.open_tdf_cbor(
+        &URL_SAFE_NO_PAD
+            .decode(f1["locationTdf"].as_str().unwrap())
+            .unwrap(),
+    );
+    assert_eq!(opened_loc_1["location"]["country"], "US");
+    assert_eq!(opened_loc_1["location"]["region"], "US-TX");
 
     // 3. Challenge replay is refused.
     let (st, _) = send_json(
         &app,
         "POST",
         "/age-range",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
@@ -475,7 +637,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "GET",
         "/age-range/challenge",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         None,
     )
@@ -488,7 +650,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "POST",
         "/age-range",
-        Some(&acct.token),
+        Some(("X-Auth-Token", &acct.token)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
@@ -508,7 +670,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "GET",
         "/age-range/challenge",
-        Some(&other.token),
+        Some(("X-Auth-Token", &other.token)),
         Some(us_tx),
         None,
     )
@@ -520,7 +682,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
         &app,
         "POST",
         "/age-range",
-        Some(&other.token),
+        Some(("X-Auth-Token", &other.token)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
@@ -533,7 +695,7 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 6. Session renewal from a new peer IP (GB) carries this session's age_range + fresh GB location.
+    // 6. Session renewal from GB copies stored age_range_tdf verbatim + seals fresh GB location_tdf.
     let ref_sig: Signature = dev_key.sign(refresh_message(&session_id, &cred1).as_bytes());
     let (st, refreshed) = send_json(
         &app,
@@ -550,15 +712,34 @@ async fn end_to_end_age_range_is_session_scoped_and_rides_renewal_with_geoip() {
     .await;
     assert_eq!(st, StatusCode::OK, "{refreshed}");
     let refreshed_claims = claims_of(&state, refreshed["token"].as_str().unwrap());
-    assert_eq!(
-        refreshed_claims.custom.arkavo_location,
-        Some(ArkavoLocation {
-            country: "GB".into(),
-            region: None,
-        })
+    let facts_id_2 = refreshed_claims
+        .custom
+        .arkavo_facts_id
+        .as_deref()
+        .expect("renewed arkavo_facts_id");
+    assert_eq!(refreshed_claims.custom.arkavo_age_shared, Some(true));
+    assert_ne!(facts_id_2, facts_id_1);
+
+    let (st, f2) = send_json(
+        &app,
+        "GET",
+        &format!("/facts/{facts_id_2}"),
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f2}");
+    // Stored age_range TDF-CBOR copied verbatim (zero decrypt in authnz-rs).
+    let age_tdf_2 = URL_SAFE_NO_PAD
+        .decode(f2["ageRangeTdf"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&age_tdf_2, stored_tdf);
+    let opened_loc_2 = kas.open_tdf_cbor(
+        &URL_SAFE_NO_PAD
+            .decode(f2["locationTdf"].as_str().unwrap())
+            .unwrap(),
     );
-    assert_eq!(
-        refreshed_claims.custom.arkavo_age_range.as_ref(),
-        Some(claimed_age)
-    );
+    assert_eq!(opened_loc_2["location"]["country"], "GB");
+    assert!(opened_loc_2["location"].get("region").is_none());
 }

@@ -100,14 +100,15 @@ pub struct CustomClaims {
     /// (`UserCredentials::apple_linked`). Always present on them, `true` or
     /// `false`: Creator shows "Unlink Apple" from it on every Mac.
     pub arkavo_apple_linked: Option<bool>,
-    /// Passkey auth tokens only: coarse geographic facts derived at mint time
-    /// from the connection's peer IP via a local GeoIP database. Never stored
-    /// on the account row; omitted when GeoIP is unconfigured or unmapped.
-    pub arkavo_location: Option<ArkavoLocation>,
-    /// Passkey auth tokens only: plain age-range facts asserted by the client
-    /// under an Apple App Attest proof (`DeclaredAgeRange`). Omitted when not
-    /// asserted for the account.
-    pub arkavo_age_range: Option<ArkavoAgeRange>,
+    /// Passkey auth tokens only: opaque 256-bit reference to the ML-KEM-1024
+    /// TDF-CBOR subject-facts bundle (`GET /facts/:id`) carrying encrypted
+    /// age-range and/or location facts for the OpenTDF platform. Omitted when
+    /// no facts are attached to this token.
+    pub arkavo_facts_id: Option<String>,
+    /// Passkey auth tokens only: `true` when the session carries an encrypted
+    /// age-range TDF (reveals presence only, never the age range itself), so
+    /// the app knows whether to prompt to share age range. Omitted otherwise.
+    pub arkavo_age_shared: Option<bool>,
 }
 
 /// Coarse geographic facts resolved at mint time from the socket peer IP.
@@ -475,13 +476,18 @@ impl ArkavoClaims {
         self
     }
 
-    pub fn with_arkavo_location(mut self, location: ArkavoLocation) -> Self {
-        self.custom.arkavo_location = Some(location);
+    /// Empty value omits the claim rather than round-tripping `Some("")`.
+    pub fn with_arkavo_facts_id(mut self, facts_id: &str) -> Self {
+        if !facts_id.is_empty() {
+            self.custom.arkavo_facts_id = Some(facts_id.into());
+        }
         self
     }
 
-    pub fn with_arkavo_age_range(mut self, age_range: ArkavoAgeRange) -> Self {
-        self.custom.arkavo_age_range = Some(age_range);
+    pub fn with_arkavo_age_shared(mut self, shared: bool) -> Self {
+        if shared {
+            self.custom.arkavo_age_shared = Some(true);
+        }
         self
     }
 
@@ -772,14 +778,14 @@ pub(crate) fn claims_to_cbor(c: &ArkavoClaims) -> Result<Vec<u8>, CwtError> {
     if let Some(v) = c.custom.arkavo_apple_linked {
         entries.push((Value::Text("arkavo_apple_linked".into()), Value::Bool(v)));
     }
-    if let Some(loc) = &c.custom.arkavo_location {
-        entries.push((Value::Text("arkavo_location".into()), location_to_cbor(loc)));
-    }
-    if let Some(age) = &c.custom.arkavo_age_range {
+    if let Some(v) = &c.custom.arkavo_facts_id {
         entries.push((
-            Value::Text("arkavo_age_range".into()),
-            age_range_to_cbor(age),
+            Value::Text("arkavo_facts_id".into()),
+            Value::Text(v.clone()),
         ));
+    }
+    if let Some(v) = c.custom.arkavo_age_shared {
+        entries.push((Value::Text("arkavo_age_shared".into()), Value::Bool(v)));
     }
     if let Some(v) = &c.custom.scope {
         entries.push((Value::Text("scope".into()), Value::Text(v.clone())));
@@ -1094,120 +1100,6 @@ fn patreon_from_cbor(v: Value) -> Result<ArkavoPatreon, CwtError> {
     })
 }
 
-fn location_to_cbor(loc: &ArkavoLocation) -> Value {
-    let mut entries = vec![(
-        Value::Text("country".into()),
-        Value::Text(loc.country.clone()),
-    )];
-    if let Some(region) = &loc.region {
-        entries.push((Value::Text("region".into()), Value::Text(region.clone())));
-    }
-    Value::Map(entries)
-}
-
-fn location_from_cbor(v: Value) -> Result<ArkavoLocation, CwtError> {
-    let Value::Map(entries) = v else {
-        return Err(CwtError::Malformed);
-    };
-    let mut seen: Vec<String> = Vec::with_capacity(entries.len());
-    let mut country: Option<String> = None;
-    let mut region: Option<String> = None;
-    for (k, vv) in entries {
-        let Value::Text(key) = k else {
-            return Err(CwtError::Malformed);
-        };
-        if seen.contains(&key) {
-            return Err(CwtError::Malformed);
-        }
-        seen.push(key.clone());
-        match (key.as_str(), vv) {
-            ("country", Value::Text(s)) if !s.is_empty() => country = Some(s),
-            ("region", Value::Text(s)) if !s.is_empty() => region = Some(s),
-            ("country" | "region", _) => return Err(CwtError::Malformed),
-            _ => {}
-        }
-    }
-    Ok(ArkavoLocation {
-        country: country.ok_or(CwtError::Malformed)?,
-        region,
-    })
-}
-
-fn age_range_to_cbor(age: &ArkavoAgeRange) -> Value {
-    let mut entries = vec![(
-        Value::Text("bracket".into()),
-        Value::Text(age.bracket.clone()),
-    )];
-    if let Some(lo) = age.lower_bound {
-        entries.push((
-            Value::Text("lower_bound".into()),
-            Value::Integer((lo as i64).into()),
-        ));
-    }
-    if let Some(hi) = age.upper_bound {
-        entries.push((
-            Value::Text("upper_bound".into()),
-            Value::Integer((hi as i64).into()),
-        ));
-    }
-    if let Some(decl) = &age.declaration {
-        entries.push((
-            Value::Text("declaration".into()),
-            Value::Text(decl.clone()),
-        ));
-    }
-    entries.push((
-        Value::Text("verified_at".into()),
-        Value::Integer(age.verified_at.into()),
-    ));
-    Value::Map(entries)
-}
-
-fn age_range_from_cbor(v: Value) -> Result<ArkavoAgeRange, CwtError> {
-    let Value::Map(entries) = v else {
-        return Err(CwtError::Malformed);
-    };
-    let mut seen: Vec<String> = Vec::with_capacity(entries.len());
-    let mut bracket: Option<String> = None;
-    let mut lower_bound: Option<u8> = None;
-    let mut upper_bound: Option<u8> = None;
-    let mut declaration: Option<String> = None;
-    let mut verified_at: Option<i64> = None;
-    for (k, vv) in entries {
-        let Value::Text(key) = k else {
-            return Err(CwtError::Malformed);
-        };
-        if seen.contains(&key) {
-            return Err(CwtError::Malformed);
-        }
-        seen.push(key.clone());
-        match (key.as_str(), vv) {
-            ("bracket", Value::Text(s)) if !s.is_empty() => bracket = Some(s),
-            ("lower_bound", Value::Integer(n)) => {
-                lower_bound = Some(u8::try_from(i128::from(n)).map_err(|_| CwtError::Malformed)?);
-            }
-            ("upper_bound", Value::Integer(n)) => {
-                upper_bound = Some(u8::try_from(i128::from(n)).map_err(|_| CwtError::Malformed)?);
-            }
-            ("declaration", Value::Text(s)) if !s.is_empty() => declaration = Some(s),
-            ("verified_at", Value::Integer(n)) => {
-                verified_at = Some(i64::try_from(i128::from(n)).map_err(|_| CwtError::Malformed)?);
-            }
-            ("bracket" | "lower_bound" | "upper_bound" | "declaration" | "verified_at", _) => {
-                return Err(CwtError::Malformed);
-            }
-            _ => {}
-        }
-    }
-    Ok(ArkavoAgeRange {
-        bracket: bracket.ok_or(CwtError::Malformed)?,
-        lower_bound,
-        upper_bound,
-        declaration,
-        verified_at: verified_at.ok_or(CwtError::Malformed)?,
-    })
-}
-
 // `pub` for the same cross-crate test-access reason as `strip_cwt_tag` above.
 pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
     let mut cursor = std::io::Cursor::new(bytes);
@@ -1354,12 +1246,14 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                 custom.arkavo_apple_linked = Some(b)
             }
             (Value::Text(s), _) if s == "arkavo_apple_linked" => return Err(CwtError::Malformed),
-            (Value::Text(s), v) if s == "arkavo_location" => {
-                custom.arkavo_location = Some(location_from_cbor(v)?);
+            (Value::Text(s), Value::Text(t)) if s == "arkavo_facts_id" && !t.is_empty() => {
+                custom.arkavo_facts_id = Some(t)
             }
-            (Value::Text(s), v) if s == "arkavo_age_range" => {
-                custom.arkavo_age_range = Some(age_range_from_cbor(v)?);
+            (Value::Text(s), _) if s == "arkavo_facts_id" => return Err(CwtError::Malformed),
+            (Value::Text(s), Value::Bool(b)) if s == "arkavo_age_shared" => {
+                custom.arkavo_age_shared = Some(b)
             }
+            (Value::Text(s), _) if s == "arkavo_age_shared" => return Err(CwtError::Malformed),
             (Value::Text(s), Value::Text(t)) if s == "arkavo_account_id" => {
                 custom.arkavo_account_id = Some(t)
             }
@@ -2838,90 +2732,43 @@ mod tests {
     }
 
     #[test]
-    fn location_and_age_range_round_trip() {
-        let loc = ArkavoLocation {
-            country: "US".into(),
-            region: Some("US-TX".into()),
-        };
-        let age = ArkavoAgeRange {
-            bracket: "18+".into(),
-            lower_bound: Some(18),
-            upper_bound: None,
-            declaration: Some("self_declared".into()),
-            verified_at: 1_790_000_000,
-        };
+    fn facts_id_and_age_shared_round_trip_and_reject_bad_types() {
         let claims = ArkavoClaims::auth("iss-1", "sub-1", 1, None)
-            .with_arkavo_location(loc.clone())
-            .with_arkavo_age_range(age.clone());
+            .with_arkavo_facts_id("opaque-facts-id-123")
+            .with_arkavo_age_shared(true);
         let bytes = claims_to_cbor(&claims).expect("encode");
         let decoded = claims_from_cbor(&bytes).expect("decode");
-        assert_eq!(decoded.custom.arkavo_location, Some(loc));
-        assert_eq!(decoded.custom.arkavo_age_range, Some(age));
+        assert_eq!(
+            decoded.custom.arkavo_facts_id.as_deref(),
+            Some("opaque-facts-id-123")
+        );
+        assert_eq!(decoded.custom.arkavo_age_shared, Some(true));
 
-        // Country-only location and bounded age range without declaration.
-        let loc2 = ArkavoLocation {
-            country: "GB".into(),
-            region: None,
-        };
-        let age2 = ArkavoAgeRange {
-            bracket: "13-15".into(),
-            lower_bound: Some(13),
-            upper_bound: Some(15),
-            declaration: None,
-            verified_at: 1_790_000_001,
-        };
-        let claims2 = ArkavoClaims::auth("iss-1", "sub-1", 1, None)
-            .with_arkavo_location(loc2.clone())
-            .with_arkavo_age_range(age2.clone());
-        let decoded2 = claims_from_cbor(&claims_to_cbor(&claims2).unwrap()).unwrap();
-        assert_eq!(decoded2.custom.arkavo_location, Some(loc2));
-        assert_eq!(decoded2.custom.arkavo_age_range, Some(age2));
-    }
+        let empty = ArkavoClaims::auth("iss-1", "sub-1", 1, None).with_arkavo_facts_id("");
+        assert_eq!(empty.custom.arkavo_facts_id, None);
+        assert_eq!(empty.custom.arkavo_age_shared, None);
 
-    #[test]
-    fn malformed_location_or_age_range_is_refused() {
-        let cases = [
-            ("arkavo_location", Value::Text("US".into())),
-            ("arkavo_location", Value::Map(vec![])),
-            (
-                "arkavo_location",
-                Value::Map(vec![(Value::Text("country".into()), Value::Text("".into()))]),
-            ),
-            (
-                "arkavo_location",
-                Value::Map(vec![
-                    (Value::Text("country".into()), Value::Text("US".into())),
-                    (Value::Text("region".into()), Value::Integer(1.into())),
-                ]),
-            ),
-            ("arkavo_age_range", Value::Text("18+".into())),
-            (
-                "arkavo_age_range",
-                Value::Map(vec![(
-                    Value::Text("bracket".into()),
-                    Value::Text("18+".into()),
-                )]),
-            ),
-            (
-                "arkavo_age_range",
-                Value::Map(vec![
-                    (Value::Text("bracket".into()), Value::Text("18+".into())),
-                    (Value::Text("lower_bound".into()), Value::Integer((-1).into())),
-                    (
-                        Value::Text("verified_at".into()),
-                        Value::Integer(1_790_000_000.into()),
-                    ),
-                ]),
-            ),
-        ];
-        for (key, bad) in cases {
-            assert!(
-                matches!(
-                    claims_from_cbor(&claims_bytes_with_npe((Value::Text(key.into()), bad))),
-                    Err(CwtError::Malformed)
-                ),
-                "{key} with bad shape must be refused"
-            );
+        for bad in [
+            Value::Text("".into()),
+            Value::Integer(1.into()),
+            Value::Map(vec![]),
+        ] {
+            assert!(matches!(
+                claims_from_cbor(&claims_bytes_with_npe((
+                    Value::Text("arkavo_facts_id".into()),
+                    bad,
+                ))),
+                Err(CwtError::Malformed)
+            ));
+        }
+        for bad in [Value::Text("true".into()), Value::Integer(1.into())] {
+            assert!(matches!(
+                claims_from_cbor(&claims_bytes_with_npe((
+                    Value::Text("arkavo_age_shared".into()),
+                    bad,
+                ))),
+                Err(CwtError::Malformed)
+            ));
         }
     }
 

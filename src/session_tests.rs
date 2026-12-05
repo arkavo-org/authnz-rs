@@ -335,7 +335,7 @@ impl Harness {
             last_renewed_at,
             generation: 1,
             credential_hash: Sha256::digest(credential.as_bytes()).to_vec(),
-            age_range: None,
+            age_range_tdf: None,
         };
         self.state
             .db_store

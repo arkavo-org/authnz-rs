@@ -13,7 +13,6 @@
 use super::age_range;
 use super::agent_state::{classify, n, s};
 use super::{DynamoDBError, DynamoDBStore};
-use authnz_rs::cwt::ArkavoAgeRange;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
 use std::collections::HashMap;
@@ -40,9 +39,10 @@ pub struct Session {
     pub generation: u64,
     /// SHA-256 of the current credential string.
     pub credential_hash: Vec<u8>,
-    /// Optional App Attest–verified Declared Age Range facts attached to this
-    /// device session. Carried on renewals as `arkavo_age_range`.
-    pub age_range: Option<ArkavoAgeRange>,
+    /// Optional ML-KEM-1024 TDF-CBOR bytes sealing this device session's
+    /// verified Declared Age Range for `opentdf-platform`. Never decrypted by
+    /// `authnz-rs`; copied verbatim into `FactsBundle` on renewal.
+    pub age_range_tdf: Option<Vec<u8>>,
 }
 
 /// Outcome of [`DynamoDBStore::open_session`].
@@ -141,7 +141,7 @@ impl DynamoDBStore {
             generation: u64::try_from(num(&item, "generation")?)
                 .map_err(|_| DynamoDBError::Internal("negative session generation".into()))?,
             credential_hash: bytes(&item, "credential_hash")?,
-            age_range: age_range::parse_age_range(&item, session_id),
+            age_range_tdf: age_range::parse_age_range_tdf(&item, session_id),
         }))
     }
 
@@ -200,7 +200,7 @@ impl DynamoDBStore {
             .table_name(table)
             .key("link_pk", s(&link_pk(session_id)))
             .update_expression(
-                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key, age_range",
+                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key, age_range_tdf",
             )
             .condition_expression("attribute_exists(link_pk)")
             .expression_attribute_values(":t", n(ended_at))

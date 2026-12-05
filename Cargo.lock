@@ -383,6 +383,8 @@ dependencies = [
  "libc",
  "log",
  "maxminddb",
+ "opentdf-crypto",
+ "opentdf-protocol",
  "p256",
  "pem",
  "quinn",
@@ -2744,6 +2746,42 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "opentdf-crypto"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b44a84d796fdb5529415e5f129f44732b739fb29281610a595d65887efa8121"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "opentdf-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.17",
+ "typenum",
+ "zeroize",
+]
+
+[[package]]
+name = "opentdf-protocol"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e54c7f27cbf6d487c2787702a9a133e190e1a59a64a25daada84c768f32e386"
+dependencies = [
+ "base64 0.22.1",
+ "ciborium",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+ "uuid",
 ]
 
 [[package]]
