@@ -50,6 +50,7 @@ when unset.
 | `AGENT_OWNER_APPRAISAL_TTL_SECONDS`, `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS` | Appraisal lifetimes: owner default 43200 (12 h), at most 86400; Guardian default and maximum 900. Out of range fails startup. |
 | `MODERATION_CLIENT_IDS` | client_ids whose service CWTs may set, lift and read publishing suspensions (`PUT`/`DELETE`/`GET /admin/users/:id/publishing-suspension`). Empty ⇒ 403. See `docs/creator-publishing-entitlement.md`. |
 | `OWNER_KAS_RELAY_CLIENT_IDS` | client_ids whose service CWTs may read owner-KAS routes and remove unregistered push tokens (`GET /owner-kas/routes/:id/relay`, `DELETE …/relay/push`; #148). Production: `owner-kas-relay`, the relay's (arkavo-rs) own client, never `arks-media`. Empty ⇒ 403 (startup warns). |
+| `ACTIVITY_OWNER_CLIENT_IDS` | client_ids whose service CWTs may ask for an account's activity-log pseudonym (`POST /activity/owner`; #172): the KASes. Empty ⇒ 403. Needs `PATREON_KMS_KEY_ID`, else 503. |
 | `PATREON_PUBLISHER_CAMPAIGN_ID`, `PATREON_PUBLISHER_TIER_IDS` | Arkavo's own Patreon campaign id and the comma-separated Patreon **tier IDs** (not titles) that grant the derived creator-publishing entitlement `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`. Both required; either unset/empty ⇒ never granted. State logged once at startup. |
 | `APP_STORE_BUNDLE_ID`, `APP_STORE_APP_APPLE_ID`, `APP_STORE_PUBLISH_PRODUCT_IDS` | App Store Creator Membership. Bundle id (`com.arkavo.ArkavoCreator`), the app's numeric Apple ID (required on Production notifications) and the comma-separated auto-renewable product ids that grant the derived creator-publishing entitlement. This is the first (untagged) app; all three are required for it. With no usable app at all (this one or a tagged one, below) the feature is off (startup log line) and `POST /app-store/transactions` / `/app-store/notifications` answer 503. No new table. |
 | `APP_STORE_<TAG>_BUNDLE_ID`, `_APP_APPLE_ID`, `_PUBLISH_PRODUCT_IDS`, `_ONLINE_PLAY_PRODUCT_IDS`, `_ENVIRONMENTS`; `APP_STORE_ONLINE_PLAY_PRODUCT_IDS` | Further App Store apps, one per operator-chosen `<TAG>` (never in a token), each with the untagged variables' meaning for its own bundle. **A product grants exactly one entitlement**: a `_PUBLISH_PRODUCT_IDS` product grants creator publishing, an `_ONLINE_PLAY_PRODUCT_IDS` product grants `https://arkavo.net/attr/network/value/online-play` (the Game Pass) and nothing else. An app needs its bundle id, Apple ID and at least one product. A tagged app that is incomplete, repeats a bundle id or product id of the untagged app, or lists a product in both lists is skipped (error log); two tagged apps that share a bundle id or product id are both skipped. The other apps stay on. The untagged `APP_STORE_ONLINE_PLAY_PRODUCT_IDS` adds online-play products to the untagged app. |
@@ -92,6 +93,7 @@ contract changes only with the teams that build against it.
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |
 | Owner KAS token and routes | `owner_kas*.rs` | `owner-kas.md` | `docs/owner-kas-token.md`, `docs/owner-kas-routes.md` |
+| Activity-log pseudonyms | `activity.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
 | Game-server token and game sessions | `game.rs`, `game_token.rs` | `game.md` | `docs/game-token.md` |
 | Passkey sessions, credential attestations | `session.rs`, `passkeys.rs`, `credential_attestation.rs` | `sessions-passkeys.md` | `docs/session-renewal.md`, `docs/passkey-credential-attestation.md` |
 | Account deletion | `account.rs`, `db/account.rs` | `account-deletion.md` | `docs/account-deletion.md` |
@@ -127,8 +129,9 @@ holds only what applies across modules.
 - **A device or agent key signs only messages that start with a fixed
   context line**, one context per purpose.
 - **Derived-only entitlements are never stored or delegated**: the whole
-  `https://patreon.arkavo.com/` namespace, the creator attribute and
-  `https://arkavo.net/attr/network/` are derived at mint
+  `https://patreon.arkavo.com/` namespace, the creator attribute,
+  `https://arkavo.net/attr/network/` and
+  `https://arkavo.net/attr/log-reader/` are derived, never stored
   (`constants::is_derived_only`). Online play rides only in tokens that
   expire within an hour.
 - **Identity only entitles; it holds no purchase policy.** The market
@@ -145,7 +148,9 @@ holds only what applies across modules.
   route that needs a body over 64 KiB sets its own `DefaultBodyLimit`. The
   peer is the socket address, never `X-Forwarded-For`.
 - **Never log a bearer secret**: a market checkout session id
-  (`SessionId::log_ref`), `MARKET_LOOKUP_TOKEN`, tokens.
+  (`SessionId::log_ref`), `MARKET_LOOKUP_TOKEN`, tokens. Never log an
+  activity-log pseudonym either: beside an account it is the link that
+  deleting the account must erase.
 - **authnz-rs carries no branding.** Any organization can deploy it; logos
   and page text come from operator files, never from the repository.
 - **Test keys, claims and fixtures are generated in test setup**, never
