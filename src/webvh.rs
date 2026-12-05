@@ -212,6 +212,16 @@ pub fn build_did_document(
 // passkey (P-256) is NOT this key — it is published as a verificationMethod in
 // the DID document; this key only signs the log's data-integrity proofs.
 
+/// Whether a key file with `mode`, owned by group `file_gid`, is open to more
+/// than its owner and a server running with effective group `egid`. Group
+/// read is fine when the group is the server's own (a root-owned file the
+/// service reads through its group, mode 440); group write and any access by
+/// others never are.
+#[cfg(unix)]
+fn key_file_too_open(mode: u32, file_gid: u32, egid: u32) -> bool {
+    mode & 0o007 != 0 || mode & 0o020 != 0 || (mode & 0o040 != 0 && file_gid != egid)
+}
+
 /// Read the Ed25519 update-signing key (crate `Secret` JSON) from
 /// `WEBVH_SIGN_KEY_PATH`. Returns the raw file contents (parsed into a `Secret`
 /// under the `webvh` feature). `None` (fail-open) when unset or unreadable — the
@@ -236,16 +246,19 @@ pub fn load_sign_key() -> Option<String> {
             return None;
         }
     };
-    // The update key is the DID update authority; flag loudly if its file is
-    // readable by group/other (it should be chmod 600).
+    // The update key is the DID update authority; flag loudly if anyone but
+    // its owner and the server's own group can read it, or anyone but its
+    // owner can write it.
     #[cfg(unix)]
     if let Ok(meta) = std::fs::metadata(&path) {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        if key_file_too_open(meta.mode(), meta.gid(), egid) {
             error!(
-                "webvh: update-key file {path} is group/other-accessible (mode {:o}) — chmod 600",
-                mode & 0o777
+                "webvh: update-key file {path} is too open (mode {:o}) — chmod 600, or 440 \
+                 with the server's own group",
+                meta.mode() & 0o777
             );
         }
     }
@@ -733,6 +746,22 @@ mod log_emit {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    /// 600 and the service layout (root-owned, 440 with the server's own
+    /// group) pass; another group's read, any group write, or any access by
+    /// others is flagged.
+    #[cfg(unix)]
+    #[test]
+    fn key_file_mode_allows_owner_and_the_servers_own_group() {
+        let (own, other) = (450, 20);
+        assert!(!super::key_file_too_open(0o100600, other, own));
+        assert!(!super::key_file_too_open(0o100400, other, own));
+        assert!(!super::key_file_too_open(0o100440, own, own));
+        assert!(super::key_file_too_open(0o100440, other, own));
+        assert!(super::key_file_too_open(0o100460, own, own));
+        assert!(super::key_file_too_open(0o100604, own, own));
+        assert!(super::key_file_too_open(0o100644, own, own));
+    }
+
     use super::*;
 
     /// Live diagnostic (ignored): generates a fresh Ed25519 update key and drives
