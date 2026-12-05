@@ -59,6 +59,7 @@ when unset.
 | `MARKET_LOOKUP_TOKEN` | The secret identity sends the market as `Authorization: Bearer` on `GET <MARKET_ISSUER>/subscriptions/<account uuid>` (the Game Pass's prepaid terms, #151). The same value as the market's `IDENTITY_LOOKUP_TOKEN`: at least 32 printable ASCII characters, no spaces. Needs `MARKET_ISSUER` and `MARKET_CLAIM_KEYS_PATH`. Unset ⇒ no lookup (startup log line); set but unusable ⇒ no lookup (warn, the value is never logged). **Setting it turns the lookup on for every human mint.** Rotate both sides together. Never log it. |
 | `GAME_TOKEN_AUDIENCES`, `GAME_TOKEN_SECONDS` | Game-server tokens (#151, `game.rs`). `GAME_TOKEN_AUDIENCES` is the comma-separated `aud` values `POST /game/token` may mint for, one per game server (production: `https://game.arkavo.net`); the client names one. Unset ⇒ off (startup log line) and the route answers 503. A value that is `arkavo`, `OIDC_PLATFORM_AUDIENCE`, an OIDC client id or an `AGENT_TOKEN_AUDIENCES` member, starts with `arkavo:` or `owner-kas:`, or is not 1–128 printable ASCII characters without space or comma fails startup: the audience is the only thing that keeps a game token out of a verifier that ignores the content type (the OpenTDF platform's does). `GAME_TOKEN_SECONDS` is the lifetime, default 900, 60 to 3600; out of range fails startup. |
 | `USER_DEFAULT_ENTITLEMENTS` | Override the default entitlement FQNs written to new user rows. May not contain the creator-publishing FQN (derived only). |
+| `ACTIVITY_TOKEN_AUDIENCES` | Comma-separated `aud` values `POST /activity/tokens` may mint for (#172): `activity:service` for the activity service, `activity:kas` for the KAS that opens log entries. Unset ⇒ 503. Needs `PATREON_KMS_KEY_ID`, else 503. Checked at startup like `GAME_TOKEN_AUDIENCES`, and against it. |
 | `PORT`, `BIND_ADDRESS` | Defaults `8080`, `0.0.0.0`. |
 | `LISTEN_FDS` | Set by `authnz-launch`, not by hand: `2` means the TCP and UDP sockets for `BIND_ADDRESS:PORT` are already open on descriptors 3 and 4 (`listeners.rs`). Any mismatch fails startup. Lets the server run as its own user on a port below 1024. |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH` | PEM chain + key. Setting either enables HTTPS. |
@@ -92,9 +93,9 @@ contract changes only with the teams that build against it.
 | Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |
-| Purpose-token core (owner-KAS, game) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
+| Purpose-token core (owner-KAS, game, activity) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
 | Owner KAS token and routes | `owner_kas*.rs` | `owner-kas.md` | `docs/owner-kas-token.md`, `docs/owner-kas-routes.md` |
-| Activity-log pseudonyms | `activity.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
+| Activity-log pseudonyms and tokens | `activity.rs`, `activity_token.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
 | Game-server token and game sessions | `game.rs`, `game_token.rs` | `game.md` | `docs/game-token.md` |
 | Passkey sessions, credential attestations | `session.rs`, `passkeys.rs`, `credential_attestation.rs` | `sessions-passkeys.md` | `docs/session-renewal.md`, `docs/passkey-credential-attestation.md` |
 | Account deletion | `account.rs`, `db/account.rs` | `account-deletion.md` | `docs/account-deletion.md` |
@@ -123,7 +124,7 @@ holds only what applies across modules.
   (`auth_time`, else `iat`), never `iat` alone: a renewed token must not
   pass for a fresh sign-in.
 - **`cwt::verify` refuses any protected content type and any `typ` claim.**
-  Every purpose token (owner-KAS, game, credential attestation) is typed so
+  Every purpose token (owner-KAS, game, activity, credential attestation) is typed so
   it can never pass as a sign-in token. Keep any new verifier refusing
   typed CWTs, and make any new purpose token a `purpose_token::Profile`,
   with an audience no untyped token carries.
