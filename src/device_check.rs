@@ -1192,11 +1192,11 @@ fn extract_public_key_from_cert(cert_der: &[u8]) -> Result<Vec<u8>, DeviceCheckE
 
 #[derive(Debug)]
 #[allow(dead_code)]
-struct AuthenticatorData {
-    rp_id_hash: Vec<u8>,
-    rp_id_hash_str: String,
-    flags: u8,
-    counter: u32,
+pub(crate) struct AuthenticatorData {
+    pub(crate) rp_id_hash: Vec<u8>,
+    pub(crate) rp_id_hash_str: String,
+    pub(crate) flags: u8,
+    pub(crate) counter: u32,
 }
 
 /// The two App Attest environments. iOS release builds emit `appattest` and
@@ -1329,7 +1329,7 @@ struct AssertionObject {
 /// `SHA256(nonce)`, not `nonce`. `rpIdHash` must be the app the key was
 /// attested for (`app_id`, lowercase hex). The caller checks the counter,
 /// which means nothing until this has passed.
-fn verify_assertion(
+pub(crate) fn verify_assertion(
     assertion_b64: &str,
     client_data_hash: &[u8],
     public_key_der: &[u8],

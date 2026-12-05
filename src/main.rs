@@ -56,6 +56,9 @@ mod account;
 #[cfg(test)]
 mod account_tests;
 mod activity;
+mod age_range;
+#[cfg(test)]
+mod age_range_tests;
 mod agent;
 #[cfg(test)]
 mod agent_plane_tests;
@@ -77,6 +80,7 @@ mod entities;
 mod entitlements;
 mod ephemeral;
 mod game;
+mod geo;
 mod google_signin;
 mod guardian;
 mod identity;
@@ -495,6 +499,24 @@ pub struct AppState {
     /// Atomic take-once store for single-use WebAuthn ceremonies, App Attest
     /// challenges/tickets, OAuth nonces, and id_token replay tracking.
     pub ephemeral_store: ephemeral::EphemeralStore,
+    /// Optional local `.mmdb` GeoIP reader (`GEOIP_MMDB_PATH`) for resolving
+    /// coarse `arkavo_location` claims from the socket peer IP at passkey CWT
+    /// mint/renewal time. `None` when unset.
+    pub geo_ip: Arc<Option<geo::GeoIp>>,
+}
+
+impl AppState {
+    /// Resolve coarse geographic facts for `peer` using the configured local
+    /// GeoIP database. Returns `None` when GeoIP is unconfigured, no socket
+    /// peer address is present, or the IP does not map to a country.
+    pub fn lookup_location(
+        &self,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Option<authnz_rs::cwt::ArkavoLocation> {
+        let geo = self.geo_ip.as_ref().as_ref()?;
+        let addr = peer?;
+        geo.lookup(addr.ip())
+    }
 }
 
 /// The key material loaded at boot: attestation-envelope signing key, the
@@ -751,6 +773,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let geo_ip = geo::GeoIp::from_env().map_err(|e| format!("GeoIP config: {e}"))?;
+    if geo_ip.is_some() {
+        log::info!(
+            "GeoIP database loaded from {}; passkey auth CWTs will carry arkavo_location",
+            geo::ENV_GEOIP_MMDB_PATH
+        );
+    }
+
     // Create the app state
     let app_state = AppState {
         webauthn,
@@ -784,6 +814,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::var("APP_ATTEST_APP_ID").ok().as_deref(),
         )),
         ephemeral_store: ephemeral::EphemeralStore::new(redis_client.clone()),
+        geo_ip: Arc::new(geo_ip),
     };
 
     // OIDC provider configuration (issuer, JWKS, registered clients).
@@ -1069,6 +1100,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(generate_assertion_challenge).layer(ceremony_limit.clone()),
         )
         .route("/device-check/assert", post(finish_assertion))
+        // App Attest–bound Declared Age Range assertions: plain facts stored on
+        // the account row and carried on passkey auth CWTs as `arkavo_age_range`.
+        .route(
+            "/age-range/challenge",
+            get(age_range::issue_challenge).layer(ceremony_limit.clone()),
+        )
+        .route(
+            "/age-range",
+            post(age_range::submit_age_range).layer(ceremony_limit.clone()),
+        )
         // Agent delegation: a human (PE) delegates to an agent NPE (did:key).
         // Contract per arkavo-edge `arkavo-agent-auth` (issue #54).
         .route(
@@ -2500,6 +2541,7 @@ pub(crate) mod test_helpers {
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),
+            geo_ip: Arc::new(None),
         }
     }
 }

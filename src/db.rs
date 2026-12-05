@@ -9,6 +9,7 @@ use webauthn_rs::prelude::*;
 
 mod account;
 mod activity;
+mod age_range;
 mod agent_state;
 mod app_store;
 mod apple_tokens;

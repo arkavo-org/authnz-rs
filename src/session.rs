@@ -21,6 +21,7 @@ use crate::constants::{
     SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
 };
 use crate::db::{DynamoDBError, Session, SessionOpened};
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -259,6 +260,7 @@ pub async fn open_session(
         last_renewed_at: now,
         generation: 1,
         credential_hash: hash,
+        age_range: None,
     };
     if app_state.db_store.open_session(&session, now).await? == SessionOpened::Exists {
         return Err(SessionError::SessionExists);
@@ -351,6 +353,7 @@ fn device_key(session: &Session) -> Result<VerifyingKey, SessionError> {
 pub async fn refresh_session(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<crate::patreon::PatreonState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     Json(req): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, SessionError> {
     let Some(session) = app_state.db_store.get_session(&req.session_id).await? else {
@@ -397,6 +400,12 @@ pub async fn refresh_session(
         crate::authn::passkey_auth_claims(&app_state, &session.user_id, record.apple_linked)
             .with_arkavo_user(&arkavo_user)
             .with_auth_time(session.assertion_at);
+    if let Some(loc) = app_state.lookup_location(peer.map(|ConnectInfo(a)| a)) {
+        claims = claims.with_arkavo_location(loc);
+    }
+    if let Some(age_range) = session.age_range.clone() {
+        claims = claims.with_arkavo_age_range(age_range);
+    }
     // The await above may have crossed the 24h deadline; never sign a CWT
     // whose iat >= exp (which cwt::verify rejects as Malformed).
     if claims.iat >= deadline {

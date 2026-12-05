@@ -3635,6 +3635,7 @@ pub(crate) mod tests {
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
+            geo_ip: Arc::new(None),
         };
 
         let mut oidc = (*test_oidc_config()).clone();
@@ -3892,6 +3893,7 @@ pub(crate) mod tests {
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
+            geo_ip: Arc::new(None),
         };
 
         let mut oidc = (*test_oidc_config()).clone();

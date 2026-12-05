@@ -10,8 +10,10 @@
 //! enabling a DynamoDB TTL on the table later needs no code change; until
 //! then an ended session is deleted when a renewal is refused.
 
+use super::age_range;
 use super::agent_state::{classify, n, s};
 use super::{DynamoDBError, DynamoDBStore};
+use authnz_rs::cwt::ArkavoAgeRange;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
 use std::collections::HashMap;
@@ -20,7 +22,7 @@ use uuid::Uuid;
 /// `provider` of a session row.
 pub(crate) const SESSION_PROVIDER: &str = "session";
 
-fn link_pk(session_id: &Uuid) -> String {
+pub(super) fn link_pk(session_id: &Uuid) -> String {
     format!("{SESSION_PROVIDER}#{session_id}")
 }
 
@@ -38,6 +40,9 @@ pub struct Session {
     pub generation: u64,
     /// SHA-256 of the current credential string.
     pub credential_hash: Vec<u8>,
+    /// Optional App Attest–verified Declared Age Range facts attached to this
+    /// device session. Carried on renewals as `arkavo_age_range`.
+    pub age_range: Option<ArkavoAgeRange>,
 }
 
 /// Outcome of [`DynamoDBStore::open_session`].
@@ -136,6 +141,7 @@ impl DynamoDBStore {
             generation: u64::try_from(num(&item, "generation")?)
                 .map_err(|_| DynamoDBError::Internal("negative session generation".into()))?,
             credential_hash: bytes(&item, "credential_hash")?,
+            age_range: age_range::parse_age_range(&item, session_id),
         }))
     }
 
@@ -194,7 +200,7 @@ impl DynamoDBStore {
             .table_name(table)
             .key("link_pk", s(&link_pk(session_id)))
             .update_expression(
-                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key",
+                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key, age_range",
             )
             .condition_expression("attribute_exists(link_pk)")
             .expression_attribute_values(":t", n(ended_at))
