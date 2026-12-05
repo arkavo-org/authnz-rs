@@ -11,7 +11,7 @@
 
 use crate::AppState;
 use crate::db::{ActivitySecret, DynamoDBError, DynamoDBStore};
-use crate::owner_kas::refuse;
+use crate::mint::refuse;
 use crate::patreon::{PatreonError, PatreonState, TokenSealer};
 use authnz_rs::constants::{ACTIVITY_OWNER_CACHE_SECONDS, LOG_READER_ATTRIBUTE};
 use axum::Extension;

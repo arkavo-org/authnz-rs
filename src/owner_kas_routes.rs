@@ -12,7 +12,7 @@
 
 use crate::AppState;
 use crate::db::{RouteWrite, UserCredentials};
-use crate::owner_kas::refuse;
+use crate::mint::refuse;
 use authnz_rs::constants::{WEBAUTHN_RP_ID, WEBAUTHN_RP_ORIGIN};
 use authnz_rs::owner_kas_route::{self, MAX_BUNDLE_BYTES, RouteBundle, RouteError};
 use authnz_rs::owner_kas_token::is_route_id;

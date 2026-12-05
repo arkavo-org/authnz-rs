@@ -9,15 +9,17 @@
 //! stateless and does not check that the route exists.
 
 use crate::AppState;
+use crate::mint::{self, MintWindows, refuse};
 use authnz_rs::owner_kas_token::{self, LIFETIME_SECONDS, OwnerKasToken};
 use axum::Extension;
 use axum::body::Bytes;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+#[cfg(test)]
+use axum::http::header;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use chrono::Utc;
-use log::{error, info, warn};
+use log::{error, warn};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -27,7 +29,6 @@ const ERR_UNAUTHORIZED: &str = "unauthorized";
 const ERR_INVALID_REQUEST: &str = "invalid_request";
 const ERR_INVALID_ROUTE_ID: &str = "invalid_route_id";
 const ERR_INVALID_CNF_KEY: &str = "invalid_cnf_key";
-const ERR_RATE_LIMITED: &str = "rate_limited";
 const ERR_SERVER: &str = "server_error";
 
 /// Mints per account in the current minute, in process. Only Open and "Try
@@ -35,22 +36,14 @@ const ERR_SERVER: &str = "server_error";
 /// limit keeps one account from making identity sign without bound.
 #[derive(Default)]
 pub struct MintLimiter {
-    windows: Mutex<HashMap<Uuid, (i64, u32)>>,
+    windows: Mutex<MintWindows>,
 }
 
 impl MintLimiter {
     /// Count a mint for `user_id` at `now`, or the seconds until it may
     /// mint again.
     fn admit(&self, user_id: &Uuid, now: i64) -> Result<(), u64> {
-        const WINDOW: i64 = 60;
-        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (start, _)| now - *start < WINDOW);
-        let (start, count) = map.entry(*user_id).or_insert((now, 0));
-        if *count >= OWNER_KAS_MINTS_PER_MINUTE {
-            return Err((*start + WINDOW - now).max(1) as u64);
-        }
-        *count += 1;
-        Ok(())
+        mint::admit(&self.windows, OWNER_KAS_MINTS_PER_MINUTE, user_id, now)
     }
 }
 
@@ -58,15 +51,6 @@ impl MintLimiter {
 struct TokenRequest {
     route_id: String,
     cnf_key: String,
-}
-
-pub(crate) fn refuse(status: StatusCode, error: &str) -> Response {
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(serde_json::json!({ "error": error })),
-    )
-        .into_response()
 }
 
 /// `POST /owner-kas/token`, body `{"route_id", "cnf_key"}`.
@@ -102,29 +86,17 @@ pub(crate) async fn token_handler(
     };
 
     let now = Utc::now().timestamp();
-    if let Err(retry_after) = app_state.owner_kas_mints.admit(&user_id, now) {
-        warn!("audit owner_kas_token outcome=rate_limited user_id={user_id}");
-        let mut response = refuse(StatusCode::TOO_MANY_REQUESTS, ERR_RATE_LIMITED);
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, retry_after.into());
-        return response;
-    }
-
-    // Tokens outlive the account (#88): the row is the authority, and it
-    // holds the handle.
-    let user = match app_state.db_store.get_user_by_id(&user_id).await {
-        Ok(Some(user)) => user,
-        Ok(None) => {
-            warn!(
-                "audit owner_kas_token outcome=unauthorized reason=account_gone user_id={user_id}"
-            );
-            return refuse(StatusCode::UNAUTHORIZED, ERR_UNAUTHORIZED);
-        }
-        Err(e) => {
-            error!("owner-KAS token: account lookup failed for {user_id}: {e}");
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER);
-        }
+    let user = match mint::live_account(
+        &app_state,
+        &owner_kas_token::PROFILE,
+        &user_id,
+        app_state.owner_kas_mints.admit(&user_id, now),
+        &format!("user_id={user_id}"),
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(response) => return response,
     };
 
     // The route the token is for, from the same read the receiver gets its
@@ -183,29 +155,24 @@ pub(crate) async fn token_handler(
         y,
         handle: user.handle.to_lowercase(),
     };
-    let bytes = match owner_kas_token::mint(&token, &app_state.cwt_signing_key, &app_state.cwt_kid)
-    {
-        Ok(b) => b,
-        Err(e) => {
-            error!("Signing an owner-KAS token failed: {e}");
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER);
-        }
-    };
-    // The route id is routing data the relay sees too; the token is not
-    // logged.
-    info!(
-        "audit owner_kas_token outcome=issued user_id={user_id} route_id={}",
-        token.route_id
-    );
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(serde_json::json!({
-            "token": authnz_rs::cwt::encode_for_header(&bytes),
-            "expires_at": token.exp,
-            "route": bundle,
-        })),
-    )
-        .into_response()
+    // The route id is routing data the relay sees too.
+    match mint::issue(
+        &app_state,
+        &owner_kas_token::PROFILE,
+        &user_id,
+        &token.claims(),
+        &format!("route_id={}", token.route_id),
+    ) {
+        Ok(text) => mint::answer(
+            StatusCode::OK,
+            serde_json::json!({
+                "token": text,
+                "expires_at": token.exp,
+                "route": bundle,
+            }),
+        ),
+        Err(response) => response,
+    }
 }
 
 #[cfg(test)]

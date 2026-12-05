@@ -82,6 +82,7 @@ mod guardian;
 mod identity;
 mod listeners;
 mod market;
+mod mint;
 mod oidc;
 mod owner_kas;
 mod owner_kas_routes;
