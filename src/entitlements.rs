@@ -371,6 +371,8 @@ mod tests {
             "https://Patreon.arkavo.com/attr/campaign/value/123".to_string(),
             crate::constants::ENTITLEMENT_ONLINE_PLAY.to_string(),
             "https://ARKAVO.net/attr/network/value/anything".to_string(),
+            "https://arkavo.net/attr/log-reader/value/owner-00".to_string(),
+            "https://arkavo.net/attr/log-reader/value/audit-x".to_string(),
         ] {
             assert!(crate::constants::is_derived_only(&derived), "{derived}");
             assert!(
