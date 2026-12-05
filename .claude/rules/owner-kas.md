@@ -26,7 +26,8 @@ paths:
   `invalid_route_id` / `invalid_cnf_key` (decided before the account read);
   429 `rate_limited` + `Retry-After` past `OWNER_KAS_MINTS_PER_MINUTE` (30,
   in process). Stateless; the route's existence is not checked.
-- Format (`authnz_rs::owner_kas_token`): tag 61 + COSE_Sign1, ES256, protected
+- Format (`authnz_rs::owner_kas_token`, a profile of
+  `purpose_token`): tag 61 + COSE_Sign1, ES256, protected
   **content type `application/owner-kas+cwt`**, so `cwt::verify` refuses it
   everywhere in identity. Claims exactly `iss`, `sub` (bare UUID), `aud`
   `owner-kas:<route_id>`, `exp` = `iat` + 900, `iat`, `cti`, `cnf` `{1:
