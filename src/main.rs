@@ -1125,8 +1125,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(generate_assertion_challenge).layer(ceremony_limit.clone()),
         )
         .route("/device-check/assert", post(finish_assertion))
-        // App Attest–bound Declared Age Range assertions: plain facts stored on
-        // the account row and carried on passkey auth CWTs as `arkavo_age_range`.
+        // App Attest–bound Declared Age Range assertions: sealed as ML-KEM-1024
+        // TDF-CBOR on the device session row, referenced by `arkavo_facts_id`.
         .route(
             "/age-range/challenge",
             get(age_range::issue_challenge).layer(ceremony_limit.clone()),

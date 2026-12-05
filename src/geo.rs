@@ -2,12 +2,12 @@
 //!
 //! Resolves the socket peer IP (`ConnectInfo<SocketAddr>`) at passkey auth CWT
 //! mint and renewal time into an [`ArkavoLocation`] (`{ country, region? }`).
-//! Peer IPs are never read from `X-Forwarded-For`, never logged, and never
-//! persisted on the account row.
+//! Peer IPs are never read from `X-Forwarded-For`, and this module never logs
+//! or persists a peer IP or the location it resolves.
 //!
-//! Configured via `GEOIP_MMDB_PATH`. Unset or empty disables geolocation and
-//! omits `arkavo_location`; a set path that cannot be opened or parsed fails
-//! startup.
+//! Configured via `GEOIP_MMDB_PATH`. Unset or empty disables geolocation (no
+//! location in the facts bundle); a set path that cannot be opened or parsed, or an
+//! ASN database, fails startup.
 
 use authnz_rs::cwt::ArkavoLocation;
 use maxminddb::Reader;
@@ -60,12 +60,42 @@ impl GeoIp {
     }
 
     /// Load from `GEOIP_MMDB_PATH` when set and non-empty; `Ok(None)` when
-    /// unset or blank. Fails startup if the path is set but unreadable/invalid.
+    /// unset or blank. Fails startup if the path is set but unreadable,
+    /// invalid, or an ASN database. A path that is not UTF-8 is opened as is,
+    /// never read as unset.
     pub fn from_env() -> Result<Option<Self>, String> {
-        match std::env::var(ENV_GEOIP_MMDB_PATH) {
-            Ok(raw) if !raw.trim().is_empty() => Self::open(raw.trim()).map(Some),
-            _ => Ok(None),
+        let Some(raw) = std::env::var_os(ENV_GEOIP_MMDB_PATH) else {
+            return Ok(None);
+        };
+        let geo = match raw.to_str() {
+            Some(text) if text.trim().is_empty() => return Ok(None),
+            Some(text) => Self::open(text.trim())?,
+            None => Self::open(Path::new(&raw))?,
+        };
+        geo.check_database_type()?;
+        Ok(Some(geo))
+    }
+
+    /// A database must hold country records. An ASN database (GeoLite2's
+    /// free sibling, the likeliest mix-up) loads fine and resolves nothing,
+    /// so it fails startup; any other type without `country` or `city` in
+    /// its name is allowed with a warning.
+    fn check_database_type(&self) -> Result<(), String> {
+        let kind = self.reader.metadata().database_type.to_ascii_lowercase();
+        if kind.contains("asn") {
+            return Err(format!(
+                "{ENV_GEOIP_MMDB_PATH} names an ASN database ({}); it holds no countries",
+                self.reader.metadata().database_type
+            ));
         }
+        if !kind.contains("country") && !kind.contains("city") {
+            log::warn!(
+                "{ENV_GEOIP_MMDB_PATH} database type {:?} is not a country or city \
+                 database; no location is shared wherever it has no country",
+                self.reader.metadata().database_type
+            );
+        }
+        Ok(())
     }
 
     /// Resolve `ip` into coarse ISO country (and optional ISO 3166-2
@@ -118,6 +148,40 @@ pub(crate) mod test_support {
     ///
     /// Keeps tests self-contained without committing binary `.mmdb` fixtures.
     pub fn build_test_mmdb(entries: &[([u8; 4], &str, Option<&str>)]) -> Vec<u8> {
+        let keyed: Vec<(u128, &str, Option<&str>)> = entries
+            .iter()
+            .map(|(o, c, r)| (u32::from_be_bytes(*o) as u128, *c, *r))
+            .collect();
+        build_mmdb(&keyed, 4, "GeoLite2-City")
+    }
+
+    /// An `ip_version` 6 database, as production GeoLite2 ships: IPv4
+    /// entries live at `::a.b.c.d` (the reader walks 96 zero bits to them).
+    pub fn build_test_mmdb_v6(entries: &[(std::net::IpAddr, &str, Option<&str>)]) -> Vec<u8> {
+        let keyed: Vec<(u128, &str, Option<&str>)> = entries
+            .iter()
+            .map(|(ip, c, r)| {
+                let key = match ip {
+                    std::net::IpAddr::V4(v4) => u32::from(*v4) as u128,
+                    std::net::IpAddr::V6(v6) => u128::from(*v6),
+                };
+                (key, *c, *r)
+            })
+            .collect();
+        build_mmdb(&keyed, 6, "GeoLite2-City")
+    }
+
+    /// A database of `database_type` with one IPv4 entry.
+    pub fn build_test_mmdb_typed(database_type: &str) -> Vec<u8> {
+        build_mmdb(&[(u32::from_be_bytes([203, 0, 113, 10]) as u128, "US", None)], 4, database_type)
+    }
+
+    fn build_mmdb(
+        entries: &[(u128, &str, Option<&str>)],
+        ip_version: u16,
+        database_type: &str,
+    ) -> Vec<u8> {
+        let width: u32 = if ip_version == 6 { 128 } else { 32 };
         // Data section: one map per entry, storing offsets into the data section.
         let mut data = Vec::new();
         let mut offsets = Vec::with_capacity(entries.len());
@@ -135,10 +199,10 @@ pub(crate) mod test_support {
         nodes[0] = [EMPTY, EMPTY];
 
         let mut leaf_links: Vec<(usize, usize, usize)> = Vec::new(); // (node_idx, bit, data_offset)
-        for (i, (octets, _, _)) in entries.iter().enumerate() {
-            let bits = u32::from_be_bytes(*octets);
+        for (i, (bits, _, _)) in entries.iter().enumerate() {
+            let bits = *bits;
             let mut cur = 0usize;
-            for shift in (1..32).rev() {
+            for shift in (1..width).rev() {
                 let bit = ((bits >> shift) & 1) as usize;
                 let next = nodes[cur][bit];
                 if next == EMPTY {
@@ -176,7 +240,7 @@ pub(crate) mod test_support {
         out.extend_from_slice(&data);
         // Metadata marker + minimal metadata map.
         out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
-        encode_metadata(&mut out, node_count);
+        encode_metadata(&mut out, node_count, ip_version, database_type);
         out
     }
 
@@ -236,16 +300,16 @@ pub(crate) mod test_support {
         buf.extend_from_slice(&v.to_be_bytes());
     }
 
-    fn encode_metadata(buf: &mut Vec<u8>, node_count: u32) {
+    fn encode_metadata(buf: &mut Vec<u8>, node_count: u32, ip_version: u16, database_type: &str) {
         encode_map_header(buf, 9);
         encode_utf8(buf, "node_count");
         encode_uint32(buf, node_count);
         encode_utf8(buf, "record_size");
         encode_uint16(buf, 24);
         encode_utf8(buf, "ip_version");
-        encode_uint16(buf, 4);
+        encode_uint16(buf, ip_version);
         encode_utf8(buf, "database_type");
-        encode_utf8(buf, "GeoLite2-City");
+        encode_utf8(buf, database_type);
         encode_utf8(buf, "binary_format_major_version");
         encode_uint16(buf, 2);
         encode_utf8(buf, "binary_format_minor_version");
@@ -317,6 +381,43 @@ mod tests {
         assert_eq!(geo.lookup(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
         assert_eq!(geo.lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), None);
         assert_eq!(geo.lookup(IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+    }
+
+    /// Production GeoLite2 is an IPv6 tree: native IPv6 peers, IPv4 peers
+    /// and IPv4-mapped peers must all resolve in it.
+    #[test]
+    fn resolves_ipv4_ipv6_and_mapped_peers_in_an_ipv6_tree() {
+        let v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let geo = GeoIp::from_bytes(build_test_mmdb_v6(&[
+            (IpAddr::V6(v6), "nl", Some("nh")),
+            (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), "US", Some("TX")),
+        ]))
+        .unwrap();
+        assert_eq!(
+            geo.lookup(IpAddr::V6(v6)),
+            Some(ArkavoLocation {
+                country: "NL".into(),
+                region: Some("NL-NH".into()),
+            })
+        );
+        let us_tx = Some(ArkavoLocation {
+            country: "US".into(),
+            region: Some("US-TX".into()),
+        });
+        let v4 = Ipv4Addr::new(203, 0, 113, 10);
+        assert_eq!(geo.lookup(IpAddr::V4(v4)), us_tx);
+        assert_eq!(geo.lookup(IpAddr::V6(v4.to_ipv6_mapped())), us_tx);
+        assert_eq!(geo.lookup(IpAddr::V6("2001:db8::2".parse().unwrap())), None);
+    }
+
+    #[test]
+    fn an_asn_database_is_refused_and_other_types_load() {
+        let asn = GeoIp::from_bytes(build_test_mmdb_typed("GeoLite2-ASN")).unwrap();
+        assert!(asn.check_database_type().is_err());
+        for kind in ["GeoLite2-Country", "GeoIP2-City", "DBIP-City-Lite", "Some-Other-Type"] {
+            let geo = GeoIp::from_bytes(build_test_mmdb_typed(kind)).unwrap();
+            assert!(geo.check_database_type().is_ok(), "{kind}");
+        }
     }
 
     #[test]

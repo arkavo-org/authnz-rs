@@ -17,6 +17,9 @@ public key and referenced from passkey auth CWTs via a compact opaque
   `GEOIP_MMDB_PATH` alone fails startup.
 - **Zero logging:** Neither peer IPs, locations, age ranges, nor TDF payloads
   are ever logged.
+- **App set required:** Both age-range routes answer `503` while
+  `APP_ATTEST_APP_ID` is empty: with no app set, an app under any Apple team
+  could bind a key and claim any age.
 
 `arkavo_facts_id` appears **only on passkey auth CWTs** (`POST /authenticate`,
 `POST /age-range`, `POST /session/refresh`) and is omitted when neither fact is
@@ -34,7 +37,7 @@ access tokens, DeviceCheck assertion tokens, or purpose tokens.
 | `FACTS_KAS_MLKEM_PUBLIC_KEY_PATH` | Path to the platform KAS's ML-KEM-1024 SPKI `PUBLIC KEY` PEM (OID `2.16.840.1.101.3.4.4.3`). |
 | `FACTS_KAS_MLKEM_KID` | KAS key ID written into `keyAccess[0].kid` (required for `mlkem-wrapped`). |
 | `FACTS_POLICY_ATTRIBUTE` | Optional TDF policy attribute FQN (default `https://arkavo.net/attr/subject-facts/value/read`). |
-| `GEOIP_MMDB_PATH` | Optional local MaxMind DB (`.mmdb`) path for server-side IP geolocation from `ConnectInfo<SocketAddr>` (never `X-Forwarded-For`). Requires `FACTS_KAS_*`. |
+| `GEOIP_MMDB_PATH` | Optional local MaxMind DB (`.mmdb`) path for server-side IP geolocation from `ConnectInfo<SocketAddr>` (never `X-Forwarded-For`). Requires `FACTS_KAS_*`. Startup fails when the file cannot be opened or parsed, or is an ASN database (it loads but holds no countries); another type whose name says neither country nor city loads with a warning. IPv4, IPv6 and IPv4-mapped peers resolve in both IPv4 and IPv6 databases. |
 
 ## Encrypted TDF-CBOR Payloads
 
@@ -63,14 +66,26 @@ with `FACTS_POLICY_ATTRIBUTE`, and protected by an `HS256` `policyBinding` and
 
 - Stored as opaque binary attribute `age_range_tdf` on the device-bound session
   row (`identity_links`, `session#<id>`, max 24 h); removed when the session
-  retires or is deleted.
+  retires or is deleted. A session that is simply abandoned keeps its row,
+  `age_range_tdf` included, until DynamoDB TTL on `expires_at` removes it
+  ([DEPLOYMENT_GUIDE](DEPLOYMENT_GUIDE.md), "Passkey sessions") or the
+  account is deleted.
+- Another device's session never inherits it: attaching it takes the
+  session's own device key (`sessionProof`, below).
 - On `POST /session/refresh`, `authnz-rs` copies `age_range_tdf` verbatim into
-  the new `FactsBundle` without decrypting it.
+  the new `FactsBundle` without decrypting it. A renewal that read the row
+  just before an age range was attached re-mints from the new row
+  (`age_range_rev`), so the renewed token references it.
 - `bracket` is server-computed for OpenTDF's `IN` / `NOT_IN` subject mappings:
   `"<lo>-<hi>"`, `"<lo>+"`, or `"0-<hi>"`.
-- Allowed `declaration` values: `self_declared`, `guardian_declared`,
-  `confirmed`, `checked_by_other_method`, `guardian_checked_by_other_method`,
-  `government_id_checked`, `payment_checked`, `unknown`.
+- `declaration`: optional source from Apple's `AgeRangeDeclaration`, in
+  snake_case: `self_declared`, `guardian_declared`, `confirmed`, and the six
+  cases Apple has deprecated but shipping OS versions still deliver:
+  `payment_checked`, `government_id_checked`, `checked_by_other_method`,
+  `guardian_payment_checked`, `guardian_government_id_checked`,
+  `guardian_checked_by_other_method`. Any other lowercase snake_case token (a
+  case Apple adds later) is accepted and stored as `unknown`, which claims
+  nothing; anything else is 400. The client signs the token it sent.
 
 ### 2. Location TDF (minted per passkey CWT, never stored on the session)
 
@@ -89,7 +104,8 @@ with `FACTS_POLICY_ATTRIBUTE`, and protected by an `HS256` `policyBinding` and
 ```
 
 - `country`: ISO 3166-1 alpha-2 uppercase country code.
-- `region`: optional ISO 3166-2 uppercase subdivision code (`<COUNTRY>-<SUB>`).
+- `region`: optional ISO 3166-2 uppercase subdivision code (`<COUNTRY>-<SUB>`),
+  omitted when the database has none for the IP.
 - Re-resolved from `ConnectInfo<SocketAddr>` on every `POST /session/refresh`
   so traveling viewers get their current region automatically.
 
@@ -112,7 +128,9 @@ group). Returns a single-use 300 s challenge bound to the caller's account:
 Requires a valid passkey auth CWT in `X-Auth-Token` (`ceremony` rate-limit
 group). After opening a session via `POST /session`, the client signs the
 SHA-256 of the canonical newline-delimited payload with its bound App Attest
-key (`DCAppAttestService.generateAssertion`):
+key (`DCAppAttestService.generateAssertion`), and signs the same payload with
+the session's device key (the key given to `POST /session`; ES256 over the
+UTF-8 bytes, raw r‖s, base64url, as for `POST /session/refresh`):
 
 ```text
 arkavo-age-range-v1
@@ -131,15 +149,27 @@ Request body:
   "challenge": "<challenge>",
   "keyId": "<App Attest keyId>",
   "assertion": "<standard base64 CBOR assertion>",
+  "sessionProof": "<base64url raw r||s signature by the session device key>",
   "lowerBound": 18,
   "upperBound": null,
   "declaration": "self_declared"
 }
 ```
 
-Identity verifies the single-use challenge, session ownership/liveness, device
-ownership, `APP_ATTEST_APP_ID` (when set), App Attest signature, and monotonic
-counter; seals `age_range` as an ML-KEM-1024 TDF-CBOR onto `session#<id>`;
+The session proof means another device bound to the account cannot attach its
+answer to a session it did not open, because it does not hold that session's
+key. (`POST /session` accepts any P-256 key, so the proof shows the session's
+key co-signed, not that it lives in the same hardware as the App Attest key.)
+
+Identity verifies the single-use challenge, session ownership and liveness,
+that the caller's token has not passed its `exp` (401 `token has expired`),
+`sessionProof` against the session's device key (401 otherwise, checked before
+the App Attest key so a refusal never spends its counter), device ownership,
+the binding's app against `APP_ATTEST_APP_ID`, the App Attest signature, the
+strictly monotonic counter (400 when it does not increase, including when a
+concurrent request advanced it first), that the account still exists (401),
+and seals the answer. Every refusal comes before anything is written. It then
+advances the counter; stores the ML-KEM-1024 TDF-CBOR on `session#<id>`;
 stores the encrypted `FactsBundle` in `EphemeralStore` (TTL = token lifetime);
 and returns a fresh passkey auth CWT carrying `arkavo_facts_id` and
 `arkavo_age_shared: true` (preserving `auth_time` and capped at

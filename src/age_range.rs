@@ -5,7 +5,8 @@
 //! - `POST /age-range`: authenticated with a passkey auth CWT in
 //!   `X-Auth-Token`; verifies an Apple App Attest assertion from one of the
 //!   account's bound devices whose `clientDataHash` commits to the challenge,
-//!   the target `sessionId`, and the exact age-range fields, encrypts the
+//!   the target `sessionId`, and the exact age-range fields, plus the session
+//!   device key's signature over the same message, encrypts the
 //!   facts as an ML-KEM-1024 TDF-CBOR envelope to `opentdf-platform`'s KAS key,
 //!   stores the TDF bytes on that device-bound passkey session (`session#<id>`),
 //!   and returns a fresh passkey auth CWT carrying `arkavo_facts_id`.
@@ -27,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::Utc;
 use log::{error, info, warn};
+use p256::ecdsa::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -39,17 +41,25 @@ pub(crate) const EPH_NS_AGE_RANGE_CHALLENGE: &str = "age_range_challenge";
 /// Upper sanity bound for reported age years.
 const MAX_AGE_YEARS: u8 = 150;
 
-/// Recognized `DeclaredAgeRange` declaration sources (Apple `AgeRangeDeclaration`).
-const ALLOWED_DECLARATIONS: &[&str] = &[
+/// Apple's `AgeRangeService.AgeRangeDeclaration` cases (iOS/macOS 26), in
+/// snake_case. Six are deprecated but still delivered by shipping OS versions.
+const APPLE_DECLARATIONS: &[&str] = &[
     "self_declared",
     "guardian_declared",
     "confirmed",
-    "checked_by_other_method",
-    "guardian_checked_by_other_method",
-    "government_id_checked",
     "payment_checked",
-    "unknown",
+    "government_id_checked",
+    "checked_by_other_method",
+    "guardian_payment_checked",
+    "guardian_government_id_checked",
+    "guardian_checked_by_other_method",
 ];
+/// Stored for a well-formed declaration that is not one of
+/// [`APPLE_DECLARATIONS`] (a case Apple adds later, or a client's own
+/// `@unknown default`): it claims nothing, so no policy can grant on it.
+pub(crate) const UNKNOWN_DECLARATION: &str = "unknown";
+/// Longest declaration token accepted on the wire.
+const MAX_DECLARATION_LEN: usize = 64;
 
 /// Canonical newline-delimited payload committed into App Attest
 /// `clientDataHash = SHA256(age_range_message(...))`.
@@ -98,10 +108,22 @@ pub fn validate_age_range(
     let declaration = match declaration {
         None => None,
         Some(raw) => {
-            if !ALLOWED_DECLARATIONS.contains(&raw) {
-                return Err("unsupported declaration value");
+            // A lowercase snake_case token: it is a line of the signed
+            // message, so it can never carry a newline.
+            let well_formed = !raw.is_empty()
+                && raw.len() <= MAX_DECLARATION_LEN
+                && raw.starts_with(|c: char| c.is_ascii_lowercase())
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !well_formed {
+                return Err("declaration must be a lowercase snake_case token");
             }
-            Some(raw.to_string())
+            if APPLE_DECLARATIONS.contains(&raw) {
+                Some(raw.to_string())
+            } else {
+                Some(UNKNOWN_DECLARATION.to_string())
+            }
         }
     };
     Ok(ArkavoAgeRange {
@@ -165,6 +187,10 @@ pub struct SubmitAgeRangeRequest {
     pub challenge: String,
     pub key_id: String,
     pub assertion: String,
+    /// Raw r‖s ES256 signature (base64url) by the session's device key over
+    /// [`age_range_message`]: proves the device that opened `session_id`
+    /// asked for this, not merely another device bound to the account.
+    pub session_proof: String,
     #[serde(default)]
     pub lower_bound: Option<u8>,
     #[serde(default)]
@@ -206,6 +232,19 @@ pub struct SubmitAgeRangeResponse {
     pub age_range: AgeRangeView,
 }
 
+/// Refuse unless `APP_ATTEST_APP_ID` names the apps trusted to vouch for an
+/// age. Unlike a DeviceCheck assertion, which only proves a genuine device,
+/// this route writes a fact a policy grants on: with no app set, any app
+/// under any Apple team could bind a key and claim any age.
+fn require_app_ids(app_state: &AppState) -> Result<(), AgeRangeError> {
+    if app_state.app_attest_app_id.is_empty() {
+        return Err(AgeRangeError::ServiceUnavailable(
+            "APP_ATTEST_APP_ID is not configured".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `GET /age-range/challenge`: issue a single-use challenge bound to the
 /// authenticated account for an App Attest age-range assertion.
 pub async fn issue_challenge(
@@ -214,6 +253,7 @@ pub async fn issue_challenge(
 ) -> Result<Response, AgeRangeError> {
     let (user_id, _) = crate::agent::verify_passkey_auth_claims(&app_state, &headers)
         .map_err(|_| AgeRangeError::Unauthorized("valid passkey auth CWT required".into()))?;
+    require_app_ids(&app_state)?;
     if !app_state.db_store.is_account_live(&user_id).await? {
         return Err(AgeRangeError::Unauthorized("account does not exist".into()));
     }
@@ -243,8 +283,9 @@ pub async fn issue_challenge(
 }
 
 /// `POST /age-range`: verify an App Attest–bound age-range assertion, attach
-/// the plain facts to the caller's live device session, and return a fresh
-/// passkey auth CWT carrying `arkavo_age_range` (and current `arkavo_location`).
+/// the sealed answer to the caller's live device session, and return a fresh
+/// passkey auth CWT whose `arkavo_facts_id` references it (and the current
+/// location).
 pub async fn submit_age_range(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<crate::patreon::PatreonState>,
@@ -274,11 +315,13 @@ pub async fn submit_age_range(
     if req.challenge.trim().is_empty()
         || req.key_id.trim().is_empty()
         || req.assertion.trim().is_empty()
+        || req.session_proof.trim().is_empty()
     {
         return Err(AgeRangeError::BadRequest(
-            "challenge, keyId and assertion are required".into(),
+            "challenge, keyId, assertion and sessionProof are required".into(),
         ));
     }
+    require_app_ids(&app_state)?;
 
     // Consume challenge atomically so it cannot be replayed.
     let expected_user_id: Uuid = app_state
@@ -317,6 +360,41 @@ pub async fn submit_age_range(
     if now >= session_deadline || now >= session.last_renewed_at + SESSION_IDLE_LIMIT_SECONDS {
         return Err(AgeRangeError::Unauthorized("session has expired".into()));
     }
+    // The answer's token never outlives the caller's token or the session
+    // (renewal is the only path that extends expiry). Refuse a caller whose
+    // token is already past that here, before anything is written: `verify`
+    // accepts a token up to 60 s past `exp`.
+    let cap = caller_claims.exp.min(session_deadline);
+    if now >= cap {
+        return Err(AgeRangeError::Unauthorized("token has expired".into()));
+    }
+
+    // The same message is committed into the App Attest `clientDataHash` and
+    // signed by the session's device key.
+    let message = age_range_message(
+        &req.challenge,
+        &req.session_id,
+        req.lower_bound,
+        req.upper_bound,
+        req.declaration.as_deref(),
+    );
+
+    // The session's own device key must co-sign, so another device bound to
+    // the account cannot attach its answer to this session. Checked before
+    // the App Attest binding is read, so a refusal never spends its counter.
+    let session_key = VerifyingKey::from_sec1_bytes(&session.public_key).map_err(|_| {
+        error!(
+            "Session {} holds an unreadable device key",
+            session.session_id
+        );
+        AgeRangeError::Internal
+    })?;
+    if !crate::session::signature_verifies(&session_key, &message, &req.session_proof) {
+        return Err(AgeRangeError::Unauthorized(
+            "sessionProof is not the session device key's signature over the age-range message"
+                .into(),
+        ));
+    }
 
     // Look up the bound App Attest key and verify ownership.
     let binding = app_state
@@ -331,9 +409,7 @@ pub async fn submit_age_range(
         );
         return Err(AgeRangeError::Forbidden("attested device not found".into()));
     }
-    if !app_state.app_attest_app_id.is_empty()
-        && !app_state.app_attest_app_id.contains(&binding.app_id)
-    {
+    if !crate::device_check::app_id_is_accepted(&binding.app_id, &app_state.app_attest_app_id) {
         warn!(
             "Age-range assertion binding app_id {} is not in APP_ATTEST_APP_ID",
             binding.app_id
@@ -343,13 +419,6 @@ pub async fn submit_age_range(
 
     // Commit challenge, session id and age-range fields into clientDataHash
     // and verify the hardware-backed App Attest assertion.
-    let message = age_range_message(
-        &req.challenge,
-        &req.session_id,
-        req.lower_bound,
-        req.upper_bound,
-        req.declaration.as_deref(),
-    );
     let client_data_hash = Sha256::digest(message.as_bytes());
     let auth_data = verify_assertion(
         &req.assertion,
@@ -375,17 +444,33 @@ pub async fn submit_age_range(
             "assertion counter must increment".into(),
         ));
     }
-    app_state
-        .db_store
-        .update_device_counter(&req.key_id, auth_data.counter, binding.counter)
-        .await?;
-
+    // The last refusals before the writes: a deleted account or a sealing
+    // failure spends no counter and stores nothing.
+    let Some(record) = app_state.db_store.get_user_by_id(&user_id).await? else {
+        return Err(AgeRangeError::Unauthorized("account does not exist".into()));
+    };
     let age_range_tdf = sealer
         .seal_age_range(&user_id, &req.session_id, session_deadline, &age_range)
         .map_err(|e| {
             error!("Failed to seal age_range TDF-CBOR for {user_id}: {e}");
             AgeRangeError::Internal
         })?;
+
+    // A concurrent assertion that advanced the counter first is the same
+    // refusal as a sequential replay, not a storage error.
+    match app_state
+        .db_store
+        .update_device_counter(&req.key_id, auth_data.counter, binding.counter)
+        .await
+    {
+        Ok(()) => {}
+        Err(DynamoDBError::ConditionalConflict) => {
+            return Err(AgeRangeError::BadRequest(
+                "assertion counter must increment".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
 
     let attached = app_state
         .db_store
@@ -394,10 +479,6 @@ pub async fn submit_age_range(
     if !attached {
         return Err(AgeRangeError::Forbidden("session not found".into()));
     }
-
-    let Some(record) = app_state.db_store.get_user_by_id(&user_id).await? else {
-        return Err(AgeRangeError::Unauthorized("account does not exist".into()));
-    };
 
     let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
@@ -408,10 +489,9 @@ pub async fn submit_age_range(
         crate::authn::passkey_auth_claims(&app_state, &record.user_id, record.apple_linked)
             .with_arkavo_user(&arkavo_user)
             .with_auth_time(asserted_at);
-    // Never extend token lifetime past the caller's existing token or session
-    // deadline: session renewal (`POST /session/refresh`) is the only path
-    // that extends expiry.
-    let cap = caller_claims.exp.min(session_deadline);
+    // `cap` was checked before the writes; the awaits since may have crossed
+    // it. The stored answer stands (it was verified) and rides the next
+    // renewal, but no CWT with iat >= exp is ever signed.
     if claims.iat >= cap {
         return Err(AgeRangeError::Unauthorized("token has expired".into()));
     }
@@ -504,7 +584,26 @@ mod tests {
         assert!(validate_age_range(Some(18), Some(15), None, 1).is_err());
         assert!(validate_age_range(Some(151), None, None, 1).is_err());
         assert!(validate_age_range(None, Some(200), None, 1).is_err());
-        assert!(validate_age_range(Some(18), None, Some("bogus"), 1).is_err());
         assert!(validate_age_range(Some(18), None, Some(""), 1).is_err());
+        assert!(validate_age_range(Some(18), None, Some("Self_Declared"), 1).is_err());
+        assert!(validate_age_range(Some(18), None, Some("self_declared\n21"), 1).is_err());
+        assert!(validate_age_range(Some(18), None, Some("_x"), 1).is_err());
+        assert!(validate_age_range(Some(18), None, Some(&"a".repeat(65)), 1).is_err());
+    }
+
+    /// Every Apple case is kept as is; a well-formed token Apple may add
+    /// later is stored as `unknown`, never refused and never trusted.
+    #[test]
+    fn declarations_are_apple_cases_or_unknown() {
+        for case in APPLE_DECLARATIONS {
+            let a = validate_age_range(Some(18), None, Some(case), 1).unwrap();
+            assert_eq!(a.declaration.as_deref(), Some(*case));
+        }
+        for later in ["bogus", "unknown", "biometric_checked"] {
+            let a = validate_age_range(Some(18), None, Some(later), 1).unwrap();
+            assert_eq!(a.declaration.as_deref(), Some(UNKNOWN_DECLARATION));
+        }
+        assert!(APPLE_DECLARATIONS.contains(&"guardian_payment_checked"));
+        assert!(APPLE_DECLARATIONS.contains(&"guardian_government_id_checked"));
     }
 }

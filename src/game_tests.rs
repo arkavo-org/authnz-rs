@@ -287,6 +287,7 @@ impl Fixture {
             generation: 1,
             credential_hash: vec![7; 32],
             age_range_tdf: None,
+            age_range_rev: 0,
         };
         assert_eq!(
             store.open_session(&row, now).await.unwrap(),

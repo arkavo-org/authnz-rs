@@ -205,10 +205,18 @@ paths:
   65-byte X9.63 device key), `assertion_at`, `created_at`, `last_renewed_at`,
   `generation` (N), `credential_hash` (B, SHA-256 of the current
   credential), `expires_at` (N, `assertion_at + SESSION_MAX_SECONDS`, for a
-  TTL that is not enabled yet). Written by `POST /session` on
+  TTL that is not enabled yet), `age_range_tdf` (B, optional: the ML-KEM-1024
+  TDF-CBOR age range, never decrypted here; `db/age_range.rs`) and
+  `age_range_rev` (N, optional, absent = 0). Written
+  by `POST /session` on
   `attribute_not_exists(link_pk)`, then an `is_account_live` re-check that
   deletes it if the account died meanwhile. Renewal rotates it with one
-  `UpdateItem` on `generation = :gen AND credential_hash = :old`. Deleted on
+  `UpdateItem` on `generation = :gen AND credential_hash = :old` and the
+  `age_range_rev` it read (`attribute_not_exists` when 0); a renewal that
+  lost only on `age_range_rev` re-mints once from the new row.
+  `POST /age-range` sets `age_range_tdf` and `ADD age_range_rev 1` on
+  `attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND user_id =
+  :uid`. Retiring removes both. Deleted on
   sign-out and on a refused renewal that ends it (idle, expired, reused,
   account deleted). No `token_*` attribute and not `provider = passkey`, so
   the sweep's `delete_identity_links_of` removes it. Read consistently by

@@ -95,7 +95,12 @@ arkavo-session-refresh-v1
 - The old credential is now spent. Store the new one before using the token.
 - `token` is a passkey auth CWT, the same shape as `POST /authenticate`'s,
   with the entitlements, roles, publishing suspension and
-  `arkavo_apple_linked` read again now. It adds `auth_time` = the time of
+  `arkavo_apple_linked` read again now. When subject facts are configured
+  it carries `arkavo_facts_id`, a reference to an encrypted bundle holding
+  the location resolved from this request's peer IP and the session's age
+  range when one was attached (then also `arkavo_age_shared: true`;
+  [age-range-and-location.md](age-range-and-location.md)). It adds
+  `auth_time` = the time of
   the assertion that opened the session. Its `exp` never passes
   `sessionExpiresAt`.
 - A renewed token never counts as a recent passkey assertion: adding a
@@ -159,7 +164,10 @@ with and ends a game session (`arkavo-game-session-open-v1`,
 game-token mints for this device, which outlives the session, so a client
 that holds a game session keeps the device key after the session has ended.
 Signing out ends the session's game session too. The session is not
-changed by any of these. Every message the key signs starts with a fixed context
+changed by any of these. It also co-signs an age-range answer
+(`arkavo-age-range-v1`, `sessionProof` on `POST /age-range`), which attaches
+the encrypted age range to this session's row; renewals then reference it
+through `arkavo_facts_id`. Every message the key signs starts with a fixed context
 line. A client library must never sign caller-supplied bytes with it: the
 sign-out message is only a context line and the session id, so raw signing
 would let another party obtain one.

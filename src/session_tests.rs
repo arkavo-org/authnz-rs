@@ -336,6 +336,7 @@ impl Harness {
             generation: 1,
             credential_hash: Sha256::digest(credential.as_bytes()).to_vec(),
             age_range_tdf: None,
+            age_range_rev: 0,
         };
         self.state
             .db_store

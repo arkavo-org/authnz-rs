@@ -30,7 +30,9 @@ paths:
   `session_id` + the current single-use credential (`<generation>.<secret>`).
   The proof is checked **before** the row is touched, then idle, absolute and
   account liveness, then one conditional `UpdateItem` on the generation and
-  hash rotates the credential. A presented generation below the stored one
+  hash (and the `age_range_rev` it read) rotates the credential; losing
+  only on `age_range_rev` (an age range attached meanwhile) re-mints once
+  from the new row. A presented generation below the stored one
   is reuse (RFC 9700): the session is deleted. Re-reads entitlements and the
   publishing suspension (`oidc::arkavo_user_claims`); a suspension does not
   end the session. Every refusal is 401 `{"error":"session_ended","reason"}`.
@@ -51,6 +53,10 @@ paths:
   (`db/session.rs`); `expires_at` is written for a future TTL. The deletion
   sweep's link step removes them.
 - Signatures are raw r‖s (64 bytes), never DER.
+- Besides the session and game contexts, the device key signs
+  `arkavo-age-range-v1` (`sessionProof` on `POST /age-range`, `age_range.rs`,
+  over the same message as the App Attest assertion), so only the device that
+  opened a session attaches an age range to it.
 
 ## passkeys.rs: Passkey credential attestations (#104, catalog v2)
 

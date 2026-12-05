@@ -43,6 +43,10 @@ pub struct Session {
     /// verified Declared Age Range for `opentdf-platform`. Never decrypted by
     /// `authnz-rs`; copied verbatim into `FactsBundle` on renewal.
     pub age_range_tdf: Option<Vec<u8>>,
+    /// How many times an age range was written to the row (0 = never). The
+    /// rotation is conditional on it, so a renewal never mints from a row
+    /// read before an age range was attached.
+    pub age_range_rev: u64,
 }
 
 /// Outcome of [`DynamoDBStore::open_session`].
@@ -142,22 +146,30 @@ impl DynamoDBStore {
                 .map_err(|_| DynamoDBError::Internal("negative session generation".into()))?,
             credential_hash: bytes(&item, "credential_hash")?,
             age_range_tdf: age_range::parse_age_range_tdf(&item, session_id),
+            age_range_rev: age_range::parse_age_range_rev(&item)?,
         }))
     }
 
     /// Rotate the credential: one conditional write on the generation and
-    /// hash the caller presented. `false` when the condition failed (the
-    /// session was renewed or deleted meanwhile); the caller re-reads.
+    /// hash the caller presented, and on the `age_range_rev` it read. `false`
+    /// when the condition failed (the session was renewed, ended, or given an
+    /// age range meanwhile); the caller re-reads.
     pub async fn rotate_session(
         &self,
         session_id: &Uuid,
         from_generation: u64,
         from_hash: &[u8],
         new_hash: &[u8],
+        age_range_rev: u64,
         now: i64,
     ) -> Result<bool, DynamoDBError> {
         let table = &self.identity_links_table;
-        let result = self
+        let age_range_unchanged = if age_range_rev == 0 {
+            "attribute_not_exists(age_range_rev)"
+        } else {
+            "age_range_rev = :rev"
+        };
+        let mut update = self
             .client
             .update_item()
             .table_name(table)
@@ -165,16 +177,18 @@ impl DynamoDBStore {
             .update_expression(
                 "SET generation = :next, credential_hash = :new, last_renewed_at = :now",
             )
-            .condition_expression(
-                "attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND generation = :gen AND credential_hash = :old",
-            )
+            .condition_expression(format!(
+                "attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND generation = :gen AND credential_hash = :old AND {age_range_unchanged}"
+            ))
             .expression_attribute_values(":gen", n(from_generation))
             .expression_attribute_values(":next", n(from_generation + 1))
             .expression_attribute_values(":old", AttributeValue::B(Blob::new(from_hash.to_vec())))
             .expression_attribute_values(":new", AttributeValue::B(Blob::new(new_hash.to_vec())))
-            .expression_attribute_values(":now", n(now))
-            .send()
-            .await;
+            .expression_attribute_values(":now", n(now));
+        if age_range_rev != 0 {
+            update = update.expression_attribute_values(":rev", n(age_range_rev));
+        }
+        let result = update.send().await;
         match result {
             Ok(_) => Ok(true),
             Err(e) => match classify(e, table) {
@@ -200,7 +214,7 @@ impl DynamoDBStore {
             .table_name(table)
             .key("link_pk", s(&link_pk(session_id)))
             .update_expression(
-                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key, age_range_tdf",
+                "SET ended_at = if_not_exists(ended_at, :t), ended_reason = if_not_exists(ended_reason, :r) REMOVE credential_hash, public_key, age_range_tdf, age_range_rev",
             )
             .condition_expression("attribute_exists(link_pk)")
             .expression_attribute_values(":t", n(ended_at))

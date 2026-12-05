@@ -119,6 +119,7 @@ pub struct ArkavoLocation {
     pub country: String,
     /// ISO 3166-2 subdivision code, uppercase (e.g. `"US-TX"`), omitted when
     /// the database has no subdivision for this IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
 }
 

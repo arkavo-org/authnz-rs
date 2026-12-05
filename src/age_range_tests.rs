@@ -11,7 +11,9 @@ use crate::device_check::{AppEnv, DeviceBinding, verify_assertion};
 use crate::facts::test_support::TestFactsKas;
 use crate::facts::{get_facts, store_facts_bundle};
 use crate::geo::test_support::test_geo_ip;
-use crate::session::{open_message, open_session, refresh_message, refresh_session};
+use crate::session::{
+    open_message, open_session, refresh_message, refresh_session, signout_message, signout_session,
+};
 use authnz_rs::cwt::{ArkavoAgeRange, ArkavoLocation};
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -125,6 +127,34 @@ fn claims_of(state: &AppState, token: &str) -> crate::cwt::ArkavoClaims {
     .unwrap()
 }
 
+fn claims_for(state: &AppState, token: &str, aud: &str) -> crate::cwt::ArkavoClaims {
+    crate::cwt::verify(
+        &crate::cwt::decode_from_header(token).unwrap(),
+        &state.cwt_keys,
+        &crate::cwt::VerifyOptions {
+            expected_iss: None,
+            expected_aud: Some(aud),
+            now: Utc::now().timestamp(),
+            skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
+        },
+    )
+    .unwrap()
+}
+
+/// The session device key's raw r‖s signature over the age-range message.
+fn session_proof(
+    device: &SigningKey,
+    challenge: &str,
+    session_id: &Uuid,
+    lower_bound: Option<u8>,
+    upper_bound: Option<u8>,
+    declaration: Option<&str>,
+) -> String {
+    let msg = age_range_message(challenge, session_id, lower_bound, upper_bound, declaration);
+    let sig: Signature = device.sign(msg.as_bytes());
+    URL_SAFE_NO_PAD.encode(sig.to_bytes())
+}
+
 fn service_cwt(state: &AppState, client: &str) -> String {
     let claims =
         authnz_rs::cwt::ArkavoClaims::auth(&state.issuer, &format!("client:{client}"), 1, None)
@@ -141,6 +171,7 @@ fn router(state: AppState) -> Router {
         .route("/facts/:facts_id", get(get_facts))
         .route("/session", post(open_session))
         .route("/session/refresh", post(refresh_session))
+        .route("/session/signout", post(signout_session))
         .layer(Extension(state))
         .layer(Extension(crate::account_tests::patreon_off()))
 }
@@ -295,6 +326,15 @@ async fn facts_endpoint_serves_mlkem_tdf_cbor_only_to_entity_service_clients() {
     assert_eq!(oidc_claims.custom.arkavo_facts_id, None);
     assert_eq!(oidc_claims.custom.arkavo_age_shared, None);
 
+    // Nor does the DeviceCheck assertion token.
+    let key = AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo");
+    let binding = key.binding(uid, 1);
+    let now = Utc::now().timestamp();
+    let device = crate::device_check::mint_assertion_token(&state, &binding, None, now).unwrap();
+    let device_claims = claims_for(&state, &device, "arkavo:devicecheck");
+    assert_eq!(device_claims.custom.arkavo_facts_id, None);
+    assert_eq!(device_claims.custom.arkavo_age_shared, None);
+
     let app = router(state.clone());
     let path = format!("/facts/{facts_id}");
 
@@ -404,6 +444,7 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
             "challenge": "c",
             "keyId": "k",
             "assertion": "a",
+            "sessionProof": "p",
             "lowerBound": 18
         })),
     )
@@ -413,6 +454,7 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
     // With facts_sealer enabled, test auth and input validation.
     let kas = TestFactsKas::generate();
     state.facts_sealer = Arc::new(Some(kas.sealer));
+    state.app_attest_app_id = Arc::new(vec![AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo").app_id]);
     let app = router(state.clone());
 
     let (st, _) = send_json(&app, "GET", "/age-range/challenge", None, None, None).await;
@@ -429,6 +471,7 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
             "challenge": "c",
             "keyId": "k",
             "assertion": "a",
+            "sessionProof": "p",
             "lowerBound": 18
         })),
     )
@@ -446,7 +489,8 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
             "sessionId": sid,
             "challenge": "c",
             "keyId": "k",
-            "assertion": "a"
+            "assertion": "a",
+            "sessionProof": "p"
         })),
     )
     .await;
@@ -464,11 +508,53 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
             "challenge": "never-issued",
             "keyId": "k",
             "assertion": "a",
+            "sessionProof": "p",
             "lowerBound": 18
         })),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// With no `APP_ATTEST_APP_ID`, no app is trusted to vouch for an age: both
+/// routes answer 503 instead of accepting any app's assertion.
+#[tokio::test]
+async fn age_range_is_refused_when_no_app_is_configured() {
+    fake_aws();
+    let mut state = crate::test_helpers::build_test_app_state().await;
+    state.facts_sealer = Arc::new(Some(TestFactsKas::generate().sealer));
+    assert!(state.app_attest_app_id.is_empty());
+    let app = router(state.clone());
+    let cwt = crate::authn::mint_auth_token(&state, &Uuid::new_v4(), false, None, None).unwrap();
+
+    let (st, body) = send_json(
+        &app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &cwt)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &cwt)),
+        None,
+        Some(json!({
+            "sessionId": Uuid::new_v4(),
+            "challenge": "c",
+            "keyId": "k",
+            "assertion": "a",
+            "sessionProof": "p",
+            "lowerBound": 18
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
 
 // ---- DynamoDB Local integration tests ----
@@ -492,6 +578,9 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         .await
         .unwrap();
 
+    // `POST /session` and both age-range routes take a passkey sign-in
+    // token; the registration token's ~99-year lifetime is refused.
+    let sign_in = crate::test_helpers::auth_cwt_aged(&state, acct.user_id, 10);
     let app = router(state.clone());
     let us_tx = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443));
     let gb = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 443));
@@ -500,14 +589,14 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
     // 1. Open a device-bound passkey session (uses original passkey auth CWT).
     let dev_key = SigningKey::generate();
     let dev_pub = URL_SAFE_NO_PAD.encode(dev_key.verifying_key().to_sec1_point(false).as_bytes());
-    let orig_claims = claims_of(&state, &acct.token);
+    let orig_claims = claims_of(&state, &sign_in);
     let open_sig: Signature =
         dev_key.sign(open_message(&orig_claims.sub, &orig_claims.cti, &dev_pub).as_bytes());
     let (st, opened) = send_json(
         &app,
         "POST",
         "/session",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         Some(json!({
             "publicKey": dev_pub,
@@ -519,12 +608,77 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
     let session_id: Uuid = opened["sessionId"].as_str().unwrap().parse().unwrap();
     let cred1 = opened["credential"].as_str().unwrap().to_string();
 
-    // 2. Request challenge and attach App Attest–bound age range (18+, self_declared) to session.
+    // 2a. Another device bound to the account (its own App Attest key, its
+    // own session key) cannot attach its answer to this session, and the
+    // refusal does not spend the App Attest counter.
+    let (st, ch0) = send_json(
+        &app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(us_tx),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch0}");
+    let c0 = ch0["challenge"].as_str().unwrap();
+    let other_device = SigningKey::generate();
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(us_tx),
+        Some(json!({
+            "sessionId": session_id,
+            "challenge": c0,
+            "keyId": key.key_id,
+            "assertion": key.sign_age_range(c0, &session_id, Some(18), None, Some("self_declared"), 1),
+            "sessionProof": session_proof(&other_device, c0, &session_id, Some(18), None, Some("self_declared")),
+            "lowerBound": 18,
+            "declaration": "self_declared",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+
+    // 2b. A proof over different age-range fields is refused too.
+    let (st, ch0b) = send_json(
+        &app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(us_tx),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch0b}");
+    let c0b = ch0b["challenge"].as_str().unwrap();
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(us_tx),
+        Some(json!({
+            "sessionId": session_id,
+            "challenge": c0b,
+            "keyId": key.key_id,
+            "assertion": key.sign_age_range(c0b, &session_id, Some(18), None, Some("self_declared"), 1),
+            "sessionProof": session_proof(&dev_key, c0b, &session_id, Some(21), None, Some("self_declared")),
+            "lowerBound": 18,
+            "declaration": "self_declared",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+
+    // 2c. The session's own device: counter 1 is still unspent.
     let (st, ch) = send_json(
         &app,
         "GET",
         "/age-range/challenge",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         None,
     )
@@ -544,13 +698,14 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         &app,
         "POST",
         "/age-range",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
             "challenge": challenge,
             "keyId": key.key_id,
             "assertion": assertion,
+            "sessionProof": session_proof(&dev_key, &challenge, &session_id, Some(18), None, Some("self_declared")),
             "lowerBound": 18,
             "declaration": "self_declared",
         })),
@@ -618,13 +773,14 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         &app,
         "POST",
         "/age-range",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
             "challenge": challenge,
             "keyId": key.key_id,
             "assertion": assertion,
+            "sessionProof": session_proof(&dev_key, &challenge, &session_id, Some(18), None, Some("self_declared")),
             "lowerBound": 18,
             "declaration": "self_declared",
         })),
@@ -637,7 +793,7 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         &app,
         "GET",
         "/age-range/challenge",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         None,
     )
@@ -650,13 +806,14 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         &app,
         "POST",
         "/age-range",
-        Some(("X-Auth-Token", &acct.token)),
+        Some(("X-Auth-Token", &sign_in)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
             "challenge": c2,
             "keyId": key.key_id,
             "assertion": stale_counter,
+            "sessionProof": session_proof(&dev_key, c2, &session_id, Some(18), None, Some("self_declared")),
             "lowerBound": 18,
             "declaration": "self_declared",
         })),
@@ -666,11 +823,12 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
 
     // 5. Cross-account session and key ownership are refused.
     let other = registered_account(&unique_name()).await.unwrap();
+    let other_sign_in = crate::test_helpers::auth_cwt_aged(&state, other.user_id, 10);
     let (st, ch3) = send_json(
         &app,
         "GET",
         "/age-range/challenge",
-        Some(("X-Auth-Token", &other.token)),
+        Some(("X-Auth-Token", &other_sign_in)),
         Some(us_tx),
         None,
     )
@@ -682,13 +840,14 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
         &app,
         "POST",
         "/age-range",
-        Some(("X-Auth-Token", &other.token)),
+        Some(("X-Auth-Token", &other_sign_in)),
         Some(us_tx),
         Some(json!({
             "sessionId": session_id,
             "challenge": c3,
             "keyId": key.key_id,
             "assertion": cross_assertion,
+            "sessionProof": session_proof(&dev_key, c3, &session_id, Some(18), None, None),
             "lowerBound": 18,
         })),
     )
@@ -742,4 +901,233 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
     );
     assert_eq!(opened_loc_2["location"]["country"], "GB");
     assert!(opened_loc_2["location"].get("region").is_none());
+
+    // 7. The registration token never carries a facts reference.
+    let registration = claims_of(&state, &acct.token);
+    assert_eq!(registration.custom.arkavo_facts_id, None);
+    assert_eq!(registration.custom.arkavo_age_shared, None);
+
+    // 8. The answer stays with its session: another session of the same
+    // account (another device's key) renews with location but no age range.
+    let second_device = SigningKey::generate();
+    let second_pub = URL_SAFE_NO_PAD.encode(
+        second_device
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes(),
+    );
+    let second_sign_in = crate::test_helpers::auth_cwt_aged(&state, acct.user_id, 10);
+    let second_claims = claims_of(&state, &second_sign_in);
+    let open2: Signature = second_device
+        .sign(open_message(&second_claims.sub, &second_claims.cti, &second_pub).as_bytes());
+    let (st, opened2) = send_json(
+        &app,
+        "POST",
+        "/session",
+        Some(("X-Auth-Token", &second_sign_in)),
+        Some(us_tx),
+        Some(json!({
+            "publicKey": second_pub,
+            "proof": URL_SAFE_NO_PAD.encode(open2.to_bytes()),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{opened2}");
+    let session2 = opened2["sessionId"].as_str().unwrap().to_string();
+    let session2_cred = opened2["credential"].as_str().unwrap().to_string();
+    let sig2: Signature = second_device.sign(
+        refresh_message(&session2.parse().unwrap(), &session2_cred).as_bytes(),
+    );
+    let (st, refreshed2) = send_json(
+        &app,
+        "POST",
+        "/session/refresh",
+        None,
+        Some(us_tx),
+        Some(json!({
+            "sessionId": session2,
+            "credential": session2_cred,
+            "signature": URL_SAFE_NO_PAD.encode(sig2.to_bytes()),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{refreshed2}");
+    let other_session = claims_of(&state, refreshed2["token"].as_str().unwrap());
+    // `arkavo_age_shared` is presence-only: absent when this session has none.
+    assert_eq!(other_session.custom.arkavo_age_shared, None);
+    let facts_id_3 = other_session
+        .custom
+        .arkavo_facts_id
+        .as_deref()
+        .expect("location still shared");
+    let (st, f3) = send_json(
+        &app,
+        "GET",
+        &format!("/facts/{facts_id_3}"),
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{f3}");
+    assert!(f3.get("ageRangeTdf").is_none_or(Value::is_null), "{f3}");
+
+    // 9. A caller token already past `exp` (inside verify's 60 s skew) is
+    // refused before any write: the counter (now 1) stays unspent.
+    let (st, ch9) = send_json(
+        &app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(us_tx),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch9}");
+    let c9 = ch9["challenge"].as_str().unwrap();
+    let just_expired = crate::test_helpers::auth_cwt_aged(
+        &state,
+        acct.user_id,
+        crate::constants::AUTH_TOKEN_HOURS * 3600 + 30,
+    );
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &just_expired)),
+        Some(us_tx),
+        Some(json!({
+            "sessionId": session_id,
+            "challenge": c9,
+            "keyId": key.key_id,
+            "assertion": key.sign_age_range(c9, &session_id, Some(21), None, None, 2),
+            "sessionProof": session_proof(&dev_key, c9, &session_id, Some(21), None, None),
+            "lowerBound": 21,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error_description"], "token has expired", "{body}");
+    assert_eq!(
+        state
+            .db_store
+            .get_device_binding(&key.key_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .counter,
+        1,
+        "a refused request spends no counter"
+    );
+    let unchanged = state.db_store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(unchanged.age_range_tdf.as_ref(), Some(stored_tdf));
+
+    // 10. Sign-out removes the answer, and nothing can attach one to an
+    // ended session.
+    let out: Signature = dev_key.sign(signout_message(&session_id).as_bytes());
+    let (st, body) = send_json(
+        &app,
+        "POST",
+        "/session/signout",
+        None,
+        Some(us_tx),
+        Some(json!({
+            "sessionId": session_id,
+            "signature": URL_SAFE_NO_PAD.encode(out.to_bytes()),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    assert!(state.db_store.get_session(&session_id).await.unwrap().is_none());
+    assert!(
+        !state
+            .db_store
+            .set_session_age_range_tdf(&session_id, &acct.user_id, stored_tdf)
+            .await
+            .unwrap(),
+        "an ended session takes no age range"
+    );
+}
+
+/// Two assertions that both read the same counter: the second write loses
+/// the conditional update and is a `ConditionalConflict`, which
+/// `POST /age-range` answers 400 like a sequential replay, not 500.
+#[tokio::test]
+async fn a_counter_moved_by_another_request_is_a_conditional_conflict() {
+    let Some(acct) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let state = crate::test_helpers::build_test_app_state_with_store(acct.ceremony.store.clone());
+    let key = AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo");
+    state
+        .db_store
+        .create_device_binding(&key.binding(acct.user_id, 0))
+        .await
+        .unwrap();
+    state
+        .db_store
+        .update_device_counter(&key.key_id, 1, 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        state.db_store.update_device_counter(&key.key_id, 2, 0).await,
+        Err(crate::db::DynamoDBError::ConditionalConflict)
+    ));
+}
+
+/// A renewal that read the row before an age range was attached must not
+/// rotate on that stale read: `rotate_session` is conditional on
+/// `age_range_rev`, and `refresh_session` re-mints from the new row.
+#[tokio::test]
+async fn a_rotation_from_a_read_before_an_age_range_write_is_refused() {
+    let Some(acct) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let state = crate::test_helpers::build_test_app_state_with_store(acct.ceremony.store.clone());
+    let session_id = Uuid::new_v4();
+    let now = Utc::now().timestamp();
+    let session = crate::db::Session {
+        session_id,
+        user_id: acct.user_id,
+        public_key: SigningKey::generate()
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec(),
+        assertion_at: now,
+        last_renewed_at: now,
+        generation: 1,
+        credential_hash: vec![1; 32],
+        age_range_tdf: None,
+        age_range_rev: 0,
+    };
+    state.db_store.open_session(&session, now).await.unwrap();
+    let stale = state.db_store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(stale.age_range_rev, 0);
+
+    assert!(
+        state
+            .db_store
+            .set_session_age_range_tdf(&session_id, &acct.user_id, &[7; 16])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !state
+            .db_store
+            .rotate_session(&session_id, 1, &[1; 32], &[2; 32], stale.age_range_rev, now)
+            .await
+            .unwrap(),
+        "a rotation on the stale read fails"
+    );
+    let fresh = state.db_store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(fresh.age_range_rev, 1);
+    assert_eq!(fresh.age_range_tdf, Some(vec![7; 16]));
+    assert!(
+        state
+            .db_store
+            .rotate_session(&session_id, 1, &[1; 32], &[2; 32], fresh.age_range_rev, now)
+            .await
+            .unwrap()
+    );
 }

@@ -6,7 +6,7 @@
 //! ML-KEM-1024 KAS public key and copies them verbatim into `FactsBundle` on
 //! session renewal. Retiring or deleting the session removes the attribute.
 
-use super::agent_state::{classify, s};
+use super::agent_state::{classify, n, s};
 use super::session::link_pk;
 use super::{DynamoDBError, DynamoDBStore};
 use aws_sdk_dynamodb::primitives::Blob;
@@ -16,6 +16,24 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(super) const AGE_RANGE_TDF_ATTR: &str = "age_range_tdf";
+/// Number of age-range writes to the session row; absent = 0.
+pub(super) const AGE_RANGE_REV_ATTR: &str = "age_range_rev";
+
+/// `age_range_rev` of a session row: 0 when absent.
+pub(super) fn parse_age_range_rev(
+    item: &HashMap<String, AttributeValue>,
+) -> Result<u64, DynamoDBError> {
+    match item.get(AGE_RANGE_REV_ATTR) {
+        None => Ok(0),
+        Some(v) => v
+            .as_n()
+            .ok()
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or_else(|| {
+                DynamoDBError::Internal("session row has a malformed age_range_rev".into())
+            }),
+    }
+}
 
 /// Read the opaque TDF-CBOR bytes from a session row, ignoring empty or
 /// non-binary attributes.
@@ -49,7 +67,9 @@ impl DynamoDBStore {
             .update_item()
             .table_name(table)
             .key("link_pk", s(&link_pk(session_id)))
-            .update_expression("SET age_range_tdf = :tdf")
+            // `age_range_rev` lets a renewal that read the row before this
+            // write notice it (`rotate_session`), rather than mint without it.
+            .update_expression("SET age_range_tdf = :tdf ADD age_range_rev :one")
             .condition_expression(
                 "attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND user_id = :uid",
             )
@@ -58,6 +78,7 @@ impl DynamoDBStore {
                 ":tdf",
                 AttributeValue::B(Blob::new(age_range_tdf.to_vec())),
             )
+            .expression_attribute_values(":one", n(1))
             .send()
             .await;
         match result {
