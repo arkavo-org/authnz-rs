@@ -55,6 +55,7 @@ use authnz_rs::{constants, cwt, keys};
 mod account;
 #[cfg(test)]
 mod account_tests;
+mod activity;
 mod agent;
 #[cfg(test)]
 mod agent_plane_tests;
@@ -472,6 +473,9 @@ pub struct AppState {
     /// unregistered push tokens (`OWNER_KAS_RELAY_CLIENT_IDS`, #148): the
     /// relay's `owner-kas-relay` client. Empty ⇒ 403.
     pub owner_kas_relay_client_ids: Arc<Vec<String>>,
+    /// client_ids whose service CWTs may ask for an account's activity-log
+    /// pseudonym (`ACTIVITY_OWNER_CLIENT_IDS`, #172): the KASes. Empty ⇒ 403.
+    pub activity_owner_client_ids: Arc<Vec<String>>,
     /// Appraisal lifetimes (`AGENT_OWNER_APPRAISAL_TTL_SECONDS`,
     /// `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS`), validated at startup.
     pub appraisal: agent_state::AppraisalConfig,
@@ -692,6 +696,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if owner_kas_relay_client_ids.is_empty() {
         log::warn!("OWNER_KAS_RELAY_CLIENT_IDS is empty: the owner-KAS relay read will 403");
     }
+    let activity_owner_client_ids = parse_id_list(env::var("ACTIVITY_OWNER_CLIENT_IDS").ok());
     if agent_status_client_ids.is_empty() {
         log::warn!(
             "AGENT_STATUS_CLIENT_IDS is empty: GET /agents/:did/status will 403 and the platform will withhold every agent's entitlements"
@@ -760,6 +765,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner_kas_mints: Arc::default(),
         apple_unlinks: Arc::default(),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
+        activity_owner_client_ids: Arc::new(activity_owner_client_ids),
         appraisal,
         app_attest_app_id: Arc::new(parse_app_attest_app_ids(
             env::var("APP_ATTEST_APP_ID").ok().as_deref(),
@@ -953,6 +959,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(game::end_session_handler).layer(ceremony_limit.clone()),
         )
         .route("/owner-kas/token", post(owner_kas::token_handler))
+        // The pseudonym a KAS names in the activity log (#172).
+        .route("/activity/owner", post(activity::owner_handler))
         // Owner-KAS routes (#148): the owner's passkey-signed route record
         // and push token live here so account deletion reaches them; the
         // relay reads them with its service client. Retired, never deleted.
@@ -2467,6 +2475,7 @@ pub(crate) mod test_helpers {
             owner_kas_mints: Arc::default(),
             apple_unlinks: Arc::default(),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
+            activity_owner_client_ids: Arc::new(vec!["activity-kas".into()]),
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),

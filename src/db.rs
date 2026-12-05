@@ -8,6 +8,7 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 mod account;
+mod activity;
 mod agent_state;
 mod app_store;
 mod apple_tokens;
@@ -21,6 +22,7 @@ mod patreon_links;
 mod publishing;
 mod session;
 pub use account::{AccountDeletion, DeletionState, Tombstoned};
+pub use activity::ActivitySecret;
 #[cfg(test)]
 pub(crate) use agent_state::tests as agent_state_test_support;
 pub use agent_state::{

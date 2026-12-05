@@ -62,6 +62,11 @@ paths:
   `get_user_by_id` / `get_user_by_name` read a tombstone as absent. **Every
   write to this table is conditional on `LIVE_ROW`** (same expression), so
   nothing lands on a tombstone or recreates a deleted row.
+- **activity_secret** (Map, optional; 0.45.0, #172): the account's sealed
+  activity-log secret: `wrapped_dek`, `nonce`, `ciphertext` (all Binary).
+  Written once, on first use, under `LIVE_ROW AND
+  attribute_not_exists(activity_secret)`; never replaced. The tombstone drops
+  it, which is what erases the account's link to its log entries.
 - **apple_unlinked_at** (Number, optional; 0.40.0): when the account last
   called `DELETE /oauth/apple/link` with an Apple link to remove. Set under
   `LIVE_ROW` before any link is deleted (`mark_apple_unlinked`); read only

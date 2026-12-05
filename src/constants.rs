@@ -490,6 +490,16 @@ pub const NETWORK_ATTRIBUTE: &str = "https://arkavo.net/attr/network/";
 /// registration token, an agent token or a peer certificate.
 pub const ENTITLEMENT_ONLINE_PLAY: &str = "https://arkavo.net/attr/network/value/online-play";
 
+/// The activity log's reader attribute (#172): `<this>value/<who may read>`.
+/// `owner-<32 hex>` is an account's pseudonym for one month, derived from its
+/// secret. Never stored or delegated: a stored copy would be a link between
+/// the account and its log entries that account deletion does not erase.
+pub const LOG_READER_ATTRIBUTE: &str = "https://arkavo.net/attr/log-reader/";
+
+/// Longest a KAS may keep an activity-log pseudonym in memory (#172), and so
+/// how long one can still be written after the account is deleted.
+pub const ACTIVITY_OWNER_CACHE_SECONDS: i64 = 3600;
+
 /// The market attribute: `<this>value/<what an agent may do at the market>`.
 /// Reserved: no value of it is ever stored on an account.
 pub const MARKET_ATTRIBUTE: &str = "https://arkavo.net/attr/market/";
@@ -597,6 +607,7 @@ pub fn is_derived_only(fqn: &str) -> bool {
     fqn_starts_with(fqn, PATREON_ENTITLEMENT_NAMESPACE)
         || fqn_starts_with(fqn, CREATOR_ATTRIBUTE)
         || fqn_starts_with(fqn, NETWORK_ATTRIBUTE)
+        || fqn_starts_with(fqn, LOG_READER_ATTRIBUTE)
 }
 
 /// Patreon OAuth scope a link must hold for its memberships to be readable.
