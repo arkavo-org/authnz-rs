@@ -51,7 +51,7 @@ pub const PROFILE: Profile = Profile {
     max_lifetime_seconds: LIFETIME_SECONDS,
     bound: true,
     handle: true,
-    entitlements: &[],
+    may_entitle: None,
 };
 
 /// Crockford base-32 in canonical (uppercase) form: no I, L, O or U.

@@ -46,6 +46,9 @@ const ERR_INVALID_AUDIENCE: &str = "invalid_audience";
 const ERR_INVALID_ISSUED_AT: &str = "invalid_issued_at";
 const ERR_SERVER: &str = "server_error";
 
+/// The setting that lists the audiences.
+const AUDIENCES: &str = "GAME_TOKEN_AUDIENCES";
+
 /// Default and bounds of `GAME_TOKEN_SECONDS`.
 const DEFAULT_LIFETIME_SECONDS: i64 = 900;
 const MIN_LIFETIME_SECONDS: i64 = 60;
@@ -74,34 +77,7 @@ impl GameTokens {
         seconds: Option<&str>,
         taken: &[&str],
     ) -> Result<Self, String> {
-        let audiences: Vec<String> = audiences
-            .unwrap_or_default()
-            .split(',')
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-        for aud in &audiences {
-            if !game_token::is_audience(aud) {
-                return Err(format!(
-                    "GAME_TOKEN_AUDIENCES lists \"{aud}\": an audience is 1 to {} printable \
-                     ASCII characters with no space",
-                    game_token::MAX_AUDIENCE_LEN
-                ));
-            }
-            let lower = aud.to_ascii_lowercase();
-            if lower.starts_with("arkavo:") || lower.starts_with("owner-kas:") {
-                return Err(format!(
-                    "GAME_TOKEN_AUDIENCES lists \"{aud}\": that prefix belongs to another \
-                     kind of token"
-                ));
-            }
-            if conflicts(aud, taken.iter().copied()) {
-                return Err(format!(
-                    "GAME_TOKEN_AUDIENCES lists \"{aud}\", an audience another token carries; \
-                     a game token must never pass for one"
-                ));
-            }
-        }
+        let audiences = mint::parse_audiences(AUDIENCES, audiences, taken)?;
         let lifetime_seconds = match seconds.map(str::trim).filter(|s| !s.is_empty()) {
             None => DEFAULT_LIFETIME_SECONDS,
             Some(raw) => {
@@ -131,17 +107,7 @@ impl GameTokens {
         &self,
         client_ids: impl Iterator<Item = &'a str> + Clone,
     ) -> Result<(), String> {
-        match self
-            .audiences
-            .iter()
-            .find(|aud| conflicts(aud, client_ids.clone()))
-        {
-            Some(aud) => Err(format!(
-                "GAME_TOKEN_AUDIENCES lists \"{aud}\", an OIDC client id; a game token must \
-                 never pass for that client's access token"
-            )),
-            None => Ok(()),
-        }
+        mint::refuse_client_ids(AUDIENCES, &self.audiences, client_ids)
     }
 
     /// Log, once, which state the feature is in.
@@ -162,14 +128,6 @@ impl GameTokens {
     fn admit(&self, user_id: &Uuid, now: i64) -> Result<(), u64> {
         mint::admit(&self.mints, GAME_TOKEN_MINTS_PER_MINUTE, user_id, now)
     }
-}
-
-/// Whether `aud` is one of `others`, compared the way a verifier might
-/// match it: letter case and a trailing slash do not make another audience.
-fn conflicts<'a>(aud: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
-    let normal = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
-    let aud = normal(aud);
-    others.any(|other| normal(other) == aud)
 }
 
 #[derive(Deserialize)]
@@ -559,16 +517,15 @@ pub(crate) async fn token_handler(
         handle: user.handle.to_lowercase(),
         online_play,
     };
-    let text = match mint::issue(
-        &app_state,
-        &game_token::PROFILE,
-        &user_id,
-        &token.claims(),
-        &format!("aud={} online_play={online_play} {named}", token.aud),
-    ) {
+    let text = match mint::sign(&app_state, &game_token::PROFILE, &token.claims()) {
         Ok(text) => text,
         Err(response) => return response,
     };
+    mint::audit_issued(
+        &game_token::PROFILE,
+        &user_id,
+        &format!("aud={} online_play={online_play} {named}", token.aud),
+    );
     let mut answer = serde_json::json!({
         "token": text,
         "expiresAt": token.exp,

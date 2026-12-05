@@ -38,7 +38,7 @@ use {
     p256::ecdsa::signature::Signer,
 };
 
-pub use crate::purpose_token::ENTITLEMENTS_CLAIM;
+pub use crate::purpose_token::{ENTITLEMENTS_CLAIM, MAX_AUDIENCE_LEN, is_audience};
 
 /// The protected header's `content type` (label 3).
 pub const CONTENT_TYPE: &str = "application/game+cwt";
@@ -53,7 +53,7 @@ pub const PROFILE: Profile = Profile {
     max_lifetime_seconds: MAX_LIFETIME_SECONDS,
     bound: true,
     handle: true,
-    entitlements: &[ENTITLEMENT_ONLINE_PLAY],
+    may_entitle: Some(|e| e == ENTITLEMENT_ONLINE_PLAY),
 };
 
 /// First line of the message the device key signs to get a token.
@@ -76,9 +76,6 @@ pub const SESSION_END_CONTEXT: &str = "arkavo-game-session-end-v1";
 /// Domain separator of the game session id's hash of the passkey session id.
 const GAME_SESSION_ID_CONTEXT: &[u8] = b"arkavo-game-session-id-v1";
 
-/// Longest game audience.
-pub const MAX_AUDIENCE_LEN: usize = 128;
-
 /// A game-server token's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameToken {
@@ -98,14 +95,6 @@ pub struct GameToken {
     /// Whether the account holds the pass: the token then carries the
     /// online-play entitlement, and otherwise no entitlement claim at all.
     pub online_play: bool,
-}
-
-/// Whether `s` is shaped like a game audience: 1 to [`MAX_AUDIENCE_LEN`]
-/// printable ASCII characters with no space and no comma (it is one item of
-/// a comma-separated list, and one line of the signed messages).
-pub fn is_audience(s: &str) -> bool {
-    (1..=MAX_AUDIENCE_LEN).contains(&s.len())
-        && s.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
 /// The message the session's device key signs to get a token: the context,

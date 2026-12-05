@@ -2,6 +2,7 @@
 paths:
   - "src/activity.rs"
   - "src/activity_tests.rs"
+  - "src/activity_token.rs"
   - "src/db/activity.rs"
 ---
 
@@ -20,5 +21,11 @@ paths:
 - `POST /activity/owner` (`ACTIVITY_OWNER_CLIENT_IDS`) answers for the
   current month only, so a leaked service credential cannot recover past
   ones.
+- `POST /activity/tokens` (`ACTIVITY_TOKEN_AUDIENCES`; passkey auth CWT)
+  mints one token per month, 1 to 12 months, none in the future. **Never put
+  in one anything that is the same in two months' tokens** beyond `iss`,
+  `aud` and the shared time: no account ID, handle or `cnf`. The audit line
+  has the account and the audience only.
+- The month goes into the HMAC, so it has one spelling (`is_month`).
 - The whole `https://arkavo.net/attr/log-reader/` attribute is derived-only.
   How auditors get `audit-` values is undecided; open it only with that.

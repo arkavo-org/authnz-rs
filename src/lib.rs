@@ -8,6 +8,7 @@
 //! `main.rs`-only items (`AppState`, `crate::patreon`, `crate::device_check`,
 //! ...) and pulling them into this crate would drag that coupling along.
 
+pub mod activity_token;
 pub mod constants;
 pub mod credential_attestation;
 pub mod cwt;
