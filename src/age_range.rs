@@ -254,6 +254,13 @@ pub async fn issue_challenge(
     let (user_id, _) = crate::agent::verify_passkey_auth_claims(&app_state, &headers)
         .map_err(|_| AgeRangeError::Unauthorized("valid passkey auth CWT required".into()))?;
     require_app_ids(&app_state)?;
+    // Fail before the client spends an App Attest assertion that
+    // `POST /age-range` could only refuse.
+    if app_state.facts_sealer.is_none() {
+        return Err(AgeRangeError::ServiceUnavailable(
+            "facts TDF encryption is not configured".into(),
+        ));
+    }
     if !app_state.db_store.is_account_live(&user_id).await? {
         return Err(AgeRangeError::Unauthorized("account does not exist".into()));
     }

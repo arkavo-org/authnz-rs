@@ -98,7 +98,7 @@ impl FactsSealer {
             ));
         }
         let policy_attribute = policy_attribute.trim().to_string();
-        if !policy_attribute.starts_with("https://") || !policy_attribute.contains("/attr/") {
+        if !crate::entitlements::is_attribute_fqn(&policy_attribute) {
             return Err(format!(
                 "{ENV_FACTS_POLICY_ATTRIBUTE} must be an https://<ns>/attr/<name>/value/<val> FQN"
             ));
@@ -652,5 +652,31 @@ mod tests {
             .is_err(),
             "empty kid must be rejected"
         );
+    }
+
+    /// `FACTS_POLICY_ATTRIBUTE` must be a canonical attribute value FQN, so a
+    /// typo fails startup rather than sealing facts no policy can release.
+    #[test]
+    fn sealer_rejects_a_policy_attribute_that_is_not_a_value_fqn() {
+        let kas = TestFactsKas::generate();
+        let sealer = |attr: &str| {
+            FactsSealer::new(
+                "https://platform.arkavo.net/kas".into(),
+                "k1".into(),
+                kas.sealer.public_key_pem.clone(),
+                attr.into(),
+            )
+        };
+        assert!(sealer(DEFAULT_FACTS_POLICY_ATTRIBUTE).is_ok());
+        for bad in [
+            "https://arkavo.net/attr/subject-facts",
+            "https://arkavo.net/attr/subject-facts/value/",
+            "https://arkavo.net/attr/subject-facts/values/read",
+            "https://arkavo.net:443/attr/subject-facts/value/read",
+            "http://arkavo.net/attr/subject-facts/value/read",
+            "https://arkavo.net/attr/subject-facts/value/read?x=1",
+        ] {
+            assert!(sealer(bad).is_err(), "{bad} must be rejected");
+        }
     }
 }

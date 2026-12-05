@@ -431,8 +431,21 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
     let sid = Uuid::new_v4();
     let cwt = crate::authn::mint_auth_token(&state, &uid, false, None, None).unwrap();
 
-    // Without facts_sealer configured -> 503 (never falls back to plaintext).
+    // Without facts_sealer configured -> 503 on both routes (never falls back
+    // to plaintext); the challenge fails before the client spends an
+    // App Attest assertion.
+    state.app_attest_app_id = Arc::new(vec![AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo").app_id]);
     let unconfigured_app = router(state.clone());
+    let (st, body) = send_json(
+        &unconfigured_app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &cwt)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let (st, body) = send_json(
         &unconfigured_app,
         "POST",
@@ -454,7 +467,6 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
     // With facts_sealer enabled, test auth and input validation.
     let kas = TestFactsKas::generate();
     state.facts_sealer = Arc::new(Some(kas.sealer));
-    state.app_attest_app_id = Arc::new(vec![AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo").app_id]);
     let app = router(state.clone());
 
     let (st, _) = send_json(&app, "GET", "/age-range/challenge", None, None, None).await;
@@ -1130,4 +1142,108 @@ async fn a_rotation_from_a_read_before_an_age_range_write_is_refused() {
             .await
             .unwrap()
     );
+}
+
+/// The renewal handler's retry: a renewal that read the row before an age
+/// range was attached loses the rotation on `age_range_rev`, re-reads, and
+/// returns a token whose new facts bundle carries the stored age range.
+#[tokio::test]
+async fn a_renewal_that_read_before_an_age_range_write_re_mints_with_it() {
+    let Some(acct) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let mut state =
+        crate::test_helpers::build_test_app_state_with_store(acct.ceremony.store.clone());
+    let kas = TestFactsKas::generate();
+    state.facts_sealer = Arc::new(Some(kas.sealer.clone()));
+    let session_id = Uuid::new_v4();
+    let now = Utc::now().timestamp();
+    let session = crate::db::Session {
+        session_id,
+        user_id: acct.user_id,
+        public_key: SigningKey::generate()
+            .verifying_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec(),
+        assertion_at: now,
+        last_renewed_at: now,
+        generation: 1,
+        credential_hash: vec![1; 32],
+        age_range_tdf: None,
+        age_range_rev: 0,
+    };
+    state.db_store.open_session(&session, now).await.unwrap();
+    let stale = state.db_store.get_session(&session_id).await.unwrap().unwrap();
+
+    let age = ArkavoAgeRange {
+        bracket: "13-15".into(),
+        lower_bound: Some(13),
+        upper_bound: Some(15),
+        declaration: Some("guardian_declared".into()),
+        verified_at: now,
+    };
+    let age_tdf = kas
+        .sealer
+        .seal_age_range(
+            &acct.user_id,
+            &session_id,
+            now + crate::constants::SESSION_MAX_SECONDS,
+            &age,
+        )
+        .unwrap();
+    assert!(
+        state
+            .db_store
+            .set_session_age_range_tdf(&session_id, &acct.user_id, &age_tdf)
+            .await
+            .unwrap()
+    );
+
+    let record = state.db_store.get_user_by_id(&acct.user_id).await.unwrap().unwrap();
+    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(
+        &state,
+        &crate::account_tests::patreon_off(),
+        &user,
+    )
+    .await;
+    let renewed = crate::session::mint_and_rotate(
+        &state,
+        stale,
+        1,
+        record.apple_linked,
+        &arkavo_user,
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+
+    let claims = claims_of(&state, &renewed.token);
+    assert_eq!(claims.custom.arkavo_age_shared, Some(true));
+    let facts_id = claims
+        .custom
+        .arkavo_facts_id
+        .clone()
+        .expect("facts bundle for the age range");
+    let platform_svc = service_cwt(&state, "entity-reader");
+    let (st, facts) = send_json(
+        &router(state.clone()),
+        "GET",
+        &format!("/facts/{facts_id}"),
+        Some(("X-Auth-Token", &platform_svc)),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{facts}");
+    let served = URL_SAFE_NO_PAD
+        .decode(facts["ageRangeTdf"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(served, age_tdf);
+
+    let row = state.db_store.get_session(&session_id).await.unwrap().unwrap();
+    assert_eq!(row.generation, 2, "rotated once, on the re-read");
+    assert_eq!(row.age_range_rev, 1);
 }

@@ -13,7 +13,8 @@ public key and referenced from passkey auth CWTs via a compact opaque
   the platform's ML-KEM-1024 **public** key and never decrypts `age_range` or
   `location` after sealing them.
 - **Fail closed:** Without `FACTS_KAS_URL`, `FACTS_KAS_MLKEM_PUBLIC_KEY_PATH`,
-  and `FACTS_KAS_MLKEM_KID`, `POST /age-range` returns `503` and setting
+  and `FACTS_KAS_MLKEM_KID`, both age-range routes return `503` (the
+  challenge too, so a client never spends an App Attest assertion) and setting
   `GEOIP_MMDB_PATH` alone fails startup.
 - **Zero logging:** Neither peer IPs, locations, age ranges, nor TDF payloads
   are ever logged.
@@ -36,7 +37,7 @@ access tokens, DeviceCheck assertion tokens, or purpose tokens.
 | `FACTS_KAS_URL` | KAS URL written into TDF-CBOR `keyAccess[0].url` (e.g. `https://platform.arkavo.net/kas`). |
 | `FACTS_KAS_MLKEM_PUBLIC_KEY_PATH` | Path to the platform KAS's ML-KEM-1024 SPKI `PUBLIC KEY` PEM (OID `2.16.840.1.101.3.4.4.3`). |
 | `FACTS_KAS_MLKEM_KID` | KAS key ID written into `keyAccess[0].kid` (required for `mlkem-wrapped`). |
-| `FACTS_POLICY_ATTRIBUTE` | Optional TDF policy attribute FQN (default `https://arkavo.net/attr/subject-facts/value/read`). |
+| `FACTS_POLICY_ATTRIBUTE` | Optional TDF policy attribute value FQN, `https://<host>/attr/<name>/value/<value>` (default `https://arkavo.net/attr/subject-facts/value/read`); anything else fails startup. |
 | `GEOIP_MMDB_PATH` | Optional local MaxMind DB (`.mmdb`) path for server-side IP geolocation from `ConnectInfo<SocketAddr>` (never `X-Forwarded-For`). Requires `FACTS_KAS_*`. Startup fails when the file cannot be opened or parsed, or is an ASN database (it loads but holds no countries); another type whose name says neither country nor city loads with a warning. IPv4, IPv6 and IPv4-mapped peers resolve in both IPv4 and IPv6 databases. |
 
 ## Encrypted TDF-CBOR Payloads
