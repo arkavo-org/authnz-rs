@@ -25,11 +25,14 @@
 //! Nothing else: no entitlement, Patreon data or email. The token lands on
 //! another user's phone.
 
-use crate::cwt::{CWT_TAG_PREFIX, CwtError, strip_cwt_tag};
+use crate::cwt::CwtError;
+use crate::purpose_token::{self, Claims, Profile};
 use base64::Engine;
-use ciborium::value::Value;
-use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::SigningKey;
+#[cfg(test)]
+use {crate::cwt::CWT_TAG_PREFIX, ciborium::value::Value, coset::CborSerializable};
+
+pub use crate::purpose_token::HANDLE_CLAIM;
 
 /// The protected header's `content type` (label 3).
 pub const CONTENT_TYPE: &str = "application/owner-kas+cwt";
@@ -37,13 +40,19 @@ pub const CONTENT_TYPE: &str = "application/owner-kas+cwt";
 /// `aud` is this prefix followed by the route id.
 pub const AUDIENCE_PREFIX: &str = "owner-kas:";
 
-/// The payload key of the receiver's handle.
-pub const HANDLE_CLAIM: &str = "arkavo_handle";
-
 /// `exp - iat`. It is the owner's window to answer: the owner's phone has no
 /// trusted submission time, so it checks `exp` against its own clock when it
 /// services the request (60 s skew).
 pub const LIFETIME_SECONDS: i64 = 900;
+
+pub const PROFILE: Profile = Profile {
+    name: "owner_kas_token",
+    content_type: CONTENT_TYPE,
+    max_lifetime_seconds: LIFETIME_SECONDS,
+    bound: true,
+    handle: true,
+    entitlements: &[],
+};
 
 /// Crockford base-32 in canonical (uppercase) form: no I, L, O or U.
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -90,202 +99,57 @@ pub fn parse_cnf_key(s: &str) -> Option<([u8; 32], [u8; 32])> {
     Some((x, y))
 }
 
-pub(crate) fn cnf_cbor(x: &[u8; 32], y: &[u8; 32]) -> Value {
-    let key = Value::Map(vec![
-        (
-            Value::Integer((iana::KeyParameter::Kty as i64).into()),
-            Value::Integer((iana::KeyType::EC2 as i64).into()),
-        ),
-        (
-            Value::Integer((iana::Ec2KeyParameter::Crv as i64).into()),
-            Value::Integer((iana::EllipticCurve::P_256 as i64).into()),
-        ),
-        (
-            Value::Integer((iana::Ec2KeyParameter::X as i64).into()),
-            Value::Bytes(x.to_vec()),
-        ),
-        (
-            Value::Integer((iana::Ec2KeyParameter::Y as i64).into()),
-            Value::Bytes(y.to_vec()),
-        ),
-    ]);
-    // RFC 8747 §3.2: `cnf` {1 (COSE_Key): key}.
-    Value::Map(vec![(Value::Integer(1.into()), key)])
+impl OwnerKasToken {
+    /// The payload, as [`PROFILE`] mints it.
+    pub fn claims(&self) -> Claims {
+        Claims {
+            iss: self.iss.clone(),
+            sub: self.sub.clone(),
+            aud: format!("{AUDIENCE_PREFIX}{}", self.route_id),
+            iat: self.iat,
+            exp: self.exp,
+            cti: self.cti,
+            cnf: Some((self.x, self.y)),
+            handle: Some(self.handle.clone()),
+            entitlements: Vec::new(),
+        }
+    }
 }
 
 /// Sign `t` with `key` under `kid`: the tag-61 CWT bytes.
 pub fn mint(t: &OwnerKasToken, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
-    let int = |n: i64| Value::Integer(n.into());
-    let payload = Value::Map(vec![
-        (int(1), Value::Text(t.iss.clone())),
-        (int(2), Value::Text(t.sub.clone())),
-        (
-            int(3),
-            Value::Text(format!("{AUDIENCE_PREFIX}{}", t.route_id)),
-        ),
-        (int(4), int(t.exp)),
-        (int(6), int(t.iat)),
-        (int(7), Value::Bytes(t.cti.to_vec())),
-        (int(8), cnf_cbor(&t.x, &t.y)),
-        (
-            Value::Text(HANDLE_CLAIM.into()),
-            Value::Text(t.handle.clone()),
-        ),
-    ]);
-    let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&payload, &mut bytes).map_err(|_| CwtError::Malformed)?;
-
-    let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
-        .key_id(kid.to_vec())
-        .content_type(CONTENT_TYPE.to_string())
-        .build();
-    let inner = CoseSign1Builder::new()
-        .protected(protected)
-        .payload(bytes)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
-        .build()
-        .to_vec()
-        .map_err(|_| CwtError::Malformed)?;
-    let mut out = Vec::with_capacity(CWT_TAG_PREFIX.len() + inner.len());
-    out.extend_from_slice(&CWT_TAG_PREFIX);
-    out.extend_from_slice(&inner);
-    Ok(out)
+    purpose_token::mint(&PROFILE, &t.claims(), key, kid)
 }
 
-/// The checks the owner's phone makes, as a reference: the tag, ES256, the
-/// content type, a `kid` in `keys`, the signature, exactly the payload keys
-/// above, and `iat`/`exp` within `skew_secs` of `now`. Identity never
-/// accepts one of these tokens; this exists to pin the format.
+/// The checks the owner's phone makes, as a reference:
+/// [`purpose_token::open`], an `aud` naming a route, and `iat`/`exp` within
+/// `skew_secs` of `now`.
 pub fn verify(
     bytes: &[u8],
     keys: &crate::keys::KeySet,
     now: i64,
     skew_secs: i64,
 ) -> Result<OwnerKasToken, CwtError> {
-    let sign1 =
-        coset::CoseSign1::from_slice(strip_cwt_tag(bytes)?).map_err(|_| CwtError::Malformed)?;
-    let header = &sign1.protected.header;
-    match header.alg {
-        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
-    }
-    if header.content_type != Some(coset::ContentType::Text(CONTENT_TYPE.into()))
-        || !header.crit.is_empty()
-        || sign1.unprotected != coset::Header::default()
-    {
-        return Err(CwtError::Malformed);
-    }
-    let key = keys.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
-    let t = parse_payload(sign1.payload.as_deref().ok_or(CwtError::Malformed)?)?;
-    if t.exp
-        .checked_sub(t.iat)
-        .is_none_or(|d| !(0..=LIFETIME_SECONDS).contains(&d))
-    {
-        return Err(CwtError::Malformed);
-    }
-    if t.exp <= now.saturating_sub(skew_secs) {
-        return Err(CwtError::Expired);
-    }
-    if t.iat > now.saturating_add(skew_secs) {
-        return Err(CwtError::NotYetValid);
-    }
-    Ok(t)
-}
-
-fn parse_payload(bytes: &[u8]) -> Result<OwnerKasToken, CwtError> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let value: Value = ciborium::de::from_reader(&mut cursor).map_err(|_| CwtError::Malformed)?;
-    if cursor.position() as usize != bytes.len() {
-        return Err(CwtError::Malformed);
-    }
-    let Value::Map(entries) = value else {
-        return Err(CwtError::Malformed);
-    };
-    if entries.len() != 8 {
-        return Err(CwtError::Malformed);
-    }
-    let get = |want: &Value| -> Result<&Value, CwtError> {
-        entries
-            .iter()
-            .find(|(k, _)| k == want)
-            .map(|(_, v)| v)
-            .ok_or(CwtError::Malformed)
-    };
-    let int_key = |n: i64| Value::Integer(n.into());
-    let text = |v: &Value| v.as_text().map(str::to_string).ok_or(CwtError::Malformed);
-    let number = |v: &Value| {
-        v.as_integer()
-            .and_then(|i| i64::try_from(i).ok())
-            .ok_or(CwtError::Malformed)
-    };
-
-    let aud = text(get(&int_key(3))?)?;
-    let route_id = aud
+    let claims = purpose_token::open(&PROFILE, bytes, keys)?;
+    let route_id = claims
+        .aud
         .strip_prefix(AUDIENCE_PREFIX)
         .filter(|r| is_route_id(r))
         .ok_or(CwtError::AudienceMismatch)?
         .to_string();
-    let cti: [u8; 16] = get(&int_key(7))?
-        .as_bytes()
-        .and_then(|b| b.as_slice().try_into().ok())
-        .ok_or(CwtError::Malformed)?;
-    let (x, y) = parse_cnf(get(&int_key(8))?)?;
+    claims.check_time(&PROFILE, now, skew_secs)?;
+    let (x, y) = claims.cnf.ok_or(CwtError::Malformed)?;
     Ok(OwnerKasToken {
-        iss: text(get(&int_key(1))?)?,
-        sub: text(get(&int_key(2))?)?,
+        iss: claims.iss,
+        sub: claims.sub,
         route_id,
-        exp: number(get(&int_key(4))?)?,
-        iat: number(get(&int_key(6))?)?,
-        cti,
+        iat: claims.iat,
+        exp: claims.exp,
+        cti: claims.cti,
         x,
         y,
-        handle: text(get(&Value::Text(HANDLE_CLAIM.into()))?)?,
+        handle: claims.handle.ok_or(CwtError::Malformed)?,
     })
-}
-
-pub(crate) fn parse_cnf(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
-    let Some([(k, key)]) = v.as_map().map(Vec::as_slice) else {
-        return Err(CwtError::Malformed);
-    };
-    if *k != Value::Integer(1.into()) {
-        return Err(CwtError::Malformed);
-    }
-    let Some(params) = key.as_map().filter(|m| m.len() == 4) else {
-        return Err(CwtError::Malformed);
-    };
-    let param = |label: i64| {
-        params
-            .iter()
-            .find(|(k, _)| *k == Value::Integer(label.into()))
-            .map(|(_, v)| v)
-            .ok_or(CwtError::Malformed)
-    };
-    if *param(iana::KeyParameter::Kty as i64)? != Value::Integer((iana::KeyType::EC2 as i64).into())
-        || *param(iana::Ec2KeyParameter::Crv as i64)?
-            != Value::Integer((iana::EllipticCurve::P_256 as i64).into())
-    {
-        return Err(CwtError::UnsupportedKeyType);
-    }
-    let coord = |label: i64| -> Result<[u8; 32], CwtError> {
-        param(label)?
-            .as_bytes()
-            .and_then(|b| b.as_slice().try_into().ok())
-            .ok_or(CwtError::Malformed)
-    };
-    Ok((
-        coord(iana::Ec2KeyParameter::X as i64)?,
-        coord(iana::Ec2KeyParameter::Y as i64)?,
-    ))
 }
 
 #[cfg(test)]

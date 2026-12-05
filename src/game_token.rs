@@ -24,24 +24,37 @@
 //! Nothing else: no other entitlement, Patreon data or email.
 
 use crate::constants::ENTITLEMENT_ONLINE_PLAY;
-use crate::cwt::{CWT_TAG_PREFIX, CwtError, strip_cwt_tag};
-use crate::owner_kas_token::{HANDLE_CLAIM, cnf_cbor, parse_cnf};
+use crate::cwt::CwtError;
+use crate::purpose_token::{self, Claims, Profile};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ciborium::value::Value;
-use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Verifier};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use {
+    crate::cwt::CWT_TAG_PREFIX,
+    ciborium::value::Value,
+    coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana},
+    p256::ecdsa::signature::Signer,
+};
+
+pub use crate::purpose_token::ENTITLEMENTS_CLAIM;
 
 /// The protected header's `content type` (label 3).
 pub const CONTENT_TYPE: &str = "application/game+cwt";
 
-/// The payload key of the entitlement list, as in every other token.
-pub const ENTITLEMENTS_CLAIM: &str = "arkavo_entitlements";
-
 /// The longest `exp - iat` identity mints and a game server accepts. The
 /// entitlement may ride only in tokens that expire within an hour.
 pub const MAX_LIFETIME_SECONDS: i64 = 3600;
+
+pub const PROFILE: Profile = Profile {
+    name: "game_token",
+    content_type: CONTENT_TYPE,
+    max_lifetime_seconds: MAX_LIFETIME_SECONDS,
+    bound: true,
+    handle: true,
+    entitlements: &[ENTITLEMENT_ONLINE_PLAY],
+};
 
 /// First line of the message the device key signs to get a token.
 pub const MINT_CONTEXT: &str = "arkavo-game-token-v1";
@@ -200,61 +213,36 @@ pub fn request_proof_verifies(
         )
 }
 
+impl GameToken {
+    /// The payload, as [`PROFILE`] mints it.
+    pub fn claims(&self) -> Claims {
+        Claims {
+            iss: self.iss.clone(),
+            sub: self.sub.clone(),
+            aud: self.aud.clone(),
+            iat: self.iat,
+            exp: self.exp,
+            cti: self.cti,
+            cnf: Some((self.x, self.y)),
+            handle: Some(self.handle.clone()),
+            entitlements: if self.online_play {
+                vec![ENTITLEMENT_ONLINE_PLAY.into()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
 /// Sign `t` with `key` under `kid`: the tag-61 CWT bytes.
 pub fn mint(t: &GameToken, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
-    let int = |n: i64| Value::Integer(n.into());
-    // Deterministic order: integer keys ascending, then text keys by encoded
-    // length (`arkavo_handle` is shorter than `arkavo_entitlements`).
-    let mut entries = vec![
-        (int(1), Value::Text(t.iss.clone())),
-        (int(2), Value::Text(t.sub.clone())),
-        (int(3), Value::Text(t.aud.clone())),
-        (int(4), int(t.exp)),
-        (int(6), int(t.iat)),
-        (int(7), Value::Bytes(t.cti.to_vec())),
-        (int(8), cnf_cbor(&t.x, &t.y)),
-        (
-            Value::Text(HANDLE_CLAIM.into()),
-            Value::Text(t.handle.clone()),
-        ),
-    ];
-    if t.online_play {
-        entries.push((
-            Value::Text(ENTITLEMENTS_CLAIM.into()),
-            Value::Array(vec![Value::Text(ENTITLEMENT_ONLINE_PLAY.into())]),
-        ));
-    }
-    let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&Value::Map(entries), &mut bytes)
-        .map_err(|_| CwtError::Malformed)?;
-
-    let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
-        .key_id(kid.to_vec())
-        .content_type(CONTENT_TYPE.to_string())
-        .build();
-    let inner = CoseSign1Builder::new()
-        .protected(protected)
-        .payload(bytes)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
-        .build()
-        .to_vec()
-        .map_err(|_| CwtError::Malformed)?;
-    let mut out = Vec::with_capacity(CWT_TAG_PREFIX.len() + inner.len());
-    out.extend_from_slice(&CWT_TAG_PREFIX);
-    out.extend_from_slice(&inner);
-    Ok(out)
+    purpose_token::mint(&PROFILE, &t.claims(), key, kid)
 }
 
 /// The checks a game server makes before the request proof, as a reference:
-/// the tag, ES256, the content type, a `kid` in `keys`, the signature,
-/// exactly the payload keys above, `iss` and `aud` as expected, a lifetime
-/// of at most [`MAX_LIFETIME_SECONDS`], and `iat`/`exp` within `skew_secs`
-/// of `now`. Identity never accepts one of these tokens; this exists to pin
-/// the format.
+/// [`purpose_token::open`], `iss` and `aud` as expected, a lifetime of at
+/// most [`MAX_LIFETIME_SECONDS`], and `iat`/`exp` within `skew_secs` of
+/// `now`.
 pub fn verify(
     bytes: &[u8],
     keys: &crate::keys::KeySet,
@@ -263,97 +251,27 @@ pub fn verify(
     now: i64,
     skew_secs: i64,
 ) -> Result<GameToken, CwtError> {
-    let sign1 =
-        coset::CoseSign1::from_slice(strip_cwt_tag(bytes)?).map_err(|_| CwtError::Malformed)?;
-    let header = &sign1.protected.header;
-    match header.alg {
-        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
-    }
-    if header.content_type != Some(coset::ContentType::Text(CONTENT_TYPE.into()))
-        || !header.crit.is_empty()
-        || sign1.unprotected != coset::Header::default()
-    {
-        return Err(CwtError::Malformed);
-    }
-    let key = keys.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
-    let t = parse_payload(sign1.payload.as_deref().ok_or(CwtError::Malformed)?)?;
-    if t.iss != expected_iss {
+    let claims = purpose_token::open(&PROFILE, bytes, keys)?;
+    if claims.iss != expected_iss {
         return Err(CwtError::IssuerMismatch);
     }
-    if t.aud != expected_aud {
+    if claims.aud != expected_aud {
         return Err(CwtError::AudienceMismatch);
     }
-    if t.exp
-        .checked_sub(t.iat)
-        .is_none_or(|d| !(0..=MAX_LIFETIME_SECONDS).contains(&d))
-    {
-        return Err(CwtError::Malformed);
-    }
-    if t.exp <= now.saturating_sub(skew_secs) {
-        return Err(CwtError::Expired);
-    }
-    if t.iat > now.saturating_add(skew_secs) {
-        return Err(CwtError::NotYetValid);
-    }
-    Ok(t)
-}
-
-fn parse_payload(bytes: &[u8]) -> Result<GameToken, CwtError> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let value: Value = ciborium::de::from_reader(&mut cursor).map_err(|_| CwtError::Malformed)?;
-    if cursor.position() as usize != bytes.len() {
-        return Err(CwtError::Malformed);
-    }
-    let Value::Map(entries) = value else {
-        return Err(CwtError::Malformed);
-    };
-    let find = |want: &Value| entries.iter().find(|(k, _)| k == want).map(|(_, v)| v);
-    let get = |want: &Value| find(want).ok_or(CwtError::Malformed);
-    let int_key = |n: i64| Value::Integer(n.into());
-    let text = |v: &Value| v.as_text().map(str::to_string).ok_or(CwtError::Malformed);
-    let number = |v: &Value| {
-        v.as_integer()
-            .and_then(|i| i64::try_from(i).ok())
-            .ok_or(CwtError::Malformed)
-    };
-
-    // The entitlement claim is all or nothing: absent, or exactly the one
-    // online-play value. Anything else is not a token identity minted.
-    let online_play = match find(&Value::Text(ENTITLEMENTS_CLAIM.into())) {
-        None => false,
-        Some(Value::Array(list))
-            if list.as_slice() == [Value::Text(ENTITLEMENT_ONLINE_PLAY.into())] =>
-        {
-            true
-        }
-        Some(_) => return Err(CwtError::Malformed),
-    };
-    if entries.len() != 8 + usize::from(online_play) {
-        return Err(CwtError::Malformed);
-    }
-    let cti: [u8; 16] = get(&int_key(7))?
-        .as_bytes()
-        .and_then(|b| b.as_slice().try_into().ok())
-        .ok_or(CwtError::Malformed)?;
-    let (x, y) = parse_cnf(get(&int_key(8))?)?;
+    claims.check_time(&PROFILE, now, skew_secs)?;
+    let (x, y) = claims.cnf.ok_or(CwtError::Malformed)?;
     Ok(GameToken {
-        iss: text(get(&int_key(1))?)?,
-        sub: text(get(&int_key(2))?)?,
-        aud: text(get(&int_key(3))?)?,
-        exp: number(get(&int_key(4))?)?,
-        iat: number(get(&int_key(6))?)?,
-        cti,
+        iss: claims.iss,
+        sub: claims.sub,
+        aud: claims.aud,
+        iat: claims.iat,
+        exp: claims.exp,
+        cti: claims.cti,
         x,
         y,
-        handle: text(get(&Value::Text(HANDLE_CLAIM.into()))?)?,
-        online_play,
+        handle: claims.handle.ok_or(CwtError::Malformed)?,
+        // The profile allows no other entitlement.
+        online_play: !claims.entitlements.is_empty(),
     })
 }
 

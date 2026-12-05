@@ -92,6 +92,7 @@ contract changes only with the teams that build against it.
 | Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |
+| Purpose-token core (owner-KAS, game) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
 | Owner KAS token and routes | `owner_kas*.rs` | `owner-kas.md` | `docs/owner-kas-token.md`, `docs/owner-kas-routes.md` |
 | Activity-log pseudonyms | `activity.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
 | Game-server token and game sessions | `game.rs`, `game_token.rs` | `game.md` | `docs/game-token.md` |
@@ -124,8 +125,8 @@ holds only what applies across modules.
 - **`cwt::verify` refuses any protected content type and any `typ` claim.**
   Every purpose token (owner-KAS, game, credential attestation) is typed so
   it can never pass as a sign-in token. Keep any new verifier refusing
-  typed CWTs, and give any new purpose token a content type and an
-  audience no untyped token carries.
+  typed CWTs, and make any new purpose token a `purpose_token::Profile`,
+  with an audience no untyped token carries.
 - **A device or agent key signs only messages that start with a fixed
   context line**, one context per purpose.
 - **Derived-only entitlements are never stored or delegated**: the whole

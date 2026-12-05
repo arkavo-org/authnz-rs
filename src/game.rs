@@ -18,7 +18,7 @@
 //! does the account's deletion.
 
 use crate::AppState;
-use crate::owner_kas::refuse;
+use crate::mint::{self, MintWindows, refuse};
 use authnz_rs::constants::{
     ENTITLEMENT_ONLINE_PLAY, GAME_SESSION_SECONDS, GAME_TOKEN_MINTS_PER_MINUTE,
     GAME_TOKEN_PROOF_SKEW_SECONDS, SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS,
@@ -31,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use log::{error, info, warn};
 use serde::Deserialize;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -43,7 +44,6 @@ const ERR_GAME_SESSION_ENDED: &str = "game_session_ended";
 const ERR_INVALID_REQUEST: &str = "invalid_request";
 const ERR_INVALID_AUDIENCE: &str = "invalid_audience";
 const ERR_INVALID_ISSUED_AT: &str = "invalid_issued_at";
-const ERR_RATE_LIMITED: &str = "rate_limited";
 const ERR_SERVER: &str = "server_error";
 
 /// Default and bounds of `GAME_TOKEN_SECONDS`.
@@ -57,8 +57,7 @@ pub struct GameTokens {
     /// The audiences a token may be minted for. Empty: the feature is off.
     pub audiences: Vec<String>,
     pub lifetime_seconds: i64,
-    /// Mints per account in the current minute: (window start, count).
-    mints: Mutex<HashMap<Uuid, (i64, u32)>>,
+    mints: Mutex<MintWindows>,
 }
 
 impl GameTokens {
@@ -161,15 +160,7 @@ impl GameTokens {
     /// Count a mint for `user_id` at `now`, or the seconds until it may
     /// mint again.
     fn admit(&self, user_id: &Uuid, now: i64) -> Result<(), u64> {
-        const WINDOW: i64 = 60;
-        let mut map = self.mints.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (start, _)| now - *start < WINDOW);
-        let (start, count) = map.entry(*user_id).or_insert((now, 0));
-        if *count >= GAME_TOKEN_MINTS_PER_MINUTE {
-            return Err((*start + WINDOW - now).max(1) as u64);
-        }
-        *count += 1;
-        Ok(())
+        mint::admit(&self.mints, GAME_TOKEN_MINTS_PER_MINUTE, user_id, now)
     }
 }
 
@@ -197,12 +188,10 @@ struct TokenRequest {
 
 /// A refusal that also tells the caller identity's clock.
 fn refuse_with_time(status: StatusCode, error: &str, now: i64) -> Response {
-    (
+    mint::answer(
         status,
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(serde_json::json!({ "error": error, "serverTime": now })),
+        serde_json::json!({ "error": error, "serverTime": now }),
     )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -281,11 +270,7 @@ pub(crate) async fn open_session_handler(
     let user_id = session.user_id;
     if let Err(retry_after) = game.admit(&user_id, now) {
         warn!("audit game_session_open outcome=rate_limited user_id={user_id}");
-        let mut response = refuse(StatusCode::TOO_MANY_REQUESTS, ERR_RATE_LIMITED);
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, retry_after.into());
-        return response;
+        return mint::rate_limited(retry_after);
     }
     match app_state.db_store.get_user_by_id(&user_id).await {
         Ok(Some(_)) => {}
@@ -539,23 +524,17 @@ pub(crate) async fn token_handler(
         }
         (session.user_id, x, y, deadline)
     };
-    if let Err(retry_after) = game.admit(&user_id, now) {
-        warn!("audit game_token outcome=rate_limited user_id={user_id}");
-        let mut response = refuse(StatusCode::TOO_MANY_REQUESTS, ERR_RATE_LIMITED);
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, retry_after.into());
-        return response;
-    }
-    // Sessions outlive the account until the sweep (#88): the row is the
-    // authority, and it holds the handle.
-    let user = match app_state.db_store.get_user_by_id(&user_id).await {
-        Ok(Some(user)) => user,
-        Ok(None) => return unauthorized("account_gone"),
-        Err(e) => {
-            error!("game token: account lookup failed for {user_id}: {e}");
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER);
-        }
+    let user = match mint::live_account(
+        &app_state,
+        &game_token::PROFILE,
+        &user_id,
+        game.admit(&user_id, now),
+        &named,
+    )
+    .await
+    {
+        Ok(user) => user,
+        Err(response) => return response,
     };
     // A game session past its deadline. Read-only, and after the proof:
     // only the device learns that it is over, and the row is left for
@@ -580,20 +559,18 @@ pub(crate) async fn token_handler(
         handle: user.handle.to_lowercase(),
         online_play,
     };
-    let bytes = match game_token::mint(&token, &app_state.cwt_signing_key, &app_state.cwt_kid) {
-        Ok(b) => b,
-        Err(e) => {
-            error!("Signing a game token failed: {e}");
-            return refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER);
-        }
+    let text = match mint::issue(
+        &app_state,
+        &game_token::PROFILE,
+        &user_id,
+        &token.claims(),
+        &format!("aud={} online_play={online_play} {named}", token.aud),
+    ) {
+        Ok(text) => text,
+        Err(response) => return response,
     };
-    info!(
-        "audit game_token outcome=issued user_id={user_id} aud={} online_play={online_play} \
-         {named}",
-        token.aud
-    );
     let mut answer = serde_json::json!({
-        "token": authnz_rs::cwt::encode_for_header(&bytes),
+        "token": text,
         "expiresAt": token.exp,
         "onlinePlay": online_play,
         "serverTime": now,
@@ -601,7 +578,7 @@ pub(crate) async fn token_handler(
     if request.game_session_id.is_some() {
         answer["gameSessionExpiresAt"] = deadline.into();
     }
-    ([(header::CACHE_CONTROL, "no-store")], axum::Json(answer)).into_response()
+    mint::answer(StatusCode::OK, answer)
 }
 
 /// The coordinates of a stored device key (a 65-byte X9.63 point).

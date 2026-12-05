@@ -30,7 +30,7 @@ paths:
   is never ended here); 400 `invalid_request` / `invalid_audience`; 429
   `rate_limited` + `Retry-After` past `GAME_TOKEN_MINTS_PER_MINUTE`; 503
   `game_tokens_unavailable` when unconfigured.
-- Format (`authnz_rs::game_token`): tag 61 + COSE_Sign1, ES256, protected
+- Format (`authnz_rs::game_token`, a profile of `purpose_token`): tag 61 + COSE_Sign1, ES256, protected
   **content type `application/game+cwt`**, so `cwt::verify` refuses it
   everywhere in identity. Claims exactly `iss`, `sub` (bare UUID), `aud`
   (the one requested audience), `exp`, `iat`, `cti`, `cnf` (**the session's
