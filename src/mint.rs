@@ -1,7 +1,8 @@
 //! The steps every purpose-token mint shares (#156): the per-account rate
 //! limit, the live-account check, the signature, the audit line and the
-//! `no-store` answers. A route keeps its own request, authentication and
-//! answer. The token format is `authnz_rs::purpose_token`.
+//! `no-store` answers; and the startup check of every configured audience. A
+//! route keeps its own request, authentication and answer. The token format
+//! is `authnz_rs::purpose_token`.
 
 // The helpers return the refusal itself, a `Response`, as their error.
 #![allow(clippy::result_large_err)]
@@ -19,6 +20,71 @@ use uuid::Uuid;
 const ERR_UNAUTHORIZED: &str = "unauthorized";
 const ERR_RATE_LIMITED: &str = "rate_limited";
 const ERR_SERVER: &str = "server_error";
+
+/// How the audiences of other kinds of token start.
+const TAKEN_PREFIXES: [&str; 2] = ["arkavo:", authnz_rs::owner_kas_token::AUDIENCE_PREFIX];
+
+/// The audiences listed in the setting `name`. One that is not shaped like an
+/// audience, or that another kind of token carries (`taken`), is an error, and
+/// startup fails: some verifiers check the audience and not the content type.
+/// OIDC client ids are checked once they are known ([`refuse_client_ids`]).
+pub(crate) fn parse_audiences(
+    name: &str,
+    list: Option<&str>,
+    taken: &[&str],
+) -> Result<Vec<String>, String> {
+    let audiences: Vec<String> = list
+        .unwrap_or_default()
+        .split(',')
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    for aud in &audiences {
+        if !purpose_token::is_audience(aud) {
+            return Err(format!(
+                "{name} lists \"{aud}\": an audience is 1 to {} printable ASCII characters \
+                 with no space",
+                purpose_token::MAX_AUDIENCE_LEN
+            ));
+        }
+        let lower = aud.to_ascii_lowercase();
+        if TAKEN_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            return Err(format!(
+                "{name} lists \"{aud}\": that prefix belongs to another kind of token"
+            ));
+        }
+        if conflicts(aud, taken.iter().copied()) {
+            return Err(format!(
+                "{name} lists \"{aud}\", an audience another token carries"
+            ));
+        }
+    }
+    Ok(audiences)
+}
+
+/// Refuse an audience that is an OIDC client id: every access token for that
+/// client carries it.
+pub(crate) fn refuse_client_ids<'a>(
+    name: &str,
+    audiences: &[String],
+    client_ids: impl Iterator<Item = &'a str> + Clone,
+) -> Result<(), String> {
+    match audiences
+        .iter()
+        .find(|aud| conflicts(aud, client_ids.clone()))
+    {
+        Some(aud) => Err(format!("{name} lists \"{aud}\", an OIDC client id")),
+        None => Ok(()),
+    }
+}
+
+/// Whether `aud` is one of `others`, compared the way a verifier might match
+/// it: letter case and a trailing slash do not make another audience.
+fn conflicts<'a>(aud: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
+    let normal = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    let aud = normal(aud);
+    others.any(|other| normal(other) == aud)
+}
 
 /// Mints per account in the current minute, in process: (window start, count).
 pub(crate) type MintWindows = HashMap<Uuid, (i64, u32)>;
@@ -91,29 +157,30 @@ pub(crate) async fn live_account(
     }
 }
 
-/// Sign `claims`: the token's text. The audit line has the account and
-/// `detail`, never the token.
-pub(crate) fn issue(
+/// Sign `claims`: the token's text.
+pub(crate) fn sign(
     app_state: &AppState,
     profile: &Profile,
-    user_id: &Uuid,
     claims: &Claims,
-    detail: &str,
 ) -> Result<String, Response> {
-    let name = profile.name;
-    match purpose_token::mint(
+    purpose_token::mint(
         profile,
         claims,
         &app_state.cwt_signing_key,
         &app_state.cwt_kid,
-    ) {
-        Ok(bytes) => {
-            info!("audit {name} outcome=issued user_id={user_id} {detail}");
-            Ok(authnz_rs::cwt::encode_for_header(&bytes))
-        }
-        Err(e) => {
-            error!("{name}: signing failed: {e}");
-            Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER))
-        }
-    }
+    )
+    .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
+    .map_err(|e| {
+        error!("{}: signing failed: {e}", profile.name);
+        refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER)
+    })
+}
+
+/// The one audit line of an answered request: the account and `detail`, never
+/// a token.
+pub(crate) fn audit_issued(profile: &Profile, user_id: &Uuid, detail: &str) {
+    info!(
+        "audit {} outcome=issued user_id={user_id} {detail}",
+        profile.name
+    );
 }

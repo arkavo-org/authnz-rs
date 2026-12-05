@@ -496,6 +496,10 @@ pub const ENTITLEMENT_ONLINE_PLAY: &str = "https://arkavo.net/attr/network/value
 /// the account and its log entries that account deletion does not erase.
 pub const LOG_READER_ATTRIBUTE: &str = "https://arkavo.net/attr/log-reader/";
 
+/// `POST /activity/tokens` (#172): requests per account per minute (429 beyond
+/// it, in process). Each one costs a KMS call and up to 12 signatures.
+pub const ACTIVITY_TOKEN_MINTS_PER_MINUTE: u32 = 30;
+
 /// Longest a KAS may keep an activity-log pseudonym in memory (#172), and so
 /// how long one can still be written after the account is deleted.
 pub const ACTIVITY_OWNER_CACHE_SECONDS: i64 = 3600;

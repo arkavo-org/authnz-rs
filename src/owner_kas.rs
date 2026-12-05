@@ -155,24 +155,24 @@ pub(crate) async fn token_handler(
         y,
         handle: user.handle.to_lowercase(),
     };
+    let text = match mint::sign(&app_state, &owner_kas_token::PROFILE, &token.claims()) {
+        Ok(text) => text,
+        Err(response) => return response,
+    };
     // The route id is routing data the relay sees too.
-    match mint::issue(
-        &app_state,
+    mint::audit_issued(
         &owner_kas_token::PROFILE,
         &user_id,
-        &token.claims(),
         &format!("route_id={}", token.route_id),
-    ) {
-        Ok(text) => mint::answer(
-            StatusCode::OK,
-            serde_json::json!({
-                "token": text,
-                "expires_at": token.exp,
-                "route": bundle,
-            }),
-        ),
-        Err(response) => response,
-    }
+    );
+    mint::answer(
+        StatusCode::OK,
+        serde_json::json!({
+            "token": text,
+            "expires_at": token.exp,
+            "route": bundle,
+        }),
+    )
 }
 
 #[cfg(test)]

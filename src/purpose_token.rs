@@ -35,14 +35,16 @@ pub struct Profile {
     pub bound: bool,
     /// Whether it carries the account's handle.
     pub handle: bool,
-    /// The entitlements it may carry, each only while the account holds it.
-    pub entitlements: &'static [&'static str],
+    /// Which entitlements it may carry, each only while the account holds it.
+    /// `None`: no entitlement.
+    pub may_entitle: Option<fn(&str) -> bool>,
 }
 
 /// Every profile.
-pub const PROFILES: [&Profile; 2] = [
+pub const PROFILES: [&Profile; 3] = [
     &crate::owner_kas_token::PROFILE,
     &crate::game_token::PROFILE,
+    &crate::activity_token::PROFILE,
 ];
 
 /// An entitlement may ride only in a token that expires within an hour.
@@ -53,12 +55,22 @@ const _: () = {
     while i < PROFILES.len() {
         let p = PROFILES[i];
         assert!(!p.content_type.is_empty());
-        assert!(
-            p.entitlements.is_empty() || p.max_lifetime_seconds <= MAX_ENTITLED_LIFETIME_SECONDS
-        );
+        assert!(p.may_entitle.is_none() || p.max_lifetime_seconds <= MAX_ENTITLED_LIFETIME_SECONDS);
         i += 1;
     }
 };
+
+/// Longest configured audience.
+pub const MAX_AUDIENCE_LEN: usize = 128;
+
+/// Whether `s` is shaped like an audience an operator may configure: 1 to
+/// [`MAX_AUDIENCE_LEN`] printable ASCII characters with no space and no comma
+/// (it is one item of a comma-separated list, and one line of the messages a
+/// device signs).
+pub fn is_audience(s: &str) -> bool {
+    (1..=MAX_AUDIENCE_LEN).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+}
 
 /// A purpose token's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,10 +95,9 @@ impl Profile {
         let listed = &claims.entitlements;
         claims.cnf.is_some() == self.bound
             && claims.handle.is_some() == self.handle
-            && listed
-                .iter()
-                .enumerate()
-                .all(|(i, e)| self.entitlements.contains(&e.as_str()) && !listed[..i].contains(e))
+            && listed.iter().enumerate().all(|(i, e)| {
+                self.may_entitle.is_some_and(|may| may(e)) && !listed[..i].contains(e)
+            })
     }
 }
 
@@ -340,7 +351,7 @@ mod tests {
                 ((*point.x().unwrap()).into(), (*point.y().unwrap()).into())
             }),
             handle: profile.handle.then(|| "alice.arkavo.social".into()),
-            entitlements: profile.entitlements.iter().map(|e| (*e).into()).collect(),
+            entitlements: Vec::new(),
         }
     }
 
@@ -362,6 +373,7 @@ mod tests {
 
     #[test]
     fn a_claim_the_profile_does_not_list_is_never_signed() {
+        const HELD: &str = "https://example.com/attr/a/value/b";
         /// Neither a key nor a handle: a token about no one account.
         const BARE: Profile = Profile {
             name: "bare",
@@ -369,15 +381,15 @@ mod tests {
             max_lifetime_seconds: 900,
             bound: false,
             handle: false,
-            entitlements: &["https://example.com/attr/a/value/b"],
+            may_entitle: Some(|e| e == HELD),
         };
         let key = SigningKey::generate();
         let keys = crate::keys::KeySet::new(*key.verifying_key(), KID.to_vec());
-        let good = claims(&BARE);
+        let mut good = claims(&BARE);
+        good.entitlements = vec![HELD.into()];
         let bytes = mint(&BARE, &good, &key, KID).unwrap();
         assert_eq!(open(&BARE, &bytes, &keys).unwrap(), good);
 
-        let held = &good.entitlements[0];
         let changed = |edit: &dyn Fn(&mut Claims)| {
             let mut claims = good.clone();
             edit(&mut claims);
@@ -387,7 +399,7 @@ mod tests {
             changed(&|c| c.cnf = Some(([1; 32], [2; 32]))),
             changed(&|c| c.handle = Some("alice.arkavo.social".into())),
             changed(&|c| c.entitlements = vec!["https://example.com/attr/a/value/c".into()]),
-            changed(&|c| c.entitlements = vec![held.clone(), held.clone()]),
+            changed(&|c| c.entitlements = vec![HELD.into(), HELD.into()]),
         ] {
             assert!(
                 matches!(mint(&BARE, &bad, &key, KID), Err(CwtError::Malformed)),

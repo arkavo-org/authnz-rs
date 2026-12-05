@@ -466,6 +466,9 @@ pub struct AppState {
     /// Game-server tokens (`POST /game/token`, #151): the audiences, the
     /// lifetime and the per-account mint count.
     pub game: Arc<game::GameTokens>,
+    /// Activity tokens (`POST /activity/tokens`, #172): the audiences and the
+    /// per-account count.
+    pub activity: Arc<activity::ActivityTokens>,
     /// `POST /owner-kas/token` mints per account in the current minute (#146).
     pub owner_kas_mints: Arc<owner_kas::MintLimiter>,
     /// `DELETE /oauth/apple/link` per account per minute (each one scans).
@@ -660,20 +663,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|e| format!("agent token config: {e}"))?;
 
     let platform_audience = parse_platform_audience(env::var("OIDC_PLATFORM_AUDIENCE").ok())?;
-    // A game token's audience must be no other token's: some verifiers
+    // A purpose token's audience must be no other token's: some verifiers
     // check the audience and not the content type.
-    let game = {
-        let mut taken: Vec<&str> = vec![crate::constants::ARKAVO_CWT_AUDIENCE];
-        taken.extend(platform_audience.as_deref());
-        taken.extend(agent_tokens.audiences.iter().map(String::as_str));
-        game::GameTokens::parse(
-            env::var("GAME_TOKEN_AUDIENCES").ok().as_deref(),
-            env::var("GAME_TOKEN_SECONDS").ok().as_deref(),
-            &taken,
-        )
-        .map_err(|e| format!("game token config: {e}"))?
-    };
+    let mut taken: Vec<&str> = vec![crate::constants::ARKAVO_CWT_AUDIENCE];
+    taken.extend(platform_audience.as_deref());
+    taken.extend(agent_tokens.audiences.iter().map(String::as_str));
+    let game = game::GameTokens::parse(
+        env::var("GAME_TOKEN_AUDIENCES").ok().as_deref(),
+        env::var("GAME_TOKEN_SECONDS").ok().as_deref(),
+        &taken,
+    )
+    .map_err(|e| format!("game token config: {e}"))?;
     game.log_state();
+    taken.extend(game.audiences.iter().map(String::as_str));
+    let activity = activity::ActivityTokens::parse(
+        env::var("ACTIVITY_TOKEN_AUDIENCES").ok().as_deref(),
+        &taken,
+    )
+    .map_err(|e| format!("activity token config: {e}"))?;
+    log::info!(
+        "Activity token audiences (none: off): {}",
+        activity.audiences.join(",")
+    );
 
     let admin_client_ids = parse_id_list(env::var("ADMIN_CLIENT_IDS").ok());
     if admin_client_ids.is_empty() {
@@ -763,6 +774,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app_store: Arc::new(app_store),
         market: Arc::new(market),
         game: Arc::new(game),
+        activity: Arc::new(activity),
         owner_kas_mints: Arc::default(),
         apple_unlinks: Arc::default(),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
@@ -779,10 +791,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         OidcConfig::from_env(&app_state.cwt_keys)
             .map_err(|e| format!("Failed to load OIDC configuration: {}", e))?,
     );
+    let client_ids = oidc_config.clients.keys().map(String::as_str);
     app_state
         .game
-        .refuse_client_ids(oidc_config.clients.keys().map(String::as_str))
+        .refuse_client_ids(client_ids.clone())
         .map_err(|e| format!("game token config: {e}"))?;
+    app_state
+        .activity
+        .refuse_client_ids(client_ids)
+        .map_err(|e| format!("activity token config: {e}"))?;
     let oidc_code_store = AuthorizationCodeStore::new(redis_client.clone());
     let oidc_refresh_store = RefreshTokenStore::new(redis_client.clone());
     let apple_jwks_cache = Arc::new(AppleJwksCache::new());
@@ -962,6 +979,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/owner-kas/token", post(owner_kas::token_handler))
         // The pseudonym a KAS names in the activity log (#172).
         .route("/activity/owner", post(activity::owner_handler))
+        // A person's tokens for their own log entries, one per month.
+        .route("/activity/tokens", post(activity::tokens_handler))
         // Owner-KAS routes (#148): the owner's passkey-signed route record
         // and push token live here so account deletion reaches them; the
         // relay reads them with its service client. Retired, never deleted.
@@ -2473,6 +2492,7 @@ pub(crate) mod test_helpers {
             app_store: Arc::new(None),
             market: Arc::new(None),
             game: Arc::default(),
+            activity: Arc::default(),
             owner_kas_mints: Arc::default(),
             apple_unlinks: Arc::default(),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
