@@ -9,6 +9,7 @@ use webauthn_rs::prelude::*;
 
 mod account;
 mod activity;
+mod age_range;
 mod agent_state;
 mod app_store;
 mod apple_tokens;
@@ -1720,6 +1721,10 @@ impl DynamoDBStore {
         }
     }
 
+    /// Advance a binding's counter from `expected_counter` to `new_counter`.
+    /// [`DynamoDBError::ConditionalConflict`] when another request moved it
+    /// first (a concurrent or replayed assertion), so a caller can refuse it
+    /// as a client error.
     pub async fn update_device_counter(
         &self,
         device_id: &str,
@@ -1762,14 +1767,11 @@ impl DynamoDBStore {
                         if service_error.err().meta().code()
                             == Some("ConditionalCheckFailedException") =>
                     {
-                        error!(
+                        warn!(
                             "Counter update race condition detected for device {}: expected {}, but counter was modified",
                             device_id, expected_counter
                         );
-                        return Err(DynamoDBError::Internal(format!(
-                            "Counter race condition: expected counter {}, but it was modified by another request",
-                            expected_counter
-                        )));
+                        return Err(DynamoDBError::ConditionalConflict);
                     }
                     _ => {}
                 }

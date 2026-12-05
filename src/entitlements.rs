@@ -108,7 +108,7 @@ pub(crate) fn validate_fqns(list: &[String]) -> Result<(), EntitlementError> {
     Ok(())
 }
 
-fn is_attribute_fqn(f: &str) -> bool {
+pub(crate) fn is_attribute_fqn(f: &str) -> bool {
     // Require exact canonical HTTPS URL with no userinfo, no port (including
     // `:443`), no query/fragment, no trailing DNS dot, and no percent-encoding.
     let Some(rest) = f.strip_prefix("https://") else {

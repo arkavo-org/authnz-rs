@@ -56,6 +56,9 @@ mod account;
 #[cfg(test)]
 mod account_tests;
 mod activity;
+mod age_range;
+#[cfg(test)]
+mod age_range_tests;
 mod agent;
 #[cfg(test)]
 mod agent_plane_tests;
@@ -76,7 +79,9 @@ mod edge;
 mod entities;
 mod entitlements;
 mod ephemeral;
+mod facts;
 mod game;
+mod geo;
 mod google_signin;
 mod guardian;
 mod identity;
@@ -495,6 +500,29 @@ pub struct AppState {
     /// Atomic take-once store for single-use WebAuthn ceremonies, App Attest
     /// challenges/tickets, OAuth nonces, and id_token replay tracking.
     pub ephemeral_store: ephemeral::EphemeralStore,
+    /// Optional local `.mmdb` GeoIP reader (`GEOIP_MMDB_PATH`) for resolving
+    /// coarse location facts from the socket peer IP at passkey CWT
+    /// mint/renewal time. `None` when unset.
+    pub geo_ip: Arc<Option<geo::GeoIp>>,
+    /// Optional ML-KEM-1024 TDF-CBOR sealer (`FACTS_KAS_URL`,
+    /// `FACTS_KAS_MLKEM_PUBLIC_KEY_PATH`, `FACTS_KAS_MLKEM_KID`) targeting
+    /// `opentdf-platform`'s KAS key. Required for `POST /age-range` and
+    /// `GEOIP_MMDB_PATH`; unset fails closed (no plaintext facts).
+    pub facts_sealer: Arc<Option<facts::FactsSealer>>,
+}
+
+impl AppState {
+    /// Resolve coarse geographic facts for `peer` using the configured local
+    /// GeoIP database. Returns `None` when GeoIP is unconfigured, no socket
+    /// peer address is present, or the IP does not map to a country.
+    pub fn lookup_location(
+        &self,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Option<authnz_rs::cwt::ArkavoLocation> {
+        let geo = self.geo_ip.as_ref().as_ref()?;
+        let addr = peer?;
+        geo.lookup(addr.ip())
+    }
 }
 
 /// The key material loaded at boot: attestation-envelope signing key, the
@@ -751,6 +779,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let facts_sealer =
+        facts::FactsSealer::from_env().map_err(|e| format!("Facts TDF config: {e}"))?;
+    let geo_ip = geo::GeoIp::from_env().map_err(|e| format!("GeoIP config: {e}"))?;
+    if geo_ip.is_some() && facts_sealer.is_none() {
+        return Err(format!(
+            "{} requires {}, {}, and {} so location facts are always TDF-CBOR encrypted",
+            geo::ENV_GEOIP_MMDB_PATH,
+            facts::ENV_FACTS_KAS_URL,
+            facts::ENV_FACTS_KAS_MLKEM_PUBLIC_KEY_PATH,
+            facts::ENV_FACTS_KAS_MLKEM_KID,
+        )
+        .into());
+    }
+    if facts_sealer.is_some() {
+        log::info!("ML-KEM-1024 TDF-CBOR facts sealer enabled");
+    }
+    if geo_ip.is_some() {
+        log::info!(
+            "GeoIP database loaded from {}; passkey auth CWTs will carry arkavo_facts_id",
+            geo::ENV_GEOIP_MMDB_PATH
+        );
+    }
+
     // Create the app state
     let app_state = AppState {
         webauthn,
@@ -784,6 +835,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::var("APP_ATTEST_APP_ID").ok().as_deref(),
         )),
         ephemeral_store: ephemeral::EphemeralStore::new(redis_client.clone()),
+        geo_ip: Arc::new(geo_ip),
+        facts_sealer: Arc::new(facts_sealer),
     };
 
     // OIDC provider configuration (issuer, JWKS, registered clients).
@@ -1031,6 +1084,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // Entity lookup (service CWT required). Spec §2.4.
         .route("/entities/:id", get(entities::get_entity))
+        // Encrypted ML-KEM-1024 TDF-CBOR subject-facts bundle lookup
+        // (service CWT required, ENTITY_CLIENT_IDS / ADMIN_CLIENT_IDS).
+        .route("/facts/:facts_id", get(facts::get_facts))
         // Existing OAuth callback for native-app deep links (Patreon/Twitch/Discord/Reddit)
         .route("/oauth/:client/:provider", get(handle_oauth_callback))
         .route(
@@ -1069,6 +1125,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(generate_assertion_challenge).layer(ceremony_limit.clone()),
         )
         .route("/device-check/assert", post(finish_assertion))
+        // App Attest–bound Declared Age Range assertions: sealed as ML-KEM-1024
+        // TDF-CBOR on the device session row, referenced by `arkavo_facts_id`.
+        .route(
+            "/age-range/challenge",
+            get(age_range::issue_challenge).layer(ceremony_limit.clone()),
+        )
+        .route(
+            "/age-range",
+            post(age_range::submit_age_range).layer(ceremony_limit.clone()),
+        )
         // Agent delegation: a human (PE) delegates to an agent NPE (did:key).
         // Contract per arkavo-edge `arkavo-agent-auth` (issue #54).
         .route(
@@ -2500,6 +2566,8 @@ pub(crate) mod test_helpers {
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),
+            geo_ip: Arc::new(None),
+            facts_sealer: Arc::new(None),
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "authnz-rs"
-version = "0.46.0"
+version = "0.47.0"
 edition = "2024"
 license = "BSD-2"
 rust-version = "1.95"  # raised from 1.91.1 for didwebvh-rs (webvh feature)
@@ -39,6 +39,9 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 ecdsa = { version = "0.17", features = ["der", "algorithm", "std"] }
 sha2 = "0.10"
 hmac = "0.12"            # activity-log pseudonyms
+maxminddb = "0.33"       # local .mmdb GeoIP lookup for location facts
+opentdf-protocol = { version = "0.26", features = ["cbor"] }
+opentdf-crypto = { version = "0.26", default-features = false, features = ["mlkem"] }
 uuid = { version = "1.18", features = ["v4"] }
 jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
 chrono = "0.4"

@@ -35,7 +35,8 @@ paths:
   Guardians), Apple/Google/Patreon link (the Apple link with a token checks
   again after storing it), `/oauth/authorize` with `X-Auth-Token`, the code
   and refresh grants, `/oauth/userinfo`,
-  `/device-check/attest`; and for agent tokens, which name the agent not the
+  `/device-check/attest`, `GET /age-range/challenge` and `POST /age-range`
+  (before any write); and for agent tokens, which name the agent not the
   owner, `agent::active_delegation` and `GET /agents/:did/status` check the
   delegation's `root_user_id`. A new token-accepting path must do the same.
 - **After `ACCOUNT_DELETION_GRACE_SECONDS` (60 s)**, `account::sweep` retires

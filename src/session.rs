@@ -21,6 +21,7 @@ use crate::constants::{
     SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
 };
 use crate::db::{DynamoDBError, Session, SessionOpened};
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -159,7 +160,7 @@ fn parse_public_key(b64: &str) -> Result<(Vec<u8>, VerifyingKey), SessionError> 
 
 /// Whether `signature_b64` is a raw r||s ES256 signature by `key` over
 /// `message`.
-fn signature_verifies(key: &VerifyingKey, message: &str, signature_b64: &str) -> bool {
+pub(crate) fn signature_verifies(key: &VerifyingKey, message: &str, signature_b64: &str) -> bool {
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(signature_b64) else {
         return false;
     };
@@ -259,6 +260,8 @@ pub async fn open_session(
         last_renewed_at: now,
         generation: 1,
         credential_hash: hash,
+        age_range_tdf: None,
+        age_range_rev: 0,
     };
     if app_state.db_store.open_session(&session, now).await? == SessionOpened::Exists {
         return Err(SessionError::SessionExists);
@@ -351,6 +354,7 @@ fn device_key(session: &Session) -> Result<VerifyingKey, SessionError> {
 pub async fn refresh_session(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<crate::patreon::PatreonState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     Json(req): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, SessionError> {
     let Some(session) = app_state.db_store.get_session(&req.session_id).await? else {
@@ -390,52 +394,116 @@ pub async fn refresh_session(
         return Err(end(&app_state, &session, Ended::AccountDeleted).await?);
     };
 
-    // Mint before rotating: a failure here leaves the credential unspent.
     let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
-    let mut claims =
-        crate::authn::passkey_auth_claims(&app_state, &session.user_id, record.apple_linked)
-            .with_arkavo_user(&arkavo_user)
-            .with_auth_time(session.assertion_at);
-    // The await above may have crossed the 24h deadline; never sign a CWT
-    // whose iat >= exp (which cwt::verify rejects as Malformed).
-    if claims.iat >= deadline {
-        return Err(end(&app_state, &session, Ended::Expired).await?);
-    }
-    claims.exp = claims.exp.min(deadline);
-    let token =
-        crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid).map_err(|e| {
-            error!("Session {} renewal mint failed: {e}", session.session_id);
+    let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
+    mint_and_rotate(
+        &app_state,
+        session,
+        generation,
+        record.apple_linked,
+        &arkavo_user,
+        location.as_ref(),
+        now,
+    )
+    .await
+    .map(Json)
+}
+
+/// Mint the renewed token and rotate the credential of `session` as read.
+/// An age range attached after that read fails the rotation's
+/// `age_range_rev` condition; mint once more (with a new facts bundle) from
+/// the row that carries it rather than return a token without it.
+pub(crate) async fn mint_and_rotate(
+    app_state: &AppState,
+    session: Session,
+    generation: u64,
+    apple_linked: bool,
+    arkavo_user: &crate::cwt::ArkavoUserClaims,
+    location: Option<&authnz_rs::cwt::ArkavoLocation>,
+    now: i64,
+) -> Result<RefreshResponse, SessionError> {
+    let deadline = session.assertion_at + SESSION_MAX_SECONDS;
+    let mut session = session;
+    let mut retried = false;
+    loop {
+        // Mint before rotating: a failure here leaves the credential unspent.
+        let mut claims =
+            crate::authn::passkey_auth_claims(app_state, &session.user_id, apple_linked)
+                .with_arkavo_user(arkavo_user)
+                .with_auth_time(session.assertion_at);
+        // The await above may have crossed the 24h deadline; never sign a CWT
+        // whose iat >= exp (which cwt::verify rejects as Malformed).
+        if claims.iat >= deadline {
+            return Err(end(app_state, &session, Ended::Expired).await?);
+        }
+        claims.exp = claims.exp.min(deadline);
+
+        let facts_id = crate::facts::store_facts_bundle(
+            app_state,
+            &session.user_id,
+            claims.exp,
+            session.age_range_tdf.as_deref(),
+            location,
+        )
+        .await
+        .map_err(|e| {
+            error!(
+                "Session {} renewal facts bundle failed: {e}",
+                session.session_id
+            );
             SessionError::Internal
         })?;
+        if let Some(id) = facts_id {
+            claims = claims
+                .with_arkavo_facts_id(&id)
+                .with_arkavo_age_shared(session.age_range_tdf.is_some());
+        }
+        let token = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+            .map_err(|e| {
+                error!("Session {} renewal mint failed: {e}", session.session_id);
+                SessionError::Internal
+            })?;
 
-    let (credential, hash) = new_credential(generation + 1)?;
-    let rotated = app_state
-        .db_store
-        .rotate_session(
-            &session.session_id,
-            generation,
-            &session.credential_hash,
-            &hash,
-            now,
-        )
-        .await?;
-    if !rotated {
-        // Renewed or ended meanwhile. A higher generation now means the
-        // credential was spent by a concurrent renewal: reuse.
-        return match app_state.db_store.get_session(&session.session_id).await? {
+        let (credential, hash) = new_credential(generation + 1)?;
+        let rotated = app_state
+            .db_store
+            .rotate_session(
+                &session.session_id,
+                generation,
+                &session.credential_hash,
+                &hash,
+                session.age_range_rev,
+                now,
+            )
+            .await?;
+        if rotated {
+            return Ok(RefreshResponse {
+                token: crate::cwt::encode_for_header(&token),
+                expires_at: claims.exp,
+                credential,
+                session_expires_at: deadline,
+            });
+        }
+        // Renewed, ended or given an age range meanwhile. A higher
+        // generation now means the credential was spent by a concurrent
+        // renewal: reuse.
+        match app_state.db_store.get_session(&session.session_id).await? {
             Some(current) if current.generation > generation => {
-                Err(end(&app_state, &current, Ended::Reused).await?)
+                return Err(end(app_state, &current, Ended::Reused).await?);
             }
-            _ => Err(SessionError::Ended(Ended::NotFound)),
-        };
+            Some(current)
+                if !retried
+                    && current.generation == generation
+                    && current.credential_hash == session.credential_hash
+                    && current.age_range_rev != session.age_range_rev =>
+            {
+                retried = true;
+                session = current;
+            }
+            _ => return Err(SessionError::Ended(Ended::NotFound)),
+        }
     }
-    Ok(Json(RefreshResponse {
-        token: crate::cwt::encode_for_header(&token),
-        expires_at: claims.exp,
-        credential,
-        session_expires_at: deadline,
-    }))
 }
 
 #[derive(Debug, Deserialize)]

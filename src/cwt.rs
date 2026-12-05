@@ -100,6 +100,59 @@ pub struct CustomClaims {
     /// (`UserCredentials::apple_linked`). Always present on them, `true` or
     /// `false`: Creator shows "Unlink Apple" from it on every Mac.
     pub arkavo_apple_linked: Option<bool>,
+    /// Passkey auth tokens only: opaque 256-bit reference to the ML-KEM-1024
+    /// TDF-CBOR subject-facts bundle (`GET /facts/:id`) carrying encrypted
+    /// age-range and/or location facts for the OpenTDF platform. Omitted when
+    /// no facts are attached to this token.
+    pub arkavo_facts_id: Option<String>,
+    /// Passkey auth tokens only: `true` when the session carries an encrypted
+    /// age-range TDF (reveals presence only, never the age range itself), so
+    /// the app knows whether to prompt to share age range. Omitted otherwise.
+    pub arkavo_age_shared: Option<bool>,
+}
+
+/// Coarse geographic facts resolved at mint time from the socket peer IP.
+/// Plain facts only — identity makes no access decision from them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArkavoLocation {
+    /// ISO 3166-1 alpha-2 country code, uppercase (e.g. `"US"`).
+    pub country: String,
+    /// ISO 3166-2 subdivision code, uppercase (e.g. `"US-TX"`), omitted when
+    /// the database has no subdivision for this IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// Plain age-range facts verified from an App Attest–bound `DeclaredAgeRange`
+/// assertion. Plain facts only — identity makes no access decision from them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArkavoAgeRange {
+    /// Canonical discrete bracket string derived from the bounds for OpenTDF
+    /// exact-match subject mappings (`IN` / `NOT_IN`): `"<lo>-<hi>"`,
+    /// `"<lo>+"`, or `"0-<hi>"`.
+    pub bracket: String,
+    /// Inclusive lower bound in years, when reported.
+    pub lower_bound: Option<u8>,
+    /// Inclusive upper bound in years, when reported.
+    pub upper_bound: Option<u8>,
+    /// How the platform obtained the range, when reported (e.g.
+    /// `"self_declared"`, `"guardian_declared"`).
+    pub declaration: Option<String>,
+    /// Unix timestamp when identity verified the App Attest assertion.
+    pub verified_at: i64,
+}
+
+impl ArkavoAgeRange {
+    /// Canonical bracket string for validated `(lower_bound, upper_bound)`.
+    /// Returns `None` when both bounds are absent or `lower > upper`.
+    pub fn canonical_bracket(lower_bound: Option<u8>, upper_bound: Option<u8>) -> Option<String> {
+        match (lower_bound, upper_bound) {
+            (Some(lo), Some(hi)) if lo <= hi => Some(format!("{lo}-{hi}")),
+            (Some(lo), None) => Some(format!("{lo}+")),
+            (None, Some(hi)) => Some(format!("0-{hi}")),
+            _ => None,
+        }
+    }
 }
 
 /// The Arkavo custom claims derived from one user record, shared by every
@@ -424,6 +477,21 @@ impl ArkavoClaims {
         self
     }
 
+    /// Empty value omits the claim rather than round-tripping `Some("")`.
+    pub fn with_arkavo_facts_id(mut self, facts_id: &str) -> Self {
+        if !facts_id.is_empty() {
+            self.custom.arkavo_facts_id = Some(facts_id.into());
+        }
+        self
+    }
+
+    pub fn with_arkavo_age_shared(mut self, shared: bool) -> Self {
+        if shared {
+            self.custom.arkavo_age_shared = Some(true);
+        }
+        self
+    }
+
     /// Apply the per-user Arkavo custom claims in one step, so every token
     /// minted for a human user carries the same set.
     pub fn with_arkavo_user(mut self, user: &ArkavoUserClaims) -> Self {
@@ -710,6 +778,15 @@ pub(crate) fn claims_to_cbor(c: &ArkavoClaims) -> Result<Vec<u8>, CwtError> {
     }
     if let Some(v) = c.custom.arkavo_apple_linked {
         entries.push((Value::Text("arkavo_apple_linked".into()), Value::Bool(v)));
+    }
+    if let Some(v) = &c.custom.arkavo_facts_id {
+        entries.push((
+            Value::Text("arkavo_facts_id".into()),
+            Value::Text(v.clone()),
+        ));
+    }
+    if let Some(v) = c.custom.arkavo_age_shared {
+        entries.push((Value::Text("arkavo_age_shared".into()), Value::Bool(v)));
     }
     if let Some(v) = &c.custom.scope {
         entries.push((Value::Text("scope".into()), Value::Text(v.clone())));
@@ -1170,6 +1247,14 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                 custom.arkavo_apple_linked = Some(b)
             }
             (Value::Text(s), _) if s == "arkavo_apple_linked" => return Err(CwtError::Malformed),
+            (Value::Text(s), Value::Text(t)) if s == "arkavo_facts_id" && !t.is_empty() => {
+                custom.arkavo_facts_id = Some(t)
+            }
+            (Value::Text(s), _) if s == "arkavo_facts_id" => return Err(CwtError::Malformed),
+            (Value::Text(s), Value::Bool(b)) if s == "arkavo_age_shared" => {
+                custom.arkavo_age_shared = Some(b)
+            }
+            (Value::Text(s), _) if s == "arkavo_age_shared" => return Err(CwtError::Malformed),
             (Value::Text(s), Value::Text(t)) if s == "arkavo_account_id" => {
                 custom.arkavo_account_id = Some(t)
             }
@@ -2645,5 +2730,64 @@ mod tests {
         let bytes = claims_to_cbor(&claims).expect("encode");
         let decoded = claims_from_cbor(&bytes).expect("decode");
         assert_eq!(decoded.custom.arkavo_swarm, None);
+    }
+
+    #[test]
+    fn facts_id_and_age_shared_round_trip_and_reject_bad_types() {
+        let claims = ArkavoClaims::auth("iss-1", "sub-1", 1, None)
+            .with_arkavo_facts_id("opaque-facts-id-123")
+            .with_arkavo_age_shared(true);
+        let bytes = claims_to_cbor(&claims).expect("encode");
+        let decoded = claims_from_cbor(&bytes).expect("decode");
+        assert_eq!(
+            decoded.custom.arkavo_facts_id.as_deref(),
+            Some("opaque-facts-id-123")
+        );
+        assert_eq!(decoded.custom.arkavo_age_shared, Some(true));
+
+        let empty = ArkavoClaims::auth("iss-1", "sub-1", 1, None).with_arkavo_facts_id("");
+        assert_eq!(empty.custom.arkavo_facts_id, None);
+        assert_eq!(empty.custom.arkavo_age_shared, None);
+
+        for bad in [
+            Value::Text("".into()),
+            Value::Integer(1.into()),
+            Value::Map(vec![]),
+        ] {
+            assert!(matches!(
+                claims_from_cbor(&claims_bytes_with_npe((
+                    Value::Text("arkavo_facts_id".into()),
+                    bad,
+                ))),
+                Err(CwtError::Malformed)
+            ));
+        }
+        for bad in [Value::Text("true".into()), Value::Integer(1.into())] {
+            assert!(matches!(
+                claims_from_cbor(&claims_bytes_with_npe((
+                    Value::Text("arkavo_age_shared".into()),
+                    bad,
+                ))),
+                Err(CwtError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
+    fn canonical_bracket_formats_bounds() {
+        assert_eq!(
+            ArkavoAgeRange::canonical_bracket(Some(18), None).as_deref(),
+            Some("18+")
+        );
+        assert_eq!(
+            ArkavoAgeRange::canonical_bracket(Some(13), Some(15)).as_deref(),
+            Some("13-15")
+        );
+        assert_eq!(
+            ArkavoAgeRange::canonical_bracket(None, Some(12)).as_deref(),
+            Some("0-12")
+        );
+        assert_eq!(ArkavoAgeRange::canonical_bracket(None, None), None);
+        assert_eq!(ArkavoAgeRange::canonical_bracket(Some(18), Some(12)), None);
     }
 }

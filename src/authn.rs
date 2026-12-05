@@ -7,7 +7,7 @@ use crate::constants::{
     RESERVED_USERNAME_PREFIXES,
 };
 use crate::db::DynamoDBError;
-use axum::extract::Query;
+use axum::extract::{ConnectInfo, Query};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use axum::{
@@ -819,9 +819,11 @@ async fn start_account(
 pub async fn finish_authentication(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<crate::patreon::PatreonState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
     session: Session,
     Json(auth): Json<PublicKeyCredential>,
 ) -> Result<impl IntoResponse, WebauthnError> {
+    let peer_addr = peer.map(|ConnectInfo(addr)| addr);
     let auth_id: String = session
         .get(SESSION_AUTH_STATE_KEY)
         .await?
@@ -840,6 +842,7 @@ pub async fn finish_authentication(
             finish_discoverable_authentication(
                 &app_state,
                 &patreon,
+                peer_addr,
                 &session,
                 &auth_id,
                 &auth,
@@ -848,8 +851,10 @@ pub async fn finish_authentication(
             .await
         }
         PendingAuthentication::Account { user_id, .. } => {
-            finish_account_authentication(&app_state, &patreon, &session, &auth_id, &auth, user_id)
-                .await
+            finish_account_authentication(
+                &app_state, &patreon, peer_addr, &session, &auth_id, &auth, user_id,
+            )
+            .await
         }
     }
 }
@@ -858,6 +863,7 @@ pub async fn finish_authentication(
 async fn finish_discoverable_authentication(
     app_state: &AppState,
     patreon: &crate::patreon::PatreonState,
+    peer: Option<std::net::SocketAddr>,
     session: &Session,
     auth_id: &str,
     auth: &PublicKeyCredential,
@@ -928,7 +934,7 @@ async fn finish_discoverable_authentication(
     {
         Ok(auth_result) => {
             log::debug!("Authentication result: {:?}", auth_result);
-            signed_in(app_state, patreon, record).await
+            signed_in(app_state, patreon, peer, record).await
         }
         Err(e) => {
             error!("finish_discoverable_authentication -> {:?}", e);
@@ -946,6 +952,7 @@ async fn finish_discoverable_authentication(
 async fn finish_account_authentication(
     app_state: &AppState,
     patreon: &crate::patreon::PatreonState,
+    peer: Option<std::net::SocketAddr>,
     session: &Session,
     auth_id: &str,
     auth: &PublicKeyCredential,
@@ -982,7 +989,7 @@ async fn finish_account_authentication(
     {
         Ok(auth_result) => {
             log::debug!("Authentication result: {:?}", auth_result);
-            signed_in(app_state, patreon, record).await
+            signed_in(app_state, patreon, peer, record).await
         }
         Err(e) => {
             error!("finish_authentication -> {:?}", e);
@@ -996,20 +1003,41 @@ async fn finish_account_authentication(
 async fn signed_in(
     app_state: &AppState,
     patreon: &crate::patreon::PatreonState,
+    peer: Option<std::net::SocketAddr>,
     record: crate::db::UserCredentials,
 ) -> Result<(StatusCode, Json<AuthResponse>), WebauthnError> {
     crate::webvh::refresh_handle_binding(app_state, &record.user_id, &record.handle).await;
     let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(app_state, patreon, &user).await;
+    let location = app_state.lookup_location(peer);
+    let mut claims = passkey_auth_claims(app_state, &record.user_id, record.apple_linked)
+        .with_arkavo_user(&arkavo_user);
+    if let Some(loc) = location.as_ref() {
+        match crate::facts::store_facts_bundle(
+            app_state,
+            &record.user_id,
+            claims.exp,
+            None,
+            Some(loc),
+        )
+        .await
+        {
+            Ok(Some(facts_id)) => claims = claims.with_arkavo_facts_id(&facts_id),
+            Ok(None) => {}
+            Err(e) => {
+                error!(
+                    "Failed to seal location TDF bundle for {}: {e}",
+                    record.user_id
+                );
+                return Err(Unknown);
+            }
+        }
+    }
     // Generate CWT auth token (1-hour, no cnf binding at this point;
     // cnf binding is added in Task 15 once the passkey is retrieved from DB).
-    let token = mint_auth_token(
-        app_state,
-        &record.user_id,
-        record.apple_linked,
-        Some(&arkavo_user),
-        None,
-    )?;
+    // Age-range facts are per device session and are attached via POST /age-range.
+    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let token = crate::cwt::encode_for_header(&bytes);
     info!("Authentication successful for user: {}", record.user_id);
 
     Ok((
@@ -1088,6 +1116,7 @@ impl AttestationEnvelope {
 /// helper the OIDC access token uses. `POST /authenticate` always passes
 /// them; `None` (tests, callers with no record) mints a token with only the
 /// registered claims, which the OpenTDF platform will refuse at KAS rewrap.
+#[cfg(test)]
 pub fn mint_auth_token(
     app_state: &AppState,
     user_id: &Uuid,
@@ -1095,12 +1124,29 @@ pub fn mint_auth_token(
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
     cnf: Option<crate::cwt::Cnf>,
 ) -> Result<String, WebauthnError> {
+    mint_auth_token_with_facts_id(app_state, user_id, apple_linked, arkavo_user, cnf, None)
+}
+
+/// Like [`mint_auth_token`], attaching an optional opaque `arkavo_facts_id`
+/// referencing an ML-KEM-1024 TDF-CBOR facts bundle. Passkey auth CWTs only.
+#[cfg(test)]
+pub fn mint_auth_token_with_facts_id(
+    app_state: &AppState,
+    user_id: &Uuid,
+    apple_linked: bool,
+    arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
+    cnf: Option<crate::cwt::Cnf>,
+    facts_id: Option<&str>,
+) -> Result<String, WebauthnError> {
     let mut claims = passkey_auth_claims(app_state, user_id, apple_linked);
     if let Some(u) = arkavo_user {
         claims = claims.with_arkavo_user(u);
     }
     if let Some(c) = cnf {
         claims = claims.with_cnf(c);
+    }
+    if let Some(id) = facts_id {
+        claims = claims.with_arkavo_facts_id(id);
     }
     let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
     Ok(crate::cwt::encode_for_header(&bytes))
