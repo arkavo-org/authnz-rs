@@ -31,10 +31,8 @@
 //!   the `nonce` field in `ASAuthorizationAppleIDRequest`, then POSTs the
 //!   resulting id_token to `/oauth/apple/idtoken`. Server validates as above
 //!   and returns the persisted Arkavo identity record.
-//! - **OIDC authorize-with-Apple** (`GET /oauth/authorize?idp=apple&...`): the
-//!   relying party's OIDC `nonce` parameter is reused as the Apple nonce. The
-//!   id_token's `nonce` claim must match (raw or sha256_hex). This binds the
-//!   downstream OIDC nonce to the upstream Apple ceremony.
+//! - `GET /oauth/authorize` no longer accepts an Apple id_token (0.48.0): it
+//!   signs users in with a passkey only.
 //! - **Web callback** (`POST /oauth/apple/callback`): intentionally rejected
 //!   until full code-exchange + state-bound-nonce wiring is implemented. The
 //!   endpoint returns HTTP 501 with a clear error so misconfigured Apple
@@ -265,7 +263,7 @@ pub struct AppleJwksCache {
     client_ids: Vec<String>,
     /// Reused HTTP client with a bounded total timeout. Built once so the
     /// connection pool survives cache refreshes, and so a stalled
-    /// `appleid.apple.com` can't hang the `/oauth/apple/*` / `idp=apple` paths.
+    /// `appleid.apple.com` can't hang the `/oauth/apple/*` paths.
     client: reqwest::Client,
     /// Apple's JWKS. [`APPLE_JWKS_URL`] except in tests ([`Self::for_tests`]).
     jwks_url: String,
@@ -622,8 +620,8 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// by an authenticated `POST /oauth/apple/link`. An unlinked `sub` is
 /// refused, never provisioned — see [`crate::identity`].
 ///
-/// Minimum-PII is unchanged: `email` is echoed into the token claims from the
-/// id_token in hand and is never persisted or used to locate the account.
+/// Minimum-PII: the account is located by `sub` alone; `email` is never
+/// persisted or used to locate it.
 pub async fn resolve_apple_user(
     db: &crate::db::DynamoDBStore,
     claims: &AppleIdTokenClaims,
@@ -631,19 +629,13 @@ pub async fn resolve_apple_user(
     let account = crate::identity::resolve_linked_account(db, "apple", &claims.sub).await?;
 
     Ok(AuthenticatedUser {
-        // See `google_signin::resolve_google_user` — one account, one subject.
+        // One account, one subject, however it was reached.
         subject: format!("arkavo:{}", account.user_id),
         arkavo_account_id: account.user_id.to_string(),
-        email: claims.email.clone(),
-        email_verified: claims.email_verified.as_ref().map(|v| v.as_bool()),
-        // Apple only surfaces the name in the first-auth `user` form post,
-        // never in the id_token, so there is nothing to carry here.
-        name: None,
         idp: "apple".to_string(),
         roles: vec!["user".to_string()],
         entitlements: account.entitlements.clone(),
         auth_time: None,
-        upstream_subject: Some(claims.sub.clone()),
     })
 }
 
@@ -808,8 +800,9 @@ pub async fn apple_idtoken_handler(
         arkavo_account_id: user.arkavo_account_id,
         subject: user.subject,
         idp: user.idp,
-        email: user.email,
-        email_verified: user.email_verified,
+        // Echoed from the id_token in hand, never stored.
+        email: claims.email.clone(),
+        email_verified: claims.email_verified.as_ref().map(|v| v.as_bool()),
     })
     .into_response()
 }
@@ -1250,8 +1243,8 @@ fn subject_prefix(sub: &str) -> &str {
 ///  1. the account's Apple links are found by a consistent scan (no `user_id`
 ///     index; [`APPLE_UNLINKS_PER_MINUTE`] bounds it per account);
 ///  2. `apple_unlinked_at` is recorded on the account, before anything is
-///     removed, so a refresh token issued before refresh tokens named their
-///     Apple ID ends too (`oidc::upstream_link_ended`);
+///     removed. Nothing reads it since 0.48.0; it is kept so a rollback to
+///     0.47, whose refresh grant reads it, still ends Apple sessions;
 ///  3. each link holding no token is deleted, only while it is still the
 ///     account's and still holds none;
 ///  4. each stored token is revoked with Apple (TN3194), then its link is
@@ -1499,8 +1492,7 @@ pub async fn apple_callback_handler(Json(_form): Json<AppleCallbackForm>) -> Res
             error_description:
                 "Apple web callback is intentionally disabled until code exchange and \
                  state-bound nonce verification are implemented. Use the native flow \
-                 (GET /oauth/apple/nonce + POST /oauth/apple/idtoken) or the OIDC \
-                 authorize endpoint with idp=apple instead.",
+                 (GET /oauth/apple/nonce + POST /oauth/apple/idtoken) instead.",
         }),
     )
         .into_response()

@@ -7,7 +7,7 @@
 //! attestation of the credential (so passkeys registered before #104 are
 //! covered on demand), never deleted, and revoked (`revoked_at`) when the
 //! credential is removed. No sign-in path reads it: `identity::resolve_linked_account`
-//! is only called with the literal providers `apple` and `google`.
+//! is only called with the literal provider `apple`.
 
 use super::account::is_tombstone;
 use super::agent_state::{classify, n, s};

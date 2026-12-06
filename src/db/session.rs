@@ -4,7 +4,7 @@
 //! `appstore#` precedent (no new table), and the account-deletion sweep's
 //! link step deletes them with the account's other link rows. No sign-in
 //! path reads them: `identity::resolve_linked_account` is only called with
-//! the literal providers `apple` and `google`.
+//! the literal provider `apple`.
 //!
 //! `expires_at` (= `assertion_at + SESSION_MAX_SECONDS`) is written so that
 //! enabling a DynamoDB TTL on the table later needs no code change; until

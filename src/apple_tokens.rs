@@ -300,6 +300,15 @@ struct ErrorResponse {
     error: Option<String>,
 }
 
+/// Keep an upstream error code to the RFC 6749 token character set before
+/// it is logged or returned.
+fn sanitize_error(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect()
+}
+
 /// Classify a non-2xx answer. A 4xx other than 429 is a refusal (keeps
 /// Apple's sanitized `error` code); 429, 5xx and anything else are
 /// transient. Same split as `patreon::token_exchange_error`.
@@ -311,7 +320,7 @@ fn apple_failure(status: reqwest::StatusCode, body: &str) -> AppleTokenError {
         let code = serde_json::from_str::<ErrorResponse>(body)
             .ok()
             .and_then(|b| b.error)
-            .map(|c| crate::google_signin::sanitize_error(&c))
+            .map(|c| sanitize_error(&c))
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         AppleTokenError::Rejected {

@@ -32,7 +32,7 @@ paths:
 - **Tokens outlive the account, so every path that trusts a token re-checks
   the row** (`DynamoDBStore::is_account_live` / `get_user_by_id`):
   `agent::authenticate_human` / `authenticate_operator` (whole agent plane and
-  Guardians), Apple/Google/Patreon link (the Apple link with a token checks
+  Guardians), Apple/Patreon link (the Apple link with a token checks
   again after storing it), `/oauth/authorize` with `X-Auth-Token`, the code
   and refresh grants, `/oauth/userinfo`,
   `/device-check/attest`, `GET /age-range/challenge` and `POST /age-range`

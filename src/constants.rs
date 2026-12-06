@@ -92,7 +92,7 @@ pub const AUTHORIZATION_CODE_LIFETIME_SECONDS: i64 = 600;
 pub const APPLE_JWKS_CACHE_TTL_SECONDS: i64 = 3600;
 
 /// Total HTTP timeout (seconds) for fetching Apple's JWKS. Bounds the
-/// unauthenticated `/oauth/apple/*` and `idp=apple` paths so a stalled or
+/// unauthenticated `/oauth/apple/*` paths so a stalled or
 /// blackholed `appleid.apple.com` cannot hang inbound requests (a `kid`-miss
 /// force-refresh makes the fetch attacker-triggerable). Override with the
 /// `APPLE_JWKS_HTTP_TIMEOUT_SECS` env var.
@@ -125,29 +125,6 @@ pub const APPLE_CLIENT_SECRET_LIFETIME_SECONDS: i64 = 300;
 /// storing the token it checks the account again, and if the account was
 /// deleted meanwhile it revokes the token and deletes the link.
 pub const APPLE_TOKEN_HTTP_TIMEOUT_SECS: u64 = 10;
-
-/// Google JWKS cache TTL in seconds (1 hour).
-pub const GOOGLE_JWKS_CACHE_TTL_SECONDS: i64 = 3600;
-
-/// Total HTTP timeout (seconds) for Google's token and JWKS endpoints.
-/// Override with the `GOOGLE_HTTP_TIMEOUT_SECS` env var.
-pub const GOOGLE_HTTP_TIMEOUT_SECS: u64 = 10;
-
-/// Google OAuth 2.0 authorization endpoint (browser is redirected here).
-pub const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-
-/// Google OAuth 2.0 token endpoint (server-side code exchange).
-pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-
-/// Google JWKS URL (signing keys for Google id_tokens).
-pub const GOOGLE_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
-
-/// Accepted `iss` values on Google id_tokens. Google documents both forms.
-pub const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
-
-/// Lifetime (seconds) of a pending `idp=google` authorize request parked
-/// while the browser is at Google (10 minutes).
-pub const GOOGLE_PENDING_AUTHORIZE_TTL_SECONDS: i64 = 600;
 
 /// OIDC refresh token lifetime in seconds (30 days)
 pub const REFRESH_TOKEN_LIFETIME_SECONDS: i64 = 2592000;
@@ -371,19 +348,16 @@ pub const DEFAULT_USER_ENTITLEMENTS: &[&str] = &[
 
 /// Username prefixes reserved for IdP-provisioned account rows.
 ///
-/// SECURITY (load-bearing): `apple_signin::map_apple_user` and
-/// `google_signin::map_google_user` provision accounts as
-/// `apple-<sanitized_sub>` / `google-<sanitized_sub>` with an EMPTY
-/// credential list. `authn::start_register` waives its `X-Auth-Token`
+/// SECURITY (load-bearing): before link-only sign-in, Apple and Google
+/// sign-in provisioned accounts as `apple-<sanitized_sub>` /
+/// `google-<sanitized_sub>` with an EMPTY credential list, and such rows may
+/// still exist. `authn::start_register` waives its `X-Auth-Token`
 /// requirement for accounts that hold zero credentials (so an interrupted
 /// first registration can be retried), which would otherwise let anyone who
 /// knows the IdP `sub` — it is published as the OIDC `sub` in every
 /// `id_token` — enroll their own passkey onto a federated account and
 /// receive a registration token for it. These prefixes are therefore
 /// rejected outright as registration usernames.
-///
-/// If the synthetic-username scheme in `apple_signin.rs` / `google_signin.rs`
-/// ever changes, this list must change with it.
 pub const RESERVED_USERNAME_PREFIXES: &[&str] = &["apple-", "google-"];
 
 /// Maximum age (seconds) of the `X-Auth-Token` CWT accepted by

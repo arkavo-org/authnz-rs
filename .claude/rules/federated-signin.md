@@ -3,26 +3,28 @@ paths:
   - "src/apple_signin.rs"
   - "src/apple_tokens.rs"
   - "src/apple_tokens_tests.rs"
-  - "src/google_signin.rs"
   - "src/identity.rs"
 ---
 
-# Sign in with Apple and Google (link-only)
+# Sign in with Apple (link-only)
 
 ## identity.rs: Federated identity resolution (link-only)
 
-- `resolve_linked_account(db, provider, subject)`: the single policy shared by
-  Apple and Google sign-in. An identity reaches an Arkavo account **only**
-  through its `identity_links` row.
+- `resolve_linked_account(db, provider, subject)`: the single policy for
+  federated sign-in (Apple; Google until 0.48.0). An identity reaches an
+  Arkavo account **only** through its `identity_links` row.
 - Accounts are created by **passkey registration alone**. Sign-in never
   provisions. A missing link — or a link pointing at a deleted user row —
   fails closed as `NotLinked`.
-- Refusal is uniform across every surface: `error=access_denied` with
-  `error_description=identity_not_linked` on the RP's redirect URI
-  (`/oauth/authorize?idp=apple`, `/oauth/google/callback`), or HTTP 403 with
-  the same marker from `POST /oauth/apple/idtoken`. The code stays standard
-  OAuth2 so existing RP handling works; the marker is what lets a client route
+- An unlinked identity gets HTTP 403 with the `identity_not_linked` marker
+  from `POST /oauth/apple/idtoken`; the marker is what lets a client route
   the user to passkey registration.
+- **Not at `/oauth/authorize`** (0.48.0): it accepts a passkey only (see
+  `oidc.md`). After that change an Apple link serves
+  `POST /oauth/apple/idtoken`, `arkavo_apple_linked` and account deletion's
+  token revocation. Google sign-in (`google_signin.rs`, `/oauth/google/*`,
+  `GOOGLE_*`) was removed; a `google#` link row left over is deleted with
+  its account.
 
 ## apple_signin.rs: Sign in with Apple integration
 
@@ -113,15 +115,6 @@ paths:
     revocation is not configured (`apple_token_revocation_unavailable`).
   Audit `identity_unlink outcome=unlinked|not_linked|rate_limited|failed`,
   with a link count, never a subject.
-- **An Apple or Google session ends with its link.** Sign-in records the
-  IdP's `sub` as `AuthenticatedUser::upstream_subject` (never in a token),
-  the refresh token keeps it, and the refresh grant
-  (`oidc::upstream_link_ended`) fails with `invalid_grant` once
-  `<idp>#<sub>` no longer names the account. An Apple refresh record from
-  before 0.40.0 names no `sub`; it ends once the account has
-  `apple_unlinked_at`. Access tokens already issued run out (1 h).
-  `get_identity_link` is a consistent read, so nothing signs in through a
-  link just deleted.
 - `POST /oauth/apple/callback`: **explicitly disabled** (HTTP 501). Apple web
   callback requires both code-exchange (signed client-secret JWT against
   Apple's token endpoint) *and* state-bound nonce verification. Until both
@@ -132,31 +125,3 @@ paths:
   refused. Apple `sub` is the canonical join key — email is optional metadata
   and never used to locate accounts (private-relay rotation safe).
 - Requires `APPLE_CLIENT_ID` to be set (one or more comma-separated values).
-
-## google_signin.rs: Sign in with Google (upstream IdP, redirect flow)
-
-- `GET /oauth/authorize?...&idp=google`: validates the RP request as usual,
-  parks it in Redis (`oidc:google:pending:<state>`, 10 min, single-use,
-  in-memory fallback) under a fresh random Google `state`, and 307s the
-  browser to `accounts.google.com` with `scope=openid email profile`,
-  `prompt=select_account`, and a fresh random `nonce`. Not cookie-session based: the session cookie is
-  `SameSite=Strict` and would not survive the cross-site return.
-- `GET /oauth/google/callback?state&code|error`: takes the parked request,
-  exchanges `code` at Google's token endpoint with `GOOGLE_CLIENT_SECRET`,
-  verifies the returned id_token (JWKS signature with kid-miss refresh,
-  `iss` ∈ {`https://accounts.google.com`, `accounts.google.com`},
-  `aud` = `GOOGLE_CLIENT_ID`, `nonce` constant-time match, `exp`), resolves
-  `google:<sub>` → Arkavo account **via the `identity_links` table only**,
-  then mints the OIDC code and redirects to the RP with `code` + the RP's own
-  `state`. An unlinked `sub` is refused, never provisioned.
-- `GET /oauth/google/nonce` + `POST /oauth/google/link`: the Apple pair's
-  counterpart, and the only way a Google identity becomes able to sign in.
-  Auth-required (`X-Auth-Token` CWT names the account), single-use session
-  nonce, HTTP 409 if the `sub` is bound to a different account. Minimum-PII:
-  only the `sub` is persisted.
-- Failures after the RP was validated go back to the RP's redirect_uri as
-  `error=` (`access_denied` for user cancel / rejected id_token,
-  `server_error` for exchange or DB failure, `temporarily_unavailable` when
-  Google is unconfigured). Only an unknown `state` stays on this origin (400).
-- Tokens: `idp=google`, `email` (lower-cased + trimmed) and `email_verified`
-  from Google, `name` on the id_token. Disabled unless `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` are set.
