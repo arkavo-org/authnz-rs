@@ -69,10 +69,11 @@ paths:
   it, which is what erases the account's link to its log entries.
 - **apple_unlinked_at** (Number, optional; 0.40.0): when the account last
   called `DELETE /oauth/apple/link` with an Apple link to remove. Set under
-  `LIVE_ROW` before any link is deleted (`mark_apple_unlinked`); read only
-  by the refresh grant, for an Apple refresh token that names no Apple `sub`
-  (issued before 0.40.0), which it then refuses. Never removed by a request;
-  the tombstone drops it.
+  `LIVE_ROW` before any link is deleted (`mark_apple_unlinked`). Read by
+  nothing since 0.48.0 (the refresh grant refuses every Apple session); still
+  written so a rollback to 0.47, whose refresh grant reads it, ends Apple
+  sessions unlinked meanwhile. Never removed by a request; the tombstone
+  drops it.
 - **apple_linked_at** (Number, unix **milliseconds**, optional; 0.42.0):
   present while the account may have an Apple link; every passkey auth
   token carries its presence as `arkavo_apple_linked`

@@ -146,4 +146,4 @@ registered before #104 get their row on their first attestation.
 Account deletion's sweep leaves these rows in place (the identity-link
 deletion skips `provider = passkey`) and sets `revoked_at` to the deletion
 time if it is not set. No sign-in path reads them: federated sign-in
-resolves only `apple` and `google` rows.
+resolves only `apple` rows.

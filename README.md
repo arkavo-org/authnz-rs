@@ -300,9 +300,7 @@ Every accepted Apple id_token must clear all of:
    id and a web Service ID can coexist on the same deployment.
 4. **Nonce**: a server-issued nonce is **required**. For the native flow the
    client must first call `GET /oauth/apple/nonce` (session-bound, single-use,
-   10-minute TTL). For `GET /oauth/authorize?idp=apple` the OIDC `nonce`
-   query parameter is reused as the Apple nonce. In both cases the id_token's
-   `nonce` claim must match the raw nonce verbatim *or* its hex SHA-256 (per
+   10-minute TTL). The id_token's `nonce` claim must match the raw nonce verbatim *or* its hex SHA-256 (per
    Apple's recommended client-side hashing pattern). Comparison is
    constant-time.
 5. **`exp`/`iat`** via `jsonwebtoken::Validation`.

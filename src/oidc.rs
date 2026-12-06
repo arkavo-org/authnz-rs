@@ -10,16 +10,15 @@
 //! - `GET /oauth/userinfo`                   - UserInfo endpoint
 //!
 //! Token claims include OpenTDF-compatible attributes:
-//! `iss`, `sub`, `aud`, `email`, `email_verified`, `idp`,
-//! `arkavo_account_id`, `arkavo_roles`, `arkavo_entitlements`.
+//! `iss`, `sub`, `aud`, `idp`, `arkavo_account_id`, `arkavo_roles`,
+//! `arkavo_entitlements`.
 //!
-//! Authentication during the authorize step is delegated to an upstream
-//! identity source (WebAuthn-issued Arkavo CWT, Apple Sign In, etc.).
+//! The authorize step accepts only a passkey: the WebAuthn-issued Arkavo CWT
+//! in `X-Auth-Token` (0.48.0; Apple and Google sign-in here were removed).
 //! Operators MUST configure allowed clients/redirect URIs via environment
 //! variables (see [`OidcConfig`]).
 
 use crate::AppState;
-use crate::apple_signin;
 use crate::constants::{
     ACCESS_TOKEN_LIFETIME_SECONDS, AGENTS_DELEGATE_SCOPE, AUTHORIZATION_CODE_LIFETIME_SECONDS,
     DEFAULT_OIDC_ISSUER, DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_TDF_CREATE,
@@ -117,13 +116,6 @@ pub struct OidcClaims {
     pub auth_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email_verified: Option<bool>,
-    /// Display name from the upstream IdP (`profile` scope), when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     pub idp: String,
     pub arkavo_account_id: String,
     pub arkavo_roles: Vec<String>,
@@ -133,18 +125,15 @@ pub struct OidcClaims {
 /// Information about an authenticated user used to mint OIDC tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthenticatedUser {
-    /// Stable subject identifier used in the `sub` claim.
-    /// Format: `apple:<apple_sub>` or `arkavo:<uuid>` so it's clear which IdP issued.
+    /// Stable subject identifier used in the `sub` claim: `arkavo:<uuid>`,
+    /// or `client:<id>` for a service account.
     pub subject: String,
     /// Internal Arkavo account id (UUID), mapped into `arkavo_account_id`.
     pub arkavo_account_id: String,
-    pub email: Option<String>,
-    pub email_verified: Option<bool>,
-    /// Display name from the upstream IdP, when it supplies one. `default`
-    /// so authorization codes parked in Redis across a deploy still decode.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Upstream identity provider (`apple`, `google`, `webauthn`, ...).
+    /// How the user signed in: `webauthn` for every token this endpoint
+    /// issues (0.48.0). `apple` on the identity record of
+    /// `POST /oauth/apple/idtoken`, and on codes or refresh records written
+    /// before 0.48.0, which the token endpoint refuses.
     pub idp: String,
     pub roles: Vec<String>,
     pub entitlements: Vec<String>,
@@ -153,12 +142,6 @@ pub struct AuthenticatedUser {
     /// `default` so codes parked in Redis across a deploy still decode.
     #[serde(default)]
     pub auth_time: Option<i64>,
-    /// The upstream IdP's own subject (the Apple or Google `sub`) when the
-    /// user signed in through one. Recorded on the refresh token, so a refresh
-    /// ends once that identity is unlinked. Never put in a token. `default`
-    /// so codes parked in Redis across a deploy still decode.
-    #[serde(default)]
-    pub upstream_subject: Option<String>,
 }
 
 impl AuthenticatedUser {
@@ -171,14 +154,10 @@ impl AuthenticatedUser {
         Self {
             subject: format!("arkavo:{}", user_id),
             arkavo_account_id: user_id.to_string(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "webauthn".to_string(),
             roles: vec!["user".to_string()],
             entitlements,
             auth_time: None,
-            upstream_subject: None,
         }
     }
 
@@ -207,53 +186,35 @@ pub struct AuthorizationCodeRecord {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RefreshTokenRecord {
     pub subject: String,
-    /// The Arkavo account UUID (as a string), for both the `arkavo:<uuid>`
-    /// and `apple:<sub>` subject shapes — see `AuthenticatedUser::arkavo_account_id`,
-    /// which both auth paths populate with `UserCredentials.user_id`.
-    /// Threaded through refresh-token rotation so per-user entitlements can
-    /// be looked up at refresh time regardless of idp.
+    /// The Arkavo account UUID (as a string). Threaded through refresh-token
+    /// rotation so per-user entitlements can be looked up at refresh time.
     pub arkavo_account_id: String,
     pub client_id: String,
     pub scopes: String,
     pub expires_at: i64,
     pub created_at: i64,
-    /// Upstream IdP recorded at issuance so refreshed tokens keep the same
-    /// `idp` claim. `default` for records written before this field existed
-    /// (those fall back to deriving it from the subject prefix).
+    /// How the session signed in. A refresh is granted only for `webauthn`
+    /// (0.48.0). `default` for records written before this field existed
+    /// (those fall back to deriving it from the subject prefix). Records
+    /// written before 0.48.0 may also hold `email`, `email_verified`, `name`
+    /// and `upstream_subject`; they are ignored, and such a record is refused
+    /// unless it is a passkey one.
     #[serde(default)]
     pub idp: Option<String>,
-    /// Identity claims captured at issuance. Refreshed access tokens must
-    /// carry the same `email`/`email_verified` as the original: resource
-    /// servers (the OpenTDF platform) key policy on the access token's
-    /// `email` claim, and Apple only ever sends the address once.
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub email_verified: Option<bool>,
-    #[serde(default)]
-    pub name: Option<String>,
     /// WebAuthn assertion time from the original sign-in. Carried unchanged
     /// through rotation so a refreshed `agents:delegate` token still ages
     /// from the passkey ceremony, not from the refresh.
     #[serde(default)]
     pub auth_time: Option<i64>,
-    /// The Apple or Google `sub` the session was signed in with
-    /// (`AuthenticatedUser::upstream_subject`), carried through rotation. A
-    /// refresh fails once that identity no longer links to the account.
-    /// Absent on records issued before it was kept.
-    #[serde(default)]
-    pub upstream_subject: Option<String>,
     /// Immutable Unix timestamp when this refresh-token session was originally
-    /// issued (carried unchanged across rotations). Prevents re-linking the
-    /// same Apple ID from reviving refresh tokens minted before an unlink.
+    /// issued (carried unchanged across rotations).
     #[serde(default)]
     pub session_created_at: Option<i64>,
 }
 
 /// The relying-party-facing parameters of a validated authorize request —
 /// everything needed to mint the authorization code once the end user has
-/// been authenticated. Serializable so an upstream redirect flow (Google)
-/// can park it while the browser is away.
+/// been authenticated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizeRequest {
     pub client_id: String,
@@ -666,9 +627,6 @@ pub async fn discovery(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl Into
             "exp",
             "iat",
             "nonce",
-            "email",
-            "email_verified",
-            "name",
             "idp",
             "arkavo_account_id",
             "arkavo_roles",
@@ -730,6 +688,10 @@ pub async fn cose_keys(Extension(app_state): Extension<AppState>) -> impl IntoRe
         .into_response()
 }
 
+/// The refusal of every sign-in but a passkey, at `/oauth/authorize` and at
+/// the token endpoint for codes and refresh records written before 0.48.0.
+const PASSKEY_ONLY: &str = "only passkey sign-in is supported";
+
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub response_type: String,
@@ -740,11 +702,11 @@ pub struct AuthorizeQuery {
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
-    /// Identity-source hint. Supported: `apple` (with `id_token`), `google`
-    /// (server-side redirect to Google), `webauthn` (Arkavo CWT in the
-    /// `X-Auth-Token` header).
+    /// Identity-source hint. Only `webauthn` (the Arkavo CWT in the
+    /// `X-Auth-Token` header), or absent. Any other value is refused
+    /// (`invalid_request`) since 0.48.0.
     pub idp: Option<String>,
-    /// Apple id_token, when `idp=apple`. Alternatively pass `X-Apple-Id-Token` header.
+    /// Read only to refuse it: an upstream id_token is not accepted here.
     pub id_token: Option<String>,
     /// RFC 8707 resource indicator. When present it must name an audience
     /// this server already issues for (the client itself or the configured
@@ -758,29 +720,18 @@ pub struct AuthorizeQuery {
 
 /// Authorization endpoint.
 ///
-/// Accepts standard OIDC authorize parameters. The end-user must already be
-/// authenticated via one of the supported upstream identity sources:
+/// Accepts standard OIDC authorize parameters. The end user must already have
+/// signed in with a passkey: the request carries the Arkavo CWT from the
+/// WebAuthn flow in `X-Auth-Token`, and this upgrades it into an
+/// authorization code. Nothing else signs a user in here (0.48.0): an `idp`
+/// other than `webauthn`, an `id_token` parameter or an `X-Apple-Id-Token`
+/// header is refused with `invalid_request` on the client's redirect URI.
 ///
-/// 1. `idp=apple` + `id_token` (or `X-Apple-Id-Token` header): validates the
-///    Apple-issued id_token, maps to an Arkavo account, and issues an
-///    authorization code.
-/// 2. `X-Auth-Token` header with a valid Arkavo CWT (from WebAuthn flow):
-///    upgrades the WebAuthn session into an OIDC authorization code.
-/// 3. `idp=google`: no credential is presented; the browser is redirected to
-///    Google and the code grant completes at `/oauth/google/callback` (see
-///    [`crate::google_signin`]). This is the hosted-login path for relying
-///    parties that open the authorize URL in a system browser / Custom Tab.
-///
-/// If no upstream credential is presented, returns 401 with a JSON body
-/// explaining how to authenticate. (A future enhancement is a login HTML page
-/// that walks the user through these flows; for now this endpoint is intended
-/// to be driven by an SPA or native client that has already authenticated the
-/// user via one of the supported flows.)
+/// With no credential, returns 401 `login_required`: the client runs a
+/// passkey ceremony and retries.
 pub async fn authorize(
     Extension(app_state): Extension<AppState>,
     Extension(oidc): Extension<Arc<OidcConfig>>,
-    Extension(apple): Extension<Arc<apple_signin::AppleJwksCache>>,
-    Extension(google): Extension<Arc<crate::google_signin::GoogleSignin>>,
     Extension(code_store): Extension<AuthorizationCodeStore>,
     headers: HeaderMap,
     Query(params): Query<AuthorizeQuery>,
@@ -840,9 +791,23 @@ pub async fn authorize(
     // failures are reported on the client's redirect URI (RFC 6749 §4.1.2.1)
     // rather than as a JSON page in the user's browser.
 
-    // Public clients must use PKCE. The token endpoint enforces this too, but
-    // catching it here avoids sending the user through a full upstream (Google)
-    // login only to fail the code exchange afterwards.
+    // Passkey sign-in only (0.48.0). Apple and Google sign-in were removed
+    // from this endpoint; their inputs are refused, never ignored, so none
+    // can fall through to the passkey path alongside an `X-Auth-Token`.
+    if params.idp.as_deref().is_some_and(|idp| idp != "webauthn")
+        || params.id_token.is_some()
+        || headers.contains_key("X-Apple-Id-Token")
+    {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_request",
+            PASSKEY_ONLY,
+        );
+    }
+
+    // Public clients must use PKCE. The token endpoint enforces this too;
+    // catching it here tells the client before the user signs in.
     if client.client_secret.is_none()
         && params
             .code_challenge
@@ -869,52 +834,35 @@ pub async fn authorize(
         );
     }
 
-    if let Some(max_age) = params.max_age {
-        // max_age ages a passkey assertion; a federated sign-in has none.
-        let federated = params.idp.as_deref().is_some_and(|idp| idp != "webauthn")
-            || params.id_token.is_some()
-            || headers.contains_key("X-Apple-Id-Token");
-        if max_age < 0 || federated {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_request",
-                "max_age is supported only for passkey sign-in",
-            );
-        }
+    if params.max_age.is_some_and(|max_age| max_age < 0) {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_request",
+            "max_age must not be negative",
+        );
     }
 
     // agents:delegate authorizes agents on the user's behalf. Only
-    // allowlisted clients may ask for it, and only over a passkey sign-in:
-    // there is no consent screen here, so an unlisted RP must not be able to
-    // obtain it silently.
+    // allowlisted clients may ask for it, and only over a passkey sign-in
+    // (not the ~99-year registration CWT, checked below): there is no consent
+    // screen here, so an unlisted RP must not be able to obtain it silently.
     let wants_delegate = has_scope(&scope, AGENTS_DELEGATE_SCOPE);
-    if wants_delegate {
-        if !app_state
+    if wants_delegate
+        && !app_state
             .agent_delegate_client_ids
             .iter()
             .any(|c| c == &client.client_id)
-        {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_scope",
-                "agents:delegate is not available to this client",
-            );
-        }
-        if params.idp.as_deref().is_some_and(|idp| idp != "webauthn") {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_scope",
-                "agents:delegate requires a passkey sign-in",
-            );
-        }
+    {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_scope",
+            "agents:delegate is not available to this client",
+        );
     }
 
-    // Bound optional parameter lengths before storing in AuthorizationCodeStore
-    // or PendingAuthorizeStore (prevents memory DoS via unauthenticated
-    // GET /oauth/authorize?idp=google).
+    // Bound optional parameter lengths before storing in AuthorizationCodeStore.
     const MAX_PARAM_LEN: usize = 512;
     if params.scope.as_deref().is_some_and(|s| s.len() > MAX_PARAM_LEN)
         || params.state.as_deref().is_some_and(|s| s.len() > MAX_PARAM_LEN)
@@ -942,26 +890,12 @@ pub async fn authorize(
         code_challenge_method: params.code_challenge_method.clone(),
     };
 
-    // Google is a browser redirect flow: nothing to verify yet, park the
-    // request and send the user-agent upstream.
-    if params.idp.as_deref() == Some("google") {
-        return google.begin_authorize(request).await;
-    }
-
-    // Resolve the authenticated user from one of the supported upstream sources.
-    let user = match resolve_user(&app_state, &oidc, &apple, &headers, &params).await {
+    let user = match resolve_user(&app_state, &oidc, &headers).await {
         Ok(user) => user,
-        // The RP's redirect_uri is already validated at this point, so an
-        // unlinked identity goes back to the RP as a standard OAuth2 error
-        // rather than rendering on the identity origin.
-        Err(AuthorizeError::IdentityNotLinked) => {
-            return identity_not_linked_redirect(&params.redirect_uri, params.state.as_deref());
-        }
         Err(e) => return e.into_response(),
     };
 
-    // Federated requests were refused above; a registration CWT has no
-    // `auth_time`, so it gets `login_required` here.
+    // A registration CWT has no `auth_time`, so it gets `login_required` here.
     if let Some(max_age) = params.max_age {
         let fresh = user
             .auth_time
@@ -985,10 +919,7 @@ pub async fn authorize(
 
 /// Mint a single-use authorization code for `user` and redirect the
 /// user-agent back to the relying party with `code` (+ `state`).
-///
-/// Shared by the synchronous authorize paths (Apple id_token, Arkavo CWT)
-/// and the Google callback.
-pub(crate) async fn complete_authorization(
+async fn complete_authorization(
     code_store: &AuthorizationCodeStore,
     request: AuthorizeRequest,
     user: AuthenticatedUser,
@@ -1049,21 +980,6 @@ pub(crate) fn redirect_error_to_client(
         axum::http::HeaderValue::from_static("no-store"),
     );
     resp
-}
-
-/// The single refusal shape for a federated sign-in whose identity is not
-/// linked to an Arkavo account.
-///
-/// Shared by `/oauth/authorize?idp=apple` and the Google callback so both
-/// emit byte-identical errors: a client only has to recognise one thing to
-/// route the user to passkey registration.
-pub(crate) fn identity_not_linked_redirect(redirect_uri: &str, state: Option<&str>) -> Response {
-    redirect_error_to_client(
-        redirect_uri,
-        state,
-        "access_denied",
-        crate::constants::IDENTITY_NOT_LINKED,
-    )
 }
 
 /// Append form-encoded `pairs` to `uri`, using `&` when it already carries a
@@ -1305,71 +1221,22 @@ async fn handle_authorization_code_grant(
     }
 
     let mut record = record;
-    let code_issued_at = record.expires_at - AUTHORIZATION_CODE_LIFETIME_SECONDS;
 
-    // Re-read the account row: verify liveness, refresh stored entitlements,
-    // and verify any upstream Apple/Google identity link is still intact.
-    // On transient 503 storage errors, restore the authorization code (same
-    // expires_at) so a DynamoDB hiccup does not force a full re-login.
+    // Passkey sign-in only (0.48.0): a code an Apple or Google sign-in parked
+    // before the upgrade is refused. It stays consumed.
+    if record.user.idp != "webauthn" {
+        return oidc_error_response(StatusCode::BAD_REQUEST, "invalid_grant", PASSKEY_ONLY);
+    }
+
+    // Re-read the account row: verify liveness and refresh stored
+    // entitlements. On transient 503 storage errors, restore the
+    // authorization code (same expires_at) so a DynamoDB hiccup does not
+    // force a full re-login.
     if let Ok(user_id) = Uuid::parse_str(&record.user.arkavo_account_id) {
         let original_record = record.clone();
         match app_state.db_store.get_user_by_id(&user_id).await {
             Ok(Some(user)) => {
                 record.user.entitlements = user.entitlements;
-                let link_ok = match (record.user.idp.as_str(), record.user.upstream_subject.as_deref()) {
-                    ("apple", Some(sub)) => {
-                        let unlinked = match app_state.db_store.apple_unlinked_at(&user_id).await {
-                            Ok(ts) => ts.is_some_and(|t| t > code_issued_at),
-                            Err(e) => {
-                                error!("authorization_code grant: apple unlink lookup failed: {}", e);
-                                let _ = code_store.insert(code.to_string(), original_record).await;
-                                return oidc_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "temporarily_unavailable",
-                                    "account lookup failed",
-                                );
-                            }
-                        };
-                        if unlinked {
-                            false
-                        } else {
-                            match app_state.db_store.get_identity_link("apple", sub).await {
-                                Ok(owner) => owner == Some(user_id),
-                                Err(e) => {
-                                    error!("authorization_code grant: apple link lookup failed: {}", e);
-                                    let _ = code_store.insert(code.to_string(), original_record).await;
-                                    return oidc_error_response(
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        "temporarily_unavailable",
-                                        "account lookup failed",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ("google", Some(sub)) => {
-                        match app_state.db_store.get_identity_link("google", sub).await {
-                            Ok(owner) => owner == Some(user_id),
-                            Err(e) => {
-                                error!("authorization_code grant: google link lookup failed: {}", e);
-                                let _ = code_store.insert(code.to_string(), original_record).await;
-                                return oidc_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "temporarily_unavailable",
-                                    "account lookup failed",
-                                );
-                            }
-                        }
-                    }
-                    _ => true,
-                };
-                if !link_ok {
-                    return oidc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_grant",
-                        "identity no longer linked",
-                    );
-                }
             }
             Ok(None) => {
                 return oidc_error_response(
@@ -1411,9 +1278,6 @@ async fn handle_authorization_code_grant(
         iat: now,
         auth_time: record.user.auth_time,
         nonce: record.nonce.clone(),
-        email: record.user.email.clone(),
-        email_verified: record.user.email_verified,
-        name: record.user.name.clone(),
         idp: record.user.idp.clone(),
         arkavo_account_id: record.user.arkavo_account_id.clone(),
         arkavo_roles: record.user.roles.clone(),
@@ -1436,8 +1300,6 @@ async fn handle_authorization_code_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: record.user.idp.clone(),
-            email: record.user.email.clone(),
-            email_verified: record.user.email_verified,
             arkavo_user: Some(arkavo_user),
             scope: Some(record.scope.clone()),
             auth_time: record.user.auth_time,
@@ -1484,11 +1346,7 @@ async fn handle_authorization_code_grant(
             expires_at,
             created_at: now,
             idp: Some(record.user.idp.clone()),
-            email: record.user.email.clone(),
-            email_verified: record.user.email_verified,
-            name: record.user.name.clone(),
             auth_time: record.user.auth_time,
-            upstream_subject: record.user.upstream_subject.clone(),
             session_created_at: Some(now),
         };
         if let Err(err) = refresh_store.insert(&r_token, refresh_record).await {
@@ -1589,9 +1447,6 @@ async fn handle_client_credentials_grant(
         iat: now,
         auth_time: None,
         nonce: None,
-        email: None,
-        email_verified: None,
-        name: None,
         idp: "client_credentials".to_string(),
         arkavo_account_id: client_subject.clone(),
         arkavo_roles: vec!["service-account".to_string()],
@@ -1619,8 +1474,6 @@ async fn handle_client_credentials_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: id_claims.idp.clone(),
-            email: id_claims.email.clone(),
-            email_verified: id_claims.email_verified,
             arkavo_user: Some(crate::cwt::ArkavoUserClaims {
                 account_id: id_claims.arkavo_account_id.clone(),
                 roles: id_claims.arkavo_roles.clone(),
@@ -1675,40 +1528,6 @@ async fn handle_client_credentials_grant(
         axum::http::HeaderValue::from_static("no-cache"),
     );
     response
-}
-
-/// Whether a refresh token's Apple or Google session has lost its link, so
-/// the refresh must fail. A record naming its `sub` needs that exact
-/// `identity_links` row to still point at the account. An Apple record from
-/// before records named it cannot be checked that way: it ends once the
-/// account has unlinked Apple at all (`apple_unlinked_at`). Passkey and
-/// service sessions have no upstream link.
-async fn upstream_link_ended(
-    db: &crate::db::DynamoDBStore,
-    idp: &str,
-    record: &RefreshTokenRecord,
-    user_id: &Uuid,
-) -> Result<bool, crate::db::DynamoDBError> {
-    match (idp, record.upstream_subject.as_deref()) {
-        ("apple", Some(sub)) => {
-            if let Some(unlinked_at) = db.apple_unlinked_at(user_id).await? {
-                match record.session_created_at {
-                    // Strict `>`: an unlink, relink, and new sign-in within the
-                    // same unix second must not kill the newly created session.
-                    Some(session_born) if unlinked_at > session_born => return Ok(true),
-                    // Legacy pre-0.42.1 refresh token without immutable
-                    // `session_created_at` (its `created_at` was reset on prior
-                    // rotations): fail closed if the account has unlinked Apple.
-                    None => return Ok(true),
-                    _ => {}
-                }
-            }
-            Ok(db.get_identity_link("apple", sub).await? != Some(*user_id))
-        }
-        ("google", Some(sub)) => Ok(db.get_identity_link("google", sub).await? != Some(*user_id)),
-        ("apple", None) => Ok(db.apple_unlinked_at(user_id).await?.is_some()),
-        _ => Ok(false),
-    }
 }
 
 async fn handle_refresh_token_grant(
@@ -1822,16 +1641,12 @@ async fn handle_refresh_token_grant(
             .idp
             .clone()
             .unwrap_or_else(|| idp_from_subject(&record.subject).to_string());
-        // The record's `arkavo_account_id` is the Arkavo user UUID for both
-        // the webauthn (`arkavo:<uuid>`) and Apple (`apple:<sub>`) subject
-        // shapes — both auth paths set `AuthenticatedUser::arkavo_account_id`
-        // to `UserCredentials.user_id`, which is threaded onto the refresh
-        // record at issuance/rotation. `arkavo_account_id` is a required
-        // `String` field on `RefreshTokenRecord` (no `#[serde(default)]`), so
-        // a record predating this field would fail to deserialize before
-        // reaching this code at all — this fallback can't actually be
-        // reached that way. It stays purely defensive: fall back to the
-        // defaults if the value is ever unparseable for some other reason.
+        // Passkey sign-in only (0.48.0): an Apple or Google session from
+        // before the upgrade gets no new token. Like a deleted account's,
+        // its refresh token stays consumed.
+        if auth_idp != "webauthn" {
+            return oidc_error_response(StatusCode::BAD_REQUEST, "invalid_grant", PASSKEY_ONLY);
+        }
         let entitlements = match Uuid::parse_str(&record.arkavo_account_id) {
             // A DB failure here must NOT silently mint an entitlement-free
             // token: the client would get a valid access_token that quietly
@@ -1839,40 +1654,7 @@ async fn handle_refresh_token_grant(
             // to. Surface it as retryable, the same way the authorize path
             // does, and let the client retry the refresh.
             Ok(user_id) => match app_state.db_store.get_user_by_id(&user_id).await {
-                Ok(Some(user)) => {
-                    // An Apple or Google session ends with its link: a refresh
-                    // must not outlive `DELETE /oauth/apple/link`.
-                    match upstream_link_ended(&app_state.db_store, &auth_idp, &record, &user_id)
-                        .await
-                    {
-                        Ok(false) => user.entitlements,
-                        // Like a deleted account: the token stays consumed.
-                        Ok(true) => {
-                            return oidc_error_response(
-                                StatusCode::BAD_REQUEST,
-                                "invalid_grant",
-                                "identity no longer linked",
-                            );
-                        }
-                        Err(e) => {
-                            error!("refresh_token grant: identity link lookup failed: {}", e);
-                            if let Err(restore) =
-                                refresh_store.insert(r_token, record.clone()).await
-                            {
-                                error!(
-                                    "refresh_token grant: could not restore the rotated refresh token: {}; \
-                                     the client must re-authenticate",
-                                    restore
-                                );
-                            }
-                            return oidc_error_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "temporarily_unavailable",
-                                "identity link lookup failed",
-                            );
-                        }
-                    }
-                }
+                Ok(Some(user)) => user.entitlements,
                 // Deleted (#88): the consumed refresh token stays consumed.
                 Ok(None) => {
                     return oidc_error_response(
@@ -1893,7 +1675,8 @@ async fn handle_refresh_token_grant(
                     error!("refresh_token grant: entitlement lookup failed: {}", e);
                     if let Err(restore) = refresh_store.insert(r_token, record.clone()).await {
                         error!(
-                            "refresh_token grant: could not restore the rotated refresh token: {};                              the client must re-authenticate",
+                            "refresh_token grant: could not restore the rotated refresh token: {}; \
+                             the client must re-authenticate",
                             restore
                         );
                     }
@@ -1915,10 +1698,8 @@ async fn handle_refresh_token_grant(
                     .collect()
             }
         };
-        // The account id claim must be the Arkavo user UUID, NOT the subject:
-        // for `apple:<sub>` / `google:<sub>` subjects the two differ, and
-        // OpenTDF keys off `arkavo_account_id`. Using the subject here would
-        // silently change the caller's identity across a refresh.
+        // The account id claim is the Arkavo user UUID, which OpenTDF keys
+        // off; the subject is `arkavo:<uuid>`.
         (
             vec!["user".to_string()],
             entitlements,
@@ -1932,21 +1713,16 @@ async fn handle_refresh_token_grant(
     // exchange propagates within the 5-min cache TTL, and derive the
     // creator-publishing entitlement from it exactly as the code exchange,
     // passkey auth and DeviceCheck paths do. The builder keys off
-    // `arkavo_account_id` (the Arkavo user UUID), not the subject:
-    // `apple:<sub>` / `google:<sub>` subjects hold no UUID. Service-account
+    // `arkavo_account_id` (the Arkavo user UUID). Service-account
     // (`client:<id>`) records have no UUID at all, so they get no Patreon
     // snapshot and no derived entitlement.
     let refreshed_user = AuthenticatedUser {
         subject: record.subject.clone(),
         arkavo_account_id: account_id,
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         idp,
         roles,
         entitlements,
         auth_time: record.auth_time,
-        upstream_subject: record.upstream_subject.clone(),
     };
     let arkavo_user = arkavo_user_claims_rechecking(&app_state, &patreon, &refreshed_user).await;
 
@@ -1960,9 +1736,6 @@ async fn handle_refresh_token_grant(
         iat: now,
         auth_time: record.auth_time,
         nonce: None,
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         idp: refreshed_user.idp.clone(),
         arkavo_account_id: refreshed_user.arkavo_account_id.clone(),
         arkavo_roles: refreshed_user.roles.clone(),
@@ -1985,8 +1758,6 @@ async fn handle_refresh_token_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: id_claims.idp.clone(),
-            email: id_claims.email.clone(),
-            email_verified: id_claims.email_verified,
             arkavo_user: Some(arkavo_user),
             scope: Some(record.scopes.clone()),
             auth_time: record.auth_time,
@@ -2021,11 +1792,7 @@ async fn handle_refresh_token_grant(
         expires_at,
         created_at: now,
         idp: Some(id_claims.idp.clone()),
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         auth_time: record.auth_time,
-        upstream_subject: record.upstream_subject.clone(),
         session_created_at: Some(record.session_created_at.unwrap_or(record.created_at)),
     };
     if let Err(err) = refresh_store
@@ -2065,15 +1832,19 @@ async fn handle_refresh_token_grant(
     response
 }
 
-/// Derive the upstream IdP from a subject prefix (`apple:…`, `google:…`,
-/// `arkavo:…`). Used only for refresh records written before `idp` was stored.
+/// Derive the upstream IdP from a subject prefix. Used only for refresh
+/// records written before `idp` was stored. Only `arkavo:…` is a passkey
+/// session; anything else (`apple:…`, `google:…`, unknown) is not, and the
+/// refresh grant refuses it.
 fn idp_from_subject(subject: &str) -> &'static str {
-    if subject.starts_with("apple:") {
+    if subject.starts_with("arkavo:") {
+        "webauthn"
+    } else if subject.starts_with("apple:") {
         "apple"
     } else if subject.starts_with("google:") {
         "google"
     } else {
-        "webauthn"
+        "unknown"
     }
 }
 
@@ -2089,10 +1860,6 @@ fn generate_refresh_token() -> String {
 #[derive(Debug, Serialize)]
 struct UserInfoResponse<'a> {
     sub: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email_verified: Option<bool>,
     idp: &'a str,
     arkavo_account_id: &'a str,
     arkavo_roles: &'a [String],
@@ -2185,8 +1952,6 @@ pub async fn userinfo(
     }
 
     let sub = claims.sub.clone();
-    let email = claims.custom.email.clone();
-    let email_verified = claims.custom.email_verified;
     let idp = claims.custom.idp.clone().unwrap_or_default();
     let arkavo_account_id = claims.custom.arkavo_account_id.clone().unwrap_or_default();
     let arkavo_roles = claims.custom.arkavo_roles.clone().unwrap_or_default();
@@ -2198,8 +1963,6 @@ pub async fn userinfo(
 
     Json(UserInfoResponse {
         sub: &sub,
-        email: email.as_deref(),
-        email_verified,
         idp: &idp,
         arkavo_account_id: &arkavo_account_id,
         arkavo_roles: &arkavo_roles,
@@ -2216,22 +1979,8 @@ pub enum AuthorizeError {
     LoginRequired,
     #[error("invalid Arkavo JWT: {0}")]
     InvalidArkavoJwt(String),
-    #[error("invalid Apple id_token: {0}")]
-    InvalidAppleIdToken(String),
-    #[error(
-        "idp=apple requires the OIDC `nonce` query parameter (used as the Apple nonce). \
-         No nonce was supplied — refusing to validate Apple id_token."
-    )]
-    AppleNonceRequired,
-    #[error("apple_signin error: {0}")]
-    AppleSigninError(#[from] apple_signin::AppleSigninError),
     #[error("database error: {0}")]
     Database(String),
-    /// The upstream IdP authenticated the user, but no Arkavo account is
-    /// linked to that identity. Surfaced to the RP as a redirect, not as a
-    /// response on this origin — see [`identity_not_linked_redirect`].
-    #[error("{}", crate::constants::IDENTITY_NOT_LINKED)]
-    IdentityNotLinked,
     /// The passkey assertion behind the presented auth CWT is older than the
     /// request's `max_age`: the client must authenticate again.
     #[error("login_required: passkey assertion is older than max_age={0} s; authenticate again")]
@@ -2242,18 +1991,11 @@ impl IntoResponse for AuthorizeError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
             AuthorizeError::LoginRequired => (StatusCode::UNAUTHORIZED, "login_required"),
-            AuthorizeError::InvalidArkavoJwt(_) | AuthorizeError::InvalidAppleIdToken(_) => {
-                (StatusCode::UNAUTHORIZED, "invalid_token")
-            }
-            AuthorizeError::AppleNonceRequired => (StatusCode::BAD_REQUEST, "invalid_request"),
-            AuthorizeError::AppleSigninError(_) => (StatusCode::UNAUTHORIZED, "invalid_token"),
+            AuthorizeError::InvalidArkavoJwt(_) => (StatusCode::UNAUTHORIZED, "invalid_token"),
             AuthorizeError::Database(msg) if msg.starts_with("Table does not exist") => {
                 (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
             }
             AuthorizeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
-            // Normally redirected to the RP before reaching here; this is the
-            // fallback shape if it ever isn't.
-            AuthorizeError::IdentityNotLinked => (StatusCode::FORBIDDEN, "access_denied"),
             // Same 401 `login_required` shape a missing credential gets — the
             // path Arkavo Creator already answers with a passkey ceremony.
             AuthorizeError::StaleAuthentication(_) => (StatusCode::UNAUTHORIZED, "login_required"),
@@ -2265,86 +2007,12 @@ impl IntoResponse for AuthorizeError {
 async fn resolve_user(
     app_state: &AppState,
     oidc: &OidcConfig,
-    apple: &apple_signin::AppleJwksCache,
     headers: &HeaderMap,
-    params: &AuthorizeQuery,
 ) -> Result<AuthenticatedUser, AuthorizeError> {
-    // Prefer explicit idp hint. Reject id_token in query parameters (URLs leak
-    // into proxy logs, browser history, and Referer headers); require the
-    // X-Apple-Id-Token header instead.
-    if params.id_token.is_some() {
-        return Err(AuthorizeError::InvalidAppleIdToken(
-            "id_token must be passed in the X-Apple-Id-Token header, not the query string".into(),
-        ));
+    match headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) {
+        Some(arkavo_cwt) => resolve_from_arkavo_jwt(app_state, oidc, arkavo_cwt).await,
+        None => Err(AuthorizeError::LoginRequired),
     }
-    if params.idp.as_deref() == Some("apple") || headers.get("X-Apple-Id-Token").is_some() {
-        let token = headers
-            .get("X-Apple-Id-Token")
-            .and_then(|h| h.to_str().ok().map(|s| s.to_string()))
-            .ok_or_else(|| {
-                AuthorizeError::InvalidAppleIdToken(
-                    "X-Apple-Id-Token header is required for idp=apple".into(),
-                )
-            })?;
-
-        let nonce = params
-            .nonce
-            .as_deref()
-            .ok_or(AuthorizeError::AppleNonceRequired)?;
-        if nonce.is_empty() {
-            return Err(AuthorizeError::AppleNonceRequired);
-        }
-
-        let apple_claims = apple_signin::verify_apple_id_token(apple, &token, nonce).await?;
-
-        // Resolve the linked user BEFORE burning the single-use replay marker
-        // so a transient DB outage or unlinked-account redirect does not burn
-        // the caller's Apple id_token.
-        let user = apple_signin::resolve_apple_user(&app_state.db_store, &apple_claims)
-            .await
-            .map_err(|e| match e {
-                crate::identity::IdentityResolveError::NotLinked => {
-                    AuthorizeError::IdentityNotLinked
-                }
-                other => AuthorizeError::Database(other.to_string()),
-            })?;
-
-        // Single-use anti-replay cache: record the SHA-256 of the verified
-        // Apple id_token for its remaining lifetime so it can never be
-        // replayed across clients or redirect URIs even if its nonce claim is
-        // decoded from the JWT.
-        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let now = Utc::now().timestamp();
-        let remaining_ttl =
-            (apple_claims.exp - now + crate::cwt::DEFAULT_SKEW_SECS).clamp(60, 86_400);
-        match app_state
-            .ephemeral_store
-            .mark_consumed_once("apple_authorize_idtoken", &token_hash, remaining_ttl)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(AuthorizeError::InvalidAppleIdToken(
-                    "Apple id_token has already been used".into(),
-                ));
-            }
-            Err(e) => {
-                error!("Failed to record Apple id_token replay guard: {}", e);
-                return Err(AuthorizeError::Database(
-                    "replay protection unavailable".into(),
-                ));
-            }
-        }
-
-        return Ok(user);
-    }
-
-    // Otherwise expect an Arkavo CWT (from WebAuthn flow).
-    if let Some(arkavo_cwt) = headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) {
-        return resolve_from_arkavo_jwt(app_state, oidc, arkavo_cwt).await;
-    }
-
-    Err(AuthorizeError::LoginRequired)
 }
 
 /// The WebAuthn assertion time behind an Arkavo CWT, but only for the
@@ -2703,8 +2371,6 @@ pub(crate) fn oidc_error_response(status: StatusCode, code: &str, description: &
 #[derive(Debug, Clone, Default)]
 pub struct AccessTokenExtras {
     pub idp: String,
-    pub email: Option<String>,
-    pub email_verified: Option<bool>,
     /// Per-user Arkavo custom claims (`arkavo_account_id`, `arkavo_roles`,
     /// `arkavo_entitlements`, `arkavo_patreon`), built by
     /// [`arkavo_user_claims`] for human users. The Patreon snapshot inside is
@@ -2754,9 +2420,6 @@ pub fn mint_access_token(
     if let Some(e) = extras {
         if !e.idp.is_empty() {
             claims = claims.with_idp(&e.idp);
-        }
-        if let Some(email) = e.email {
-            claims = claims.with_email(&email, e.email_verified.unwrap_or(false));
         }
         if let Some(user) = &e.arkavo_user {
             claims = claims.with_arkavo_user(user);
@@ -2938,30 +2601,6 @@ pub(crate) mod tests {
         let a = test_jwk();
         let b = test_jwk();
         assert_eq!(a.kid, b.kid);
-    }
-
-    #[test]
-    fn identity_not_linked_redirect_is_access_denied_with_the_shared_marker() {
-        let resp = identity_not_linked_redirect("https://rp.example/cb", Some("xyz"));
-
-        // Standard OAuth2 code so existing RP handlers keep working...
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(axum::http::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .expect("refusal must go back to the RP, not render on this origin");
-        assert!(location.starts_with("https://rp.example/cb?"));
-        assert!(location.contains("error=access_denied"));
-        // ...plus the marker that lets the client route to registration.
-        assert!(location.contains("error_description=identity_not_linked"));
-        assert!(location.contains("state=xyz"));
-    }
-
-    #[test]
-    fn test_authorize_error_apple_nonce_required_is_400() {
-        let resp = AuthorizeError::AppleNonceRequired.into_response();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -3166,14 +2805,10 @@ pub(crate) mod tests {
         let service = AuthenticatedUser {
             subject: "client:arkavo-moderation".into(),
             arkavo_account_id: "client:arkavo-moderation".into(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "client_credentials".into(),
             roles: vec!["service-account".into()],
             entitlements: vec![ENTITLEMENT_TDF_CREATE.to_string()],
             auth_time: None,
-            upstream_subject: None,
         };
         let claims = arkavo_user_claims(&app_state, &test_patreon_state(), &service).await;
         assert!(claims.derived_entitlements.is_empty());
@@ -3186,14 +2821,10 @@ pub(crate) mod tests {
         let user = AuthenticatedUser {
             subject: "apple:123".into(),
             arkavo_account_id: "uuid".into(),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
             idp: "apple".into(),
             roles: vec!["user".into()],
             entitlements: vec![ENTITLEMENT_TDF_CREATE.to_string()],
             auth_time: None,
-            upstream_subject: None,
         };
         let record = AuthorizationCodeRecord {
             client_id: "opentdf".into(),
@@ -3218,14 +2849,10 @@ pub(crate) mod tests {
         let user = AuthenticatedUser {
             subject: "apple:123".into(),
             arkavo_account_id: "uuid".into(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "apple".into(),
             roles: vec![],
             entitlements: vec![],
             auth_time: None,
-            upstream_subject: None,
         };
         let record = AuthorizationCodeRecord {
             client_id: "opentdf".into(),
@@ -3251,11 +2878,7 @@ pub(crate) mod tests {
             client_id: "opentdf".into(),
             scopes: "openid offline_access".into(),
             idp: Some("apple".into()),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
             auth_time: None,
-            upstream_subject: None,
             expires_at: Utc::now().timestamp() + 600,
             created_at: Utc::now().timestamp(),
             session_created_at: Some(Utc::now().timestamp()),
@@ -3527,9 +3150,6 @@ pub(crate) mod tests {
             iat: 0,
             auth_time: None,
             nonce: None,
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "apple".into(),
             arkavo_account_id: "uuid".into(),
             arkavo_roles: vec!["user".into()],
@@ -3675,12 +3295,13 @@ pub(crate) mod tests {
         assert_eq!(body["scope"].as_str().unwrap(), "openid");
     }
 
-    /// A refresh of an Apple session ends with its link (`DELETE
-    /// /oauth/apple/link`). A record naming its Apple ID fails once that link
-    /// is gone. One from before records named it fails once the account has
-    /// unlinked Apple. A passkey session is unaffected. DynamoDB Local only.
+    /// Passkey sign-in only (0.48.0): a refresh record of an Apple or Google
+    /// session, written by 0.47 with its email and upstream `sub`, is refused
+    /// and stays consumed; so is one from before `idp` was stored whose
+    /// subject is not `arkavo:`. A passkey session refreshes. DynamoDB Local
+    /// only.
     #[tokio::test]
-    async fn a_refresh_ends_with_the_apple_link() {
+    async fn a_refresh_is_granted_only_for_a_passkey_session() {
         let Some(store) = crate::db::tests::local_store() else {
             return;
         };
@@ -3708,25 +3329,26 @@ pub(crate) mod tests {
         );
         let oidc = Arc::new(oidc);
         let refresh_store = RefreshTokenStore::new(test_redis());
-        // A fresh refresh token for a session of `idp`, naming `upstream`.
-        let issue = |idp: &str, upstream: Option<&str>| {
+        // A refresh record as 0.47 wrote it: `subject`, `idp` and the
+        // identity fields it carried then.
+        let issue = |subject: String, idp: Option<&str>| {
             let now = Utc::now().timestamp();
             let token = format!("rt-{}", Uuid::new_v4().simple());
-            let record = RefreshTokenRecord {
-                subject: format!("arkavo:{uid}"),
-                arkavo_account_id: uid.to_string(),
-                client_id: "test-client".into(),
-                scopes: "openid offline_access".into(),
-                idp: Some(idp.into()),
-                email: None,
-                email_verified: None,
-                name: None,
-                auth_time: None,
-                upstream_subject: upstream.map(Into::into),
-                expires_at: now + 3600,
-                created_at: now,
-                session_created_at: Some(now),
-            };
+            let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+                "subject": subject,
+                "arkavo_account_id": uid.to_string(),
+                "client_id": "test-client",
+                "scopes": "openid offline_access",
+                "idp": idp,
+                "email": "someone@privaterelay.appleid.com",
+                "email_verified": true,
+                "name": "Someone",
+                "upstream_subject": sub.clone(),
+                "expires_at": now + 3600,
+                "created_at": now,
+                "session_created_at": now,
+            }))
+            .expect("a 0.47 refresh record still decodes");
             let store = refresh_store.clone();
             async move {
                 store.insert(&token, record).await.unwrap();
@@ -3759,44 +3381,50 @@ pub(crate) mod tests {
             }
         };
 
-        // Linked: every kind of session refreshes.
-        for (idp, upstream) in [
-            ("apple", Some(sub.as_str())),
-            ("apple", None),
-            ("webauthn", None),
+        for (subject, idp) in [
+            (format!("arkavo:{uid}"), Some("apple")),
+            (format!("arkavo:{uid}"), Some("google")),
+            (format!("apple:{sub}"), None),
+            (format!("google:{sub}"), None),
+            (format!("other:{uid}"), None),
         ] {
-            let (status, body) = refresh(issue(idp, upstream).await).await;
-            assert_eq!(status, StatusCode::OK, "{idp} {upstream:?}: {body}");
+            let token = issue(subject.clone(), idp).await;
+            let (status, body) = refresh(token.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{subject} {idp:?}: {body}");
+            assert!(body.contains("invalid_grant"), "{body}");
+            assert!(body.contains(PASSKEY_ONLY), "{body}");
+            // Consumed: a retry finds no record.
+            assert!(refresh_store.take(&token).await.unwrap().is_none());
         }
 
-        // The link goes (another path, so `apple_unlinked_at` is not set yet):
-        // the session naming it ends; a pre-field record cannot tell yet.
-        store
-            .delete_apple_link(&crate::apple_tokens::apple_link_key(&sub), &uid)
-            .await
+        // A passkey session refreshes, and its new record holds no identity
+        // claims however the old one was written.
+        for idp in [Some("webauthn"), None] {
+            let (status, body) = refresh(issue(format!("arkavo:{uid}"), idp).await).await;
+            assert_eq!(status, StatusCode::OK, "{idp:?}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let next = refresh_store
+                .take(json["refresh_token"].as_str().unwrap())
+                .await
+                .unwrap()
+                .expect("rotated");
+            let stored = serde_json::to_value(&next).unwrap();
+            for field in ["email", "email_verified", "name", "upstream_subject"] {
+                assert!(stored.get(field).is_none(), "{field} in {stored}");
+            }
+            let id_token = json["id_token"].as_str().unwrap();
+            let payload = id_token.split('.').nth(1).unwrap();
+            let claims: serde_json::Value = serde_json::from_slice(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    payload,
+                )
+                .unwrap(),
+            )
             .unwrap();
-        let (status, body) = refresh(issue("apple", Some(&sub)).await).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("invalid_grant"), "{body}");
-        let (status, body) = refresh(issue("apple", None).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // Once the account has unlinked Apple, a pre-field Apple record ends
-        // too; a passkey session does not.
-        store
-            .mark_apple_unlinked(&uid, Utc::now().timestamp())
-            .await
-            .unwrap();
-        let (status, body) = refresh(issue("apple", None).await).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("invalid_grant"), "{body}");
-        let (status, body) = refresh(issue("webauthn", None).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // Linking the same Apple ID again revives a session that names it.
-        store.link_identity(uid, "apple", &sub).await.unwrap();
-        let (status, body) = refresh(issue("apple", Some(&sub)).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(claims.get("email").is_none(), "{claims}");
+            assert_eq!(claims["idp"], "webauthn");
+        }
     }
 
     #[tokio::test]
@@ -3806,9 +3434,8 @@ pub(crate) mod tests {
             std::env::set_var("AWS_REGION", "us-east-1");
             std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
-            // Force the DynamoDB client to a closed local port so the
-            // Apple-subject entitlement lookup below (which now runs for
-            // real, see arkavo_account_id on the refresh record) fails fast
+            // Force the DynamoDB client to a closed local port so any
+            // entitlement lookup fails fast
             // and deterministically instead of depending on real network
             // reachability to AWS.
             std::env::set_var("AWS_ENDPOINT_URL_DYNAMODB", "http://127.0.0.1:1");
@@ -3918,16 +3545,12 @@ pub(crate) mod tests {
         // needs a real store; its failure mode is covered by
         // `test_refresh_token_grant_entitlement_lookup_failure_is_503`.
         let record = RefreshTokenRecord {
-            subject: "apple:123".into(),
+            subject: "arkavo:legacy-record-without-uuid".into(),
             arkavo_account_id: "legacy-record-without-uuid".into(),
             client_id: "test-client".into(),
             scopes: "openid offline_access agents:delegate".into(),
-            idp: Some("apple".into()),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
+            idp: Some("webauthn".into()),
             auth_time: Some(1_790_000_000),
-            upstream_subject: None,
             expires_at: Utc::now().timestamp() + 3600,
             created_at: Utc::now().timestamp(),
             session_created_at: Some(Utc::now().timestamp()),
@@ -3967,9 +3590,7 @@ pub(crate) mod tests {
         let rotated = body["refresh_token"].as_str().unwrap().to_string();
         assert!(!rotated.is_empty());
 
-        // Identity claims captured at issuance must survive refresh: the
-        // platform keys policy on the access token's `email`, and a
-        // refreshed id_token should look like the original to the RP.
+        // The refreshed tokens keep the session's identity.
         {
             use coset::CborSerializable;
             let raw =
@@ -3977,13 +3598,10 @@ pub(crate) mod tests {
             let inner = crate::cwt::strip_cwt_tag(&raw).unwrap();
             let sign1 = coset::CoseSign1::from_slice(inner).unwrap();
             let claims = crate::cwt::claims_from_cbor(sign1.payload.as_ref().unwrap()).unwrap();
-            assert_eq!(claims.custom.idp.as_deref(), Some("apple"));
-            assert_eq!(claims.custom.email.as_deref(), Some("a@b"));
-            assert_eq!(claims.custom.email_verified, Some(true));
+            assert_eq!(claims.custom.idp.as_deref(), Some("webauthn"));
+            assert_eq!(claims.custom.email, None);
             // `arkavo_account_id` must be the record's account id, NOT the
-            // subject: OpenTDF resolves the caller from this claim, so a
-            // refresh that swapped in `apple:123` would silently change the
-            // caller's identity mid-session.
+            // subject: OpenTDF resolves the caller from this claim.
             assert_eq!(
                 claims.custom.arkavo_account_id.as_deref(),
                 Some("legacy-record-without-uuid")
@@ -4002,27 +3620,24 @@ pub(crate) mod tests {
                 .decode(payload)
                 .unwrap();
             let claims: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(claims["idp"], "apple");
-            assert_eq!(claims["email"], "a@b");
-            assert_eq!(claims["email_verified"], true);
+            assert_eq!(claims["idp"], "webauthn");
             assert_eq!(claims["arkavo_account_id"], "legacy-record-without-uuid");
-            assert!(claims.get("name").is_none(), "no name ⇒ claim omitted");
+            assert!(claims.get("email").is_none());
+            assert!(claims.get("name").is_none());
         }
 
         // Verification of rotation: original token must be gone, and the
-        // rotated record carries the identity claims forward.
+        // rotated record carries the session forward.
         assert!(refresh_store.take(token).await.unwrap().is_none());
         let next = refresh_store.take(&rotated).await.unwrap().unwrap();
-        assert_eq!(next.idp.as_deref(), Some("apple"));
-        assert_eq!(next.email.as_deref(), Some("a@b"));
-        assert_eq!(next.email_verified, Some(true));
+        assert_eq!(next.idp.as_deref(), Some("webauthn"));
         assert_eq!(next.auth_time, Some(1_790_000_000));
     }
 
     #[test]
     fn test_refresh_record_without_identity_fields_still_deserializes() {
-        // Records written before idp/email/name existed must keep working
-        // for their remaining lifetime (30 days) after deploy.
+        // Records written before idp existed must still decode; the refresh
+        // grant then reads the session's sign-in from the subject.
         let legacy = serde_json::json!({
             "subject": "google:42",
             "arkavo_account_id": "x",
@@ -4033,11 +3648,93 @@ pub(crate) mod tests {
         });
         let rec: RefreshTokenRecord = serde_json::from_value(legacy).unwrap();
         assert!(rec.idp.is_none());
-        assert!(rec.email.is_none());
         assert!(rec.auth_time.is_none());
         assert_eq!(idp_from_subject(&rec.subject), "google");
         assert_eq!(idp_from_subject("apple:1"), "apple");
         assert_eq!(idp_from_subject("arkavo:1"), "webauthn");
+        // Anything else is not a passkey session.
+        assert_eq!(idp_from_subject("client:1"), "unknown");
+        assert_eq!(idp_from_subject("1"), "unknown");
+    }
+
+    /// Passkey sign-in only (0.48.0): a code an Apple or Google sign-in
+    /// parked under 0.47 (its user record still holding the email) is
+    /// refused at the exchange, before any account lookup, and stays
+    /// consumed.
+    #[tokio::test]
+    async fn a_parked_federated_code_is_refused_at_the_exchange() {
+        unsafe {
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        }
+        let app_state = crate::test_helpers::build_test_app_state().await;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "rp".to_string(),
+            OidcClient {
+                client_id: "rp".to_string(),
+                client_secret: Some("rp-secret".to_string()),
+                redirect_uris: vec!["https://rp/cb".into()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let codes = AuthorizationCodeStore::new(test_redis());
+        for idp in ["apple", "google"] {
+            let uid = Uuid::new_v4();
+            let record: AuthorizationCodeRecord = serde_json::from_value(serde_json::json!({
+                "client_id": "rp",
+                "redirect_uri": "https://rp/cb",
+                "scope": "openid offline_access",
+                "nonce": null,
+                "code_challenge": null,
+                "code_challenge_method": null,
+                "user": {
+                    "subject": format!("arkavo:{uid}"),
+                    "arkavo_account_id": uid.to_string(),
+                    "email": "someone@example.com",
+                    "email_verified": true,
+                    "name": "Someone",
+                    "idp": idp,
+                    "roles": ["user"],
+                    "entitlements": [],
+                    "upstream_subject": "001234.abc",
+                },
+                "expires_at": Utc::now().timestamp() + 600,
+            }))
+            .expect("a 0.47 code record still decodes");
+            let code = format!("code-{idp}");
+            codes.insert(code.clone(), record).await.unwrap();
+            let form = TokenForm {
+                grant_type: "authorization_code".into(),
+                code: Some(code.clone()),
+                redirect_uri: Some("https://rp/cb".into()),
+                client_id: Some("rp".into()),
+                client_secret: Some("rp-secret".into()),
+                code_verifier: None,
+                refresh_token: None,
+                scope: None,
+                resource: None,
+            };
+            let resp = handle_authorization_code_grant(
+                app_state.clone(),
+                oidc.clone(),
+                codes.clone(),
+                RefreshTokenStore::new(test_redis()),
+                test_patreon_state(),
+                HeaderMap::new(),
+                form,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{idp}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], "invalid_grant", "{idp}");
+            assert_eq!(body["error_description"], PASSKEY_ONLY, "{idp}");
+            assert!(codes.take(&code).await.unwrap().is_none(), "{idp}: consumed");
+        }
     }
 
     #[test]
@@ -4098,40 +3795,56 @@ pub(crate) mod tests {
         );
     }
 
-    fn closurekb_oidc_config() -> Arc<OidcConfig> {
+    fn public_client_oidc_config() -> Arc<OidcConfig> {
         let mut cfg = (*test_oidc_config()).clone();
         cfg.clients.insert(
-            "closurekb-android".into(),
+            "public-app".into(),
             OidcClient {
-                client_id: "closurekb-android".into(),
+                client_id: "public-app".into(),
                 client_secret: None,
-                redirect_uris: vec!["com.closurekb:/oauth2redirect".into()],
+                redirect_uris: vec!["com.example.app:/oauth2redirect".into()],
             },
         );
         Arc::new(cfg)
     }
 
-    fn closurekb_authorize_query() -> AuthorizeQuery {
+    fn public_client_query() -> AuthorizeQuery {
         AuthorizeQuery {
             response_type: "code".into(),
-            client_id: "closurekb-android".into(),
-            redirect_uri: "com.closurekb:/oauth2redirect".into(),
-            scope: Some("openid email profile offline_access".into()),
+            client_id: "public-app".into(),
+            redirect_uri: "com.example.app:/oauth2redirect".into(),
+            scope: Some("openid offline_access".into()),
             state: Some("rp-state".into()),
             nonce: Some("rp-nonce".into()),
             code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
             code_challenge_method: Some("S256".into()),
-            idp: Some("google".into()),
+            idp: None,
             id_token: None,
             resource: Some("https://platform.arkavo.net".into()),
             max_age: None,
         }
     }
 
-    /// The exact request the ClosureKB Android app sends (see
-    /// docs/google-signin.md): idp=google + resource must land on Google.
+    async fn authorize_public(
+        app_state: &AppState,
+        headers: HeaderMap,
+        query: AuthorizeQuery,
+    ) -> Response {
+        authorize(
+            Extension(app_state.clone()),
+            Extension(public_client_oidc_config()),
+            Extension(AuthorizationCodeStore::new(test_redis())),
+            headers,
+            Query(query),
+        )
+        .await
+    }
+
+    /// Passkey sign-in only (0.48.0): every other way in is refused on the
+    /// client's redirect URI, before any account lookup, even alongside a
+    /// passkey CWT, so none falls through to the passkey path.
     #[tokio::test]
-    async fn test_authorize_idp_google_redirects_to_google() {
+    async fn authorize_refuses_every_sign_in_but_a_passkey() {
         unsafe {
             std::env::set_var("AWS_REGION", "us-east-1");
             std::env::set_var("AWS_ACCESS_KEY_ID", "test");
@@ -4139,93 +3852,103 @@ pub(crate) mod tests {
         }
         let mut app_state = crate::test_helpers::build_test_app_state().await;
         app_state.platform_audience = Arc::new(Some("https://platform.arkavo.net".into()));
-        let google = Arc::new(crate::google_signin::GoogleSignin::new(
-            Some(crate::google_signin::GoogleConfig {
-                client_id: "gid".into(),
-                client_secret: "gsecret".into(),
-                redirect_uri: "https://identity.arkavo.net/oauth/google/callback".into(),
-                authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-                token_url: "https://oauth2.googleapis.com/token".into(),
-                jwks_url: "https://www.googleapis.com/oauth2/v3/certs".into(),
-            }),
-            test_redis(),
-            std::time::Duration::from_secs(1),
-        ));
+        let passkey = crate::test_helpers::auth_cwt_aged(&app_state, Uuid::new_v4(), 10);
 
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        let with = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let idp = |v: &str| AuthorizeQuery {
+            idp: Some(v.into()),
+            ..public_client_query()
+        };
+        let cases: Vec<(&str, HeaderMap, AuthorizeQuery)> = vec![
+            ("idp=google", HeaderMap::new(), idp("google")),
+            (
+                "idp=google with a passkey",
+                with(&[("X-Auth-Token", &passkey)]),
+                idp("google"),
+            ),
+            (
+                "idp=apple with an id_token header",
+                with(&[("X-Apple-Id-Token", "eyJ.e30.sig")]),
+                idp("apple"),
+            ),
+            (
+                "an id_token header with a passkey",
+                with(&[("X-Apple-Id-Token", "eyJ.e30.sig"), ("X-Auth-Token", &passkey)]),
+                public_client_query(),
+            ),
+            (
+                "an id_token parameter with a passkey",
+                with(&[("X-Auth-Token", &passkey)]),
+                AuthorizeQuery {
+                    id_token: Some("eyJ.e30.sig".into()),
+                    ..public_client_query()
+                },
+            ),
+            ("an unknown idp", HeaderMap::new(), idp("github")),
+        ];
+        for (name, headers, query) in cases {
+            let resp = authorize_public(&app_state, headers, query).await;
+            assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT, "{name}");
+            let loc = resp.headers()["location"].to_str().unwrap().to_string();
+            assert!(loc.starts_with("com.example.app:/oauth2redirect?"), "{name}: {loc}");
+            assert!(loc.contains("error=invalid_request"), "{name}: {loc}");
+            assert!(loc.contains("only+passkey+sign-in"), "{name}: {loc}");
+            assert!(loc.contains("state=rp-state"), "{name}: {loc}");
+            assert!(!loc.contains("code="), "{name}: {loc}");
+        }
+
+        // `idp=webauthn`, or none, is the passkey path: with no credential
+        // it asks for a sign-in.
+        for query in [idp("webauthn"), public_client_query()] {
+            let resp = authorize_public(&app_state, HeaderMap::new(), query).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Unknown resource: the error rides the client's redirect URI.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(closurekb_authorize_query()),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let loc = url::Url::parse(resp.headers()["location"].to_str().unwrap()).unwrap();
-        assert_eq!(loc.host_str(), Some("accounts.google.com"));
-        let q: HashMap<_, _> = loc.query_pairs().into_owned().collect();
-        assert_eq!(q["client_id"], "gid");
-        assert_eq!(
-            q["redirect_uri"],
-            "https://identity.arkavo.net/oauth/google/callback"
-        );
-
-        assert_eq!(q["prompt"], "select_account");
-
-        // Unknown resource is refused before anything is parked, and since
-        // the client is already validated the error rides its redirect URI.
-        let mut bad = closurekb_authorize_query();
-        bad.resource = Some("https://not-ours.example".into());
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
-            HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                resource: Some("https://not-ours.example".into()),
+                ..public_client_query()
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
         let loc = resp.headers()["location"].to_str().unwrap().to_string();
-        assert!(loc.starts_with("com.closurekb:/oauth2redirect?"), "{loc}");
         assert!(loc.contains("error=invalid_target"), "{loc}");
         assert!(loc.contains("state=rp-state"), "{loc}");
 
-        // A public client without PKCE is stopped here, not after the Google
-        // round trip.
-        let mut bad = closurekb_authorize_query();
-        bad.code_challenge = None;
-        bad.code_challenge_method = None;
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        // A public client without PKCE is stopped before sign-in.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                code_challenge: None,
+                code_challenge_method: None,
+                ..public_client_query()
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
         let loc = resp.headers()["location"].to_str().unwrap().to_string();
-        assert!(loc.starts_with("com.closurekb:/oauth2redirect?"), "{loc}");
         assert!(loc.contains("error=invalid_request"), "{loc}");
         assert!(loc.contains("PKCE"), "{loc}");
 
-        // Unregistered redirect_uri never reaches Google either.
-        let mut bad = closurekb_authorize_query();
-        bad.redirect_uri = "com.closurekb:/other".into();
-        let resp = authorize(
-            Extension(app_state),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        // An unregistered redirect_uri gets no redirect at all.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                redirect_uri: "com.example.app:/other".into(),
+                ..idp("google")
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -4263,16 +3986,12 @@ pub(crate) mod tests {
             .insert(
                 token,
                 RefreshTokenRecord {
-                    subject: "apple:123".into(),
+                    subject: "arkavo:db-down".into(),
                     arkavo_account_id: Uuid::new_v4().to_string(),
                     client_id: "test-client".into(),
                     scopes: "openid offline_access".into(),
                     idp: None,
-                    email: None,
-                    email_verified: None,
-                    name: None,
                     auth_time: None,
-                    upstream_subject: None,
                     expires_at: Utc::now().timestamp() + 3600,
                     created_at: Utc::now().timestamp(),
                     session_created_at: Some(Utc::now().timestamp()),
@@ -4567,7 +4286,7 @@ pub(crate) mod tests {
     }
 
     fn edge_oidc_config() -> Arc<OidcConfig> {
-        let mut cfg = (*closurekb_oidc_config()).clone();
+        let mut cfg = (*public_client_oidc_config()).clone();
         cfg.clients.insert(
             "arkavo-edge".into(),
             OidcClient {
@@ -4605,12 +4324,6 @@ pub(crate) mod tests {
         authorize(
             Extension(app_state.clone()),
             Extension(edge_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(Arc::new(crate::google_signin::GoogleSignin::new(
-                None,
-                test_redis(),
-                std::time::Duration::from_secs(1),
-            ))),
             Extension(codes.clone()),
             headers,
             Query(query),
@@ -4648,10 +4361,9 @@ pub(crate) mod tests {
         let codes = AuthorizationCodeStore::new(test_redis());
 
         // An RP that is not on AGENT_DELEGATE_CLIENT_IDS cannot obtain the
-        // scope, even over a genuine passkey sign-in: idp is unset (so the
-        // federated-idp check can't be what refuses it) and the credential
-        // is a real 1-hour auth CWT (so resolve_user succeeds and auth_time
-        // is set). Only the allowlist check can produce this refusal.
+        // scope, even over a genuine passkey sign-in: the credential is a
+        // real 1-hour auth CWT (so resolve_user succeeds and auth_time is
+        // set). Only the allowlist check can produce this refusal.
         let user = store
             .create_user(
                 &format!("ul-{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -4661,7 +4373,7 @@ pub(crate) mod tests {
             .unwrap();
         let auth =
             crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
-        let mut unlisted = closurekb_authorize_query();
+        let mut unlisted = public_client_query();
         unlisted.scope = Some("openid agents:delegate".into());
         unlisted.idp = None;
         // build_test_app_state_with_store has no platform audience, so drop
@@ -4672,13 +4384,7 @@ pub(crate) mod tests {
         headers.insert("X-Auth-Token", auth.parse().unwrap());
         let resp = authorize(
             Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(Arc::new(crate::google_signin::GoogleSignin::new(
-                None,
-                test_redis(),
-                std::time::Duration::from_secs(1),
-            ))),
+            Extension(public_client_oidc_config()),
             Extension(codes.clone()),
             headers,
             Query(unlisted),
@@ -4692,8 +4398,8 @@ pub(crate) mod tests {
     }
 
     /// Unlike the unlisted-client case above, this needs no DynamoDB Local
-    /// backend: the `idp=google` branch returns before `resolve_user` is
-    /// ever called, so it must run (not skip) in a plain `cargo test`.
+    /// backend: a federated `idp` is refused before `resolve_user` is ever
+    /// called, so it must run (not skip) in a plain `cargo test`.
     #[tokio::test]
     async fn authorize_refuses_agents_delegate_through_a_federated_provider() {
         unsafe {
@@ -4709,10 +4415,10 @@ pub(crate) mod tests {
         let mut google = edge_delegate_query();
         google.idp = Some("google".into());
         let resp = call_authorize(&app_state, HeaderMap::new(), google, &codes).await;
-        assert_eq!(redirect_error(&resp).as_deref(), Some("invalid_scope"));
+        assert_eq!(redirect_error(&resp).as_deref(), Some("invalid_request"));
         assert_eq!(
             redirect_error_description(&resp).as_deref(),
-            Some("agents:delegate requires a passkey sign-in")
+            Some(PASSKEY_ONLY)
         );
     }
 

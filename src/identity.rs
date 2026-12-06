@@ -1,8 +1,9 @@
 //! Federated identity resolution.
 //!
-//! An Apple or Google identity reaches an Arkavo account through exactly one
-//! path: a row in the `identity_links` table, written by an authenticated
-//! linking call (`POST /oauth/apple/link`, `POST /oauth/google/link`).
+//! An Apple identity reaches an Arkavo account through exactly one path: a
+//! row in the `identity_links` table, written by an authenticated linking
+//! call (`POST /oauth/apple/link`). (Google sign-in, which used the same
+//! policy, was removed in 0.48.0.)
 //!
 //! Sign-in **never** provisions. Before this module, `map_apple_user` and
 //! `map_google_user` called `create_user` on first sight of an unseen `sub`,
@@ -74,11 +75,11 @@ mod tests {
             .expect("user creation should succeed");
         let subject = format!("sub-{}", Uuid::new_v4());
         store
-            .link_identity(account.user_id, "google", &subject)
+            .link_identity(account.user_id, "apple", &subject)
             .await
             .expect("link write should succeed");
 
-        let resolved = resolve_linked_account(&store, "google", &subject)
+        let resolved = resolve_linked_account(&store, "apple", &subject)
             .await
             .expect("linked subject should resolve");
         assert_eq!(resolved.user_id, account.user_id);
@@ -92,82 +93,16 @@ mod tests {
         };
         let subject = format!("unlinked-{}", Uuid::new_v4());
 
-        let err = resolve_linked_account(&store, "google", &subject)
+        let err = resolve_linked_account(&store, "apple", &subject)
             .await
             .expect_err("an unlinked subject must not resolve");
         assert!(matches!(err, IdentityResolveError::NotLinked));
 
         // And nothing was created on the way past.
         assert_eq!(
-            store.get_identity_link("google", &subject).await.unwrap(),
+            store.get_identity_link("apple", &subject).await.unwrap(),
             None
         );
-    }
-
-    #[tokio::test]
-    async fn google_resolution_uses_the_stable_arkavo_subject() {
-        let Some(store) = local_store() else {
-            return;
-        };
-        let account = store
-            .create_user(&format!("user-{}", Uuid::new_v4()), "did:key:zTestGoogle")
-            .await
-            .expect("user creation should succeed");
-        let sub = format!("sub-{}", Uuid::new_v4());
-        store
-            .link_identity(account.user_id, "google", &sub)
-            .await
-            .expect("link write should succeed");
-
-        let claims = crate::google_signin::GoogleIdTokenClaims {
-            iss: "https://accounts.google.com".into(),
-            sub: sub.clone(),
-            aud: "client".into(),
-            iat: 0,
-            exp: 0,
-            nonce: None,
-            email: Some("  User@Example.COM ".into()),
-            email_verified: None,
-            name: Some("A User".into()),
-            hd: None,
-        };
-
-        let user = crate::google_signin::resolve_google_user(&store, &claims)
-            .await
-            .expect("linked Google identity should resolve");
-
-        // One human, one account, one subject — regardless of how they signed
-        // in. `google:<sub>` would give an RP a second identity for the same
-        // person once they also use their passkey.
-        assert_eq!(user.subject, format!("arkavo:{}", account.user_id));
-        assert_eq!(user.arkavo_account_id, account.user_id.to_string());
-        assert_eq!(user.idp, "google");
-        assert_eq!(user.email.as_deref(), Some("user@example.com"));
-        assert_eq!(user.name.as_deref(), Some("A User"));
-        assert_eq!(user.entitlements, account.entitlements);
-    }
-
-    #[tokio::test]
-    async fn google_resolution_refuses_an_unlinked_subject() {
-        let Some(store) = local_store() else {
-            return;
-        };
-        let claims = crate::google_signin::GoogleIdTokenClaims {
-            iss: "https://accounts.google.com".into(),
-            sub: format!("unlinked-{}", Uuid::new_v4()),
-            aud: "client".into(),
-            iat: 0,
-            exp: 0,
-            nonce: None,
-            email: None,
-            email_verified: None,
-            name: None,
-            hd: None,
-        };
-        let err = crate::google_signin::resolve_google_user(&store, &claims)
-            .await
-            .expect_err("an unlinked Google identity must not resolve");
-        assert!(matches!(err, IdentityResolveError::NotLinked));
     }
 
     #[tokio::test]

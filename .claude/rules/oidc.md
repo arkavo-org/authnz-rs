@@ -14,10 +14,8 @@ paths:
 - `/oauth/token`: Token endpoint (issues access_token CWT + id_token JWT, both ES256-signed)
 - `/oauth/userinfo`: UserInfo endpoint. Takes only an access token whose
   `aud` names a registered OIDC client (#146); any other identity CWT is 401
-- Issues OpenTDF-compatible claims: `iss`, `sub` (always `arkavo:UUID` —
-  one human has one account under link-only identity, so an RP sees one
-  stable subject however they signed in; `idp` records which IdP was used),
-  `aud`, `email`, `email_verified`, `idp`, `arkavo_account_id`,
+- Issues OpenTDF-compatible claims: `iss`, `sub` (always `arkavo:UUID`),
+  `aud`, `idp` (`webauthn` for every user token), `arkavo_account_id`,
   `arkavo_roles`, `arkavo_entitlements`
 - Authorization codes and refresh tokens use Redis (`GETDEL` single-use) when
   connected, failing closed on Redis write/read errors rather than splitting
@@ -28,36 +26,37 @@ paths:
   is required for public clients and also enforced for confidential clients
   whenever `code_challenge` was sent at `/oauth/authorize`. `redirect_uri` is
   checked against the stored authorization code record on `/oauth/token`.
-- Upstream authentication: WebAuthn-issued Arkavo CWT (via `X-Auth-Token`),
-  Apple id_token (via `idp=apple` + `X-Apple-Id-Token` header only — never query
-  string — with single-use replay cache in `EphemeralStore`), or Google via
-  server-side redirect (`idp=google`, see google_signin.rs).
+- **Passkey only** (0.48.0): `/oauth/authorize` signs a user in with the
+  WebAuthn-issued Arkavo CWT in `X-Auth-Token`, nothing else. An `idp` other
+  than `webauthn`, an `id_token` parameter or an `X-Apple-Id-Token` header is
+  refused with `invalid_request` (`only passkey sign-in is supported`) on the
+  redirect URI, before any account lookup, even alongside a passkey CWT.
+  Apple and Google sign-in here were removed so no token or refresh record
+  holds an email address; Google sign-in went entirely.
+- The token endpoint refuses any code or refresh record whose `idp` is not
+  `webauthn` (`invalid_grant`, `only passkey sign-in is supported`; it stays
+  consumed): what 0.47 parked for Apple or Google sessions. A refresh record
+  from before `idp` was stored counts as a passkey one only if its subject is
+  `arkavo:…` (`idp_from_subject`).
 - RFC 8707 `resource` on `/oauth/authorize` and `/oauth/token`: accepted when
   it names the client itself or `OIDC_PLATFORM_AUDIENCE` (both already in
   `aud`); anything else is `invalid_target` (on the client's redirect URI
   from authorize, JSON 400 from token). Omitted ⇒ unchanged behaviour.
 - Public clients (no `_SECRET`) without a `code_challenge` are refused at
   authorize (`invalid_request` on the redirect URI), not just at the token
-  exchange, so an upstream (Google) login is never wasted.
-- Refresh tokens carry `idp`/`email`/`email_verified`/`name` from issuance so
-  refreshed access tokens and id_tokens keep the same identity claims. They
-  live 30 days (`REFRESH_TOKEN_LIFETIME_SECONDS`) in Redis, with that email.
-- A refresh fails `invalid_grant` once the account is deleted, and, for an
-  Apple or Google session, once the IdP identity it was signed in with no
-  longer links to the account (`upstream_link_ended`; see
-  `federated-signin.md`, `DELETE /oauth/apple/link`).
+  exchange.
+- No token, code or refresh record carries `email`, `email_verified` or
+  `name` (0.48.0). Refresh records carry `idp`, `auth_time` and
+  `session_created_at`, and live 30 days (`REFRESH_TOKEN_LIFETIME_SECONDS`)
+  in Redis. Records 0.47 wrote still decode; their extra fields are dropped.
+- A refresh fails `invalid_grant` once the account is deleted.
 
 ## OIDC Provider Flow (for OpenTDF and other RPs)
 
 - Relying party (RP) redirects user-agent to `/oauth/authorize?response_type=code&client_id=...&redirect_uri=...&scope=openid&state=...&nonce=...`
-- User-agent must already be authenticated via an upstream source:
-  - WebAuthn: present a valid Arkavo CWT via `X-Auth-Token` header
-  - Apple: pass `idp=apple` + Apple `id_token` (validated against Apple
-    JWKS). The OIDC `nonce` query parameter is **required** for
-    `idp=apple` and doubles as the Apple nonce — the client must use the
-    same value when invoking Apple Sign In so the id_token's `nonce`
-    claim matches (verbatim or hex SHA-256).
-- Server resolves/provisions the Arkavo account, mints a single-use
+- User-agent must already have signed in with a passkey: it presents the
+  Arkavo CWT via the `X-Auth-Token` header
+- Server resolves the Arkavo account (never provisions one), mints a single-use
   authorization code, redirects back to `redirect_uri` with `code` + `state`
 - RP exchanges code at `/oauth/token` (HTTP Basic or form auth; PKCE for
   public clients). Server returns `access_token` (CWT, ES256) + `id_token`

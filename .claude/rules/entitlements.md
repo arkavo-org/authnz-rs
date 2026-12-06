@@ -195,8 +195,7 @@ paths:
 - Gate: service CWT on `ENTITY_CLIENT_IDS` ∪ `ADMIN_CLIENT_IDS`
 - **A person is the live view of a fresh mint** (0.26.0): its claims are
   what that account's own token would carry at that moment (any human
-  token: Apple and Google sign-ins also carry roles `["user"]` and
-  `sub` `arkavo:<uuid>`), from the same builder
+  token: roles `["user"]`, `sub` `arkavo:<uuid>`), from the same builder
   (`oidc::try_arkavo_user_claims_from`): `arkavo_entitlements` stored +
   derived (Patreon campaign/tier values, publish, creator) and
   `arkavo_patreon` as the token's map in JSON (#128's names, `creator_sub`

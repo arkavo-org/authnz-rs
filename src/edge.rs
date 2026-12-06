@@ -69,7 +69,7 @@ pub const MAX_CONNECTIONS: usize = 1024;
 pub const MAX_CONNECTIONS_PER_PEER: u32 = 128;
 
 /// File descriptors kept free of inbound connections, for outbound calls
-/// (DynamoDB, KMS, Redis, Apple, Google, Patreon, the market) and files.
+/// (DynamoDB, KMS, Redis, Apple, Patreon, the market) and files.
 /// Without them, a full listener makes every request fail downstream.
 const FD_RESERVE: u64 = 128;
 
@@ -106,7 +106,7 @@ pub struct RateLimit {
 /// Unauthenticated ceremonies that make the server hold state or sign:
 /// WebAuthn registration and sign-in (options and verify), the App Attest
 /// registration preflight, DeviceCheck and agent challenges, and the Apple
-/// and Google nonces. A sign-in takes 2 requests, a registration 4.
+/// nonce. A sign-in takes 2 requests, a registration 4.
 pub const CEREMONY_LIMIT: RateLimit = RateLimit {
     burst: 30,
     refill: Duration::from_secs(2),
