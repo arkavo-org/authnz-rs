@@ -2014,6 +2014,21 @@ mod tests {
         let (subject, _) = verify_passkey_auth_token(&app_state, &headers)
             .expect("a real WebAuthn auth CWT must be accepted");
         assert_eq!(subject, user_id);
+
+        // A moderator delegates like anyone (#182): the role is a person's,
+        // not an agent marker. Their agents' tokens still say `["agent"]`.
+        let moderator = cwt::ArkavoUserClaims {
+            roles: vec!["user".into(), crate::constants::ROLE_MODERATOR.into()],
+            ..user
+        };
+        let token =
+            crate::authn::mint_auth_token(&app_state, &user_id, false, Some(&moderator), None)
+                .expect("mint");
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Auth-Token", token.parse().unwrap());
+        let (subject, _) = verify_passkey_auth_token(&app_state, &headers)
+            .expect("a moderator's passkey CWT must be accepted");
+        assert_eq!(subject, user_id);
     }
 
     #[tokio::test]

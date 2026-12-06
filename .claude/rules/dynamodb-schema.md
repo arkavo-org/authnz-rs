@@ -74,6 +74,17 @@ paths:
   written so a rollback to 0.47, whose refresh grant reads it, ends Apple
   sessions unlinked meanwhile. Never removed by a request; the tombstone
   drops it.
+- **moderator** (Map, optional; 0.49.0, #182): the account's moderator
+  role record: `reason`, `granted_by` (`client:<id>`), `granted_at` (N);
+  a removal adds `removed_by`, `removed_at` (N), `removal_reason`. The role
+  is held while the map is present, readable and has no `removed_at`
+  (`UserCredentials::moderator`; malformed reads as not held). Granted by
+  one conditional `UpdateItem` on `LIVE_ROW AND attribute_not_exists`, or,
+  over a removed record, on that record's `granted_at` and `removed_at`,
+  appending it to **moderator_history** (List of Map, oldest first) in the
+  same write. Removed by `SET` of the removal fields on `LIVE_ROW AND
+  attribute_exists AND attribute_not_exists(removed_at)`. Never deleted by
+  a request; the tombstone drops both (`db/moderator.rs`).
 - **apple_linked_at** (Number, unix **milliseconds**, optional; 0.42.0):
   present while the account may have an Apple link; every passkey auth
   token carries its presence as `arkavo_apple_linked`

@@ -43,7 +43,8 @@ paths:
   idempotent).
 - A renewed token carries `arkavo_apple_linked` from the `credentials` row
   it re-reads (`passkey_auth_claims`), so a link or unlink on another Mac
-  shows on the next renewal.
+  shows on the next renewal. The same re-read adds or drops the
+  `moderator` role (#182).
 - **A renewed token carries `auth_time` = the session's assertion time** and
   `exp` ≤ the 24 h deadline. Every "recent passkey assertion" check reads
   `cwt::passkey_assertion_time` (`auth_time` else `iat`): enrollment,

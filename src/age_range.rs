@@ -487,7 +487,7 @@ pub async fn submit_age_range(
         return Err(AgeRangeError::Forbidden("session not found".into()));
     }
 
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = crate::oidc::AuthenticatedUser::person(&record);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
     let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
     let asserted_at = authnz_rs::cwt::passkey_assertion_time(&caller_claims);

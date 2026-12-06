@@ -84,7 +84,7 @@ pub async fn get_entity(
                 Materialized::Unavailable => return Err(EntityError::PatreonUnavailable),
                 outcome => outcome.snapshot(),
             };
-            let user = crate::oidc::AuthenticatedUser::webauthn(u.user_id, u.entitlements);
+            let user = crate::oidc::AuthenticatedUser::person(&u);
             let claims = crate::oidc::try_arkavo_user_claims_from(&app_state, &user, snap)
                 .await
                 .map_err(|e| match e {

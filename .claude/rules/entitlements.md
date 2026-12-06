@@ -10,6 +10,9 @@ paths:
   - "src/entities.rs"
   - "src/entitlements.rs"
   - "src/constants.rs"
+  - "src/moderator.rs"
+  - "src/moderator_tests.rs"
+  - "src/db/moderator.rs"
 ---
 
 # Derived entitlements, the market and the entity view
@@ -140,6 +143,29 @@ paths:
   and catalog metadata with it (tdf-iroh-s3#38). The platform defines it with
   no listed values, `anyOf` (opentdf-platform#64). No viewer is granted
   another creator's value yet.
+
+## moderator.rs: The moderator role (#182)
+
+- Identity is the one source of who moderates. A person token whose
+  account holds the role carries `moderator` in `arkavo_roles` after
+  `user` (`oidc::person_roles`). Contract:
+  [docs/moderator-role.md](docs/moderator-role.md), which arks builds
+  against.
+- **Added per mint site**, never inside `AuthenticatedUser::webauthn`, so
+  a site that forgets fails safe: passkey sign-in, session renewal, the
+  age-range re-mint, `/oauth/authorize` and `/entities` build their user
+  with `AuthenticatedUser::person(&record)`. The code exchange and the refresh grant recompute it
+  from the row they re-read. **Never** on DeviceCheck tokens
+  (`device_check::device_token_user`), the registration token (no
+  `with_moderator`, and `ArkavoUserClaims::stored_only` strips it), agent
+  or purpose tokens. Revocation lag: one token lifetime, 1 h + 60 s.
+- `PUT`/`DELETE`/`GET /admin/users/:id/moderator`: service CWT on
+  `MODERATOR_ADMIN_CLIENT_IDS` only (an operator's client; startup fails
+  if an id is also on `MODERATION_CLIENT_IDS`). `PUT` and `DELETE` require
+  `{"reason"}`. A removal is recorded on the record, never deleted; a
+  re-grant moves the removed record to `moderator_history`. One
+  `audit moderator_role` line per change (no reason in the log).
+- `UserCredentials::moderator` reads a malformed record as not held.
 
 ## market.rs: market.arkavo.com lifetime membership (#141)
 

@@ -49,6 +49,7 @@ when unset.
 | `AGENT_STATUS_CLIENT_IDS` | client_ids whose service CWTs may call `GET /agents/:did/status` (intended for the platform entity resolver's `agent_status` client). Empty ⇒ 403, and the platform withholds every agent's entitlements. |
 | `AGENT_OWNER_APPRAISAL_TTL_SECONDS`, `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS` | Appraisal lifetimes: owner default 43200 (12 h), at most 86400; Guardian default and maximum 900. Out of range fails startup. |
 | `MODERATION_CLIENT_IDS` | client_ids whose service CWTs may set, lift and read publishing suspensions (`PUT`/`DELETE`/`GET /admin/users/:id/publishing-suspension`). Empty ⇒ 403. See `docs/creator-publishing-entitlement.md`. |
+| `MODERATOR_ADMIN_CLIENT_IDS` | client_ids whose service CWTs may grant, remove and read the `moderator` role (`PUT`/`DELETE`/`GET /admin/users/:id/moderator`; #182). An operator action: the secret stays on the identity host, and an id also on `MODERATION_CLIENT_IDS` fails startup. Empty ⇒ 403. See `docs/moderator-role.md`. |
 | `OWNER_KAS_RELAY_CLIENT_IDS` | client_ids whose service CWTs may read owner-KAS routes and remove unregistered push tokens (`GET /owner-kas/routes/:id/relay`, `DELETE …/relay/push`; #148). Production: `owner-kas-relay`, the relay's (arkavo-rs) own client, never `arks-media`. Empty ⇒ 403 (startup warns). |
 | `ACTIVITY_OWNER_CLIENT_IDS` | client_ids whose service CWTs may ask for an account's activity-log pseudonym (`POST /activity/owner`; #172): the KASes. Empty ⇒ 403. Needs `PATREON_KMS_KEY_ID`, else 503. |
 | `PATREON_PUBLISHER_CAMPAIGN_ID`, `PATREON_PUBLISHER_TIER_IDS` | Arkavo's own Patreon campaign id and the comma-separated Patreon **tier IDs** (not titles) that grant the derived creator-publishing entitlement `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`. Both required; either unset/empty ⇒ never granted. State logged once at startup. |
@@ -94,6 +95,7 @@ contract changes only with the teams that build against it.
 | Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |
+| Moderator role | `moderator.rs`, `db/moderator.rs` | `entitlements.md` | `docs/moderator-role.md` |
 | Purpose-token core (owner-KAS, game, activity) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
 | Owner KAS token and routes | `owner_kas*.rs` | `owner-kas.md` | `docs/owner-kas-token.md`, `docs/owner-kas-routes.md` |
 | Activity-log pseudonyms and tokens | `activity.rs`, `activity_token.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
@@ -137,6 +139,10 @@ holds only what applies across modules.
   `https://arkavo.net/attr/log-reader/` are derived, never stored
   (`constants::is_derived_only`). Online play rides only in tokens that
   expire within an hour.
+- **The `moderator` role rides only person tokens that expire within an
+  hour** (passkey auth, its renewal, OIDC access and id tokens), read from
+  the `credentials` row at each mint. Never a registration, DeviceCheck or
+  agent token, and never granted except by `MODERATOR_ADMIN_CLIENT_IDS`.
 - **Identity only entitles; it holds no purchase policy.** The market
   entitlements (`…/market/value/request`, `…/market/value/pay`) let an
   agent ask or attempt. What may be bought, for how much and how often is

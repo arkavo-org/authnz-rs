@@ -630,3 +630,63 @@ async fn a_sign_in_token_says_whether_apple_is_linked() {
         .unwrap();
     assert_eq!(sign_in().await, Some(Value::Bool(true)));
 }
+
+/// #182: the token `POST /authenticate` answers with carries the moderator
+/// role while the account holds it, and not after its removal.
+#[tokio::test]
+async fn a_sign_in_carries_the_moderator_role_while_it_is_held() {
+    let Some(Registered {
+        ceremony: c,
+        mut auth,
+        user_id,
+        cred,
+        token,
+    }) = registered_account(&unique_name()).await
+    else {
+        return;
+    };
+    let grant = crate::db::ModeratorRecord {
+        reason: "test".into(),
+        granted_by: "client:moderator-admin".into(),
+        granted_at: chrono::Utc::now().timestamp(),
+        removed_by: None,
+        removed_at: None,
+        removal_reason: None,
+    };
+    c.store.grant_moderator(&user_id, &grant).await.unwrap();
+    // The registration token, minted before the grant, never had it.
+    assert_eq!(
+        verified_claims(&c, &token).custom.arkavo_roles,
+        Some(vec!["user".to_string()])
+    );
+    for (step, want) in [
+        ("granted", vec!["user", "moderator"]),
+        ("removed", vec!["user"]),
+    ] {
+        if step == "removed" {
+            c.store
+                .remove_moderator(
+                    &user_id,
+                    "client:moderator-admin",
+                    chrono::Utc::now().timestamp(),
+                    "test",
+                )
+                .await
+                .unwrap();
+        }
+        let options = start(&c, None).await;
+        let (status, body) = finish(
+            &c,
+            &answer_discoverable(&mut auth, options, &cred, Some(user_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let signed_in = reply["token"].as_str().unwrap();
+        assert_eq!(
+            verified_claims(&c, signed_in).custom.arkavo_roles.unwrap(),
+            want,
+            "{step}"
+        );
+    }
+}

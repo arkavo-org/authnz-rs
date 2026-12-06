@@ -555,6 +555,9 @@ pub async fn finish_register(
                 .await
             {
                 Ok(Some(record)) => {
+                    // No `with_moderator`: these claims go only into the
+                    // ~99-year registration token (#182), which also strips
+                    // the role in `stored_only`.
                     let user = crate::oidc::AuthenticatedUser::webauthn(
                         record.user_id,
                         record.entitlements,
@@ -1007,7 +1010,7 @@ async fn signed_in(
     record: crate::db::UserCredentials,
 ) -> Result<(StatusCode, Json<AuthResponse>), WebauthnError> {
     crate::webvh::refresh_handle_binding(app_state, &record.user_id, &record.handle).await;
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = crate::oidc::AuthenticatedUser::person(&record);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(app_state, patreon, &user).await;
     let location = app_state.lookup_location(peer);
     let mut claims = passkey_auth_claims(app_state, &record.user_id, record.apple_linked)
@@ -1854,7 +1857,9 @@ mod tests {
         let cnf = crate::cwt::cnf_from_ed25519(&[9u8; 32], b"kid");
         let user = crate::cwt::ArkavoUserClaims {
             account_id: user_id.to_string(),
-            roles: vec!["user".into()],
+            // A moderator adding a passkey: the ~99-year token never carries
+            // the role (#182).
+            roles: vec!["user".into(), crate::constants::ROLE_MODERATOR.into()],
             entitlements: vec!["https://arkavo.ai/attr/tdf/value/decrypt".into()],
             // A qualifying user adding a passkey reaches this mint with the
             // derived publishing entitlement and its own creator value
