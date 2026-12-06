@@ -576,6 +576,7 @@ async fn an_account_that_may_publish_gets_the_pass_and_no_other_entitlement() {
         bundle_id: "com.example.game".into(),
         app_apple_id: 4_242,
         products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
         environments: [Environment::Production].into(),
     });
     f.state.app_store = Arc::new(Some(cfg));

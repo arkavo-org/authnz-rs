@@ -144,6 +144,51 @@ paths:
   no listed values, `anyOf` (opentdf-platform#64). No viewer is granted
   another creator's value yet.
 
+## creator_access.rs: Creator subscriptions (#189)
+
+Contract: [docs/creator-access-purchase.md](docs/creator-access-purchase.md),
+built against by the viewer app (arkavo-ios ADR-0084) and the platform's
+lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
+
+- A viewer subscribes to **one** creator's catalog: an auto-renewable
+  subscription, **a group and product per creator** (owner decisions
+  2026-12-06). Identity records the subscription and states it; the
+  platform decides. Content is sealed to
+  `https://arkavo.net/attr/purchase/value/<creator>`
+  (`constants::PURCHASE_ATTRIBUTE`), which identity never emits, stores or
+  delegates (`is_never_stored`). A buyer never gets the creator's own value.
+- **The creator is the product id**, which Apple signs into every
+  transaction: `<APP_STORE_<TAG>_CREATOR_ACCESS_PRODUCT_PREFIX><creator
+  uuid>`, the uuid bare, lowercase and hyphenated, nothing else
+  (`AppStoreApp::creator_of`, `grant_for`). A prefix that is not product-id
+  characters, is over 64 bytes, starts a listed product of the app, or
+  clashes with another app's products or prefix leaves the app(s) out, as
+  a shared product id does. `appAccountToken` is the buyer's account id, as
+  for the membership. Identity holds no per-creator config.
+- **Recording is the membership's path, unchanged**: `decode_transaction`
+  (Apple's `expiresDate`), the `appstore#` link, `put_app_store_state`
+  into the buyer's `app_store` map, every notification type, grace,
+  refund and revocation. `Grant::CreatorAccess` has no FQN, and
+  `grant_of` returns it for a creator record, so `app_store_active` never
+  counts one toward publish or online play. The post answers
+  `{active, expires_at, environment, creator}` (grace included).
+- **The move rule's (b) applies in Production to creator subscriptions**:
+  a newer period whose `appAccountToken` names another live account moves
+  the subscription there (two Arkavo accounts on one Apple Account; a
+  resubscription keeps its `originalTransactionId`). Membership products
+  keep the Sandbox-only rule.
+- `GET /accounts/:buyer/purchases/:creator`: the `/entities` gate
+  (`ENTITY_CLIENT_IDS`/`ADMIN_CLIENT_IDS`), never rate-limited. 200
+  `{expires_at}` (latest end, grace included, over unrevoked records of
+  that creator) is the only yes; 404 the only no (lapsed, refunded, a
+  deleted buyer or creator, buyer = creator); 401 means re-mint the
+  service token. Strongly consistent, no cache at identity.
+- `GET /creator-access/purchases` (passkey CWT): per creator
+  `{creator, expires_at, active, creator_live}`, listed until
+  `CREATOR_ACCESS_LISTED_SECONDS` (90 d) after the access ended; all
+  refunded ⇒ left out. `creator_live: false` tells the app to have the
+  buyer cancel: Apple keeps billing a deleted creator's subscribers.
+
 ## moderator.rs: The moderator role (#182)
 
 - Identity is the one source of who moderates. A person token whose

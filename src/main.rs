@@ -73,6 +73,7 @@ mod apple_tokens_tests;
 #[cfg(test)]
 mod authentication_tests;
 mod authn;
+mod creator_access;
 mod db;
 mod device_check;
 mod edge;
@@ -1081,6 +1082,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // Entity lookup (service CWT required). Spec §2.4.
         .route("/entities/:id", get(entities::get_entity))
+        // Creator-subscription lookup for the platform (#189; service CWT,
+        // ENTITY_CLIENT_IDS / ADMIN_CLIENT_IDS). Never rate-limited: one
+        // service client speaks for every decision.
+        .route(
+            "/accounts/:buyer/purchases/:creator",
+            get(creator_access::purchase_lookup_handler),
+        )
+        // A viewer's own creator subscriptions (#189; passkey auth CWT).
+        .route(
+            "/creator-access/purchases",
+            get(creator_access::own_purchases_handler),
+        )
         // Encrypted ML-KEM-1024 TDF-CBOR subject-facts bundle lookup
         // (service CWT required, ENTITY_CLIENT_IDS / ADMIN_CLIENT_IDS).
         .route("/facts/:facts_id", get(facts::get_facts))

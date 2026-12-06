@@ -1053,6 +1053,7 @@ async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
         bundle_id: "com.example.game".into(),
         app_apple_id: 4_242,
         products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
         environments: [Environment::Production].into(),
     });
     f.state.app_store = Arc::new(Some(cfg));
