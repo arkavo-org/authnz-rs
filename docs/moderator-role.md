@@ -20,7 +20,8 @@ whole list or rely on its length: the list may gain other roles later.
 All of these are minted from the account row at that moment and last at
 most an hour:
 
-- the passkey auth CWT from `POST /authenticate` (`aud` `arkavo`);
+- the passkey auth CWT from `POST /authenticate` (`aud` contains `arkavo`;
+  with `OIDC_PLATFORM_AUDIENCE` set it also names the platform);
 - the renewed passkey CWT from `POST /session/refresh` (it carries
   `auth_time`, the original passkey assertion);
 - the passkey CWT re-minted by `POST /age-range`;
@@ -39,7 +40,7 @@ most an hour:
 
 The role alone doesn't make a token a person session. Each verifier
 chooses which person tokens its routes accept. arks, for example, takes
-only the passkey CWTs: `aud` exactly `arkavo`, no `arkavo_npe` and no
+only the passkey CWTs: `aud` contains `arkavo`, no `arkavo_npe` and no
 `scope`, which leaves out OIDC access tokens even though they carry the
 role.
 
