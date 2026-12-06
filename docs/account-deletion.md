@@ -71,7 +71,9 @@ credential (128 random bits), so keep it private.
   any moderation record, App Store subscription state, the list of
   market.arkavo.com purchases, and the secret behind the account's
   activity-log pseudonyms. Without that secret, the person's activity-log
-  entries can no longer be tied to the account.
+  entries can no longer be tied to the account. (A deployment that backs up
+  the account table keeps those backups at most 35 days and deletes such
+  accounts again after a restore: [activity pseudonyms](activity-pseudonyms.md).)
 - The handle `<username>.arkavo.social` is retired. It stops resolving, and
   it is never issued to anyone again.
 - **Identity refuses every token the account holds**, in every app,
@@ -81,9 +83,11 @@ credential (128 random bits), so keep it private.
   agent status the platform checks (`GET /agents/:did/status`) refuses any
   agent whose owner is deleted, so an agent token minted before the
   deletion stops working too.
-- No new token is issued for another service (game servers, owner-KAS
-  sharing, the activity log). One issued before the deletion works there
-  until it expires, within an hour.
+- No new token is issued for another service to check on its own: game,
+  owner-KAS, activity-log and DeviceCheck tokens. One issued before the
+  deletion works there until it expires, within an hour. A service that
+  accepts identity's sign-in tokens without asking identity must check the
+  account itself: `GET /entities/:id` answers 404 once it is deleted.
 - The age range and location the platform reads by reference
   (`GET /facts/:facts_id`) are no longer served. Their encrypted copies
   expire with the sign-in token that named them, within an hour.
@@ -124,8 +128,9 @@ credential (128 random bits), so keep it private.
   removed without a revocation. The app should tell the person they can
   remove it in their Apple Account settings.
 
-**Kept.** None of these holds a name, email address or other contact
-detail. Where one names the account, it is by its random account id.
+**Kept.** None of these holds the username, an email address or other
+contact detail, and the labels given to agents and Guardians are erased.
+Where one names the account, it is by its random account id.
 
 - A tombstone holding the account id, the deletion id, its status and
   timestamps. It is what makes the account's old tokens fail and what the
@@ -137,8 +142,8 @@ detail. Where one names the account, it is by its random account id.
 - Retired owner-KAS route records (route id, account id, times), so a route
   id never passes to another account.
 - Revoked agent delegations and Guardians: the public key, the account id,
-  the entitlements the agent held and the times. A revoked key must never
-  come back as a fresh identity.
+  the entitlements the agent held, its swarm id if it had one, and the
+  times. A revoked key must never come back as a fresh identity.
 - App Attest registration counters (keyed by device key, not by account),
   for abuse prevention.
 
