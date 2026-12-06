@@ -2946,6 +2946,7 @@ mod several_apps {
             bundle_id: GAME_BUNDLE.into(),
             app_apple_id: GAME_APPLE_ID,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production, Environment::Sandbox].into(),
         });
         cfg
@@ -2997,8 +2998,10 @@ mod several_apps {
 
     #[test]
     fn each_grant_names_its_own_entitlement() {
-        assert_eq!(Grant::Publish.fqn(), ENTITLEMENT_CREATOR_PUBLISH);
-        assert_eq!(Grant::OnlinePlay.fqn(), ENTITLEMENT_ONLINE_PLAY);
+        assert_eq!(Grant::Publish.fqn(), Some(ENTITLEMENT_CREATOR_PUBLISH));
+        assert_eq!(Grant::OnlinePlay.fqn(), Some(ENTITLEMENT_ONLINE_PLAY));
+        // Creator access grants no entitlement: the platform decides (#189).
+        assert_eq!(Grant::CreatorAccess.fqn(), None);
         assert_ne!(ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_ONLINE_PLAY);
     }
 
@@ -3411,6 +3414,7 @@ mod several_apps_routes {
             bundle_id: GAME_BUNDLE.into(),
             app_apple_id: GAME_APPLE_ID,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production, Environment::Sandbox].into(),
         });
         h.state.app_store = Arc::new(Some(cfg));
@@ -3501,5 +3505,686 @@ mod several_apps_routes {
             crate::publishing::derived_entitlements(&h.state, Some(id), None).await,
             vec![ENTITLEMENT_ONLINE_PLAY.to_string()]
         );
+    }
+}
+
+// --------- Creator subscriptions (#189) ---------
+
+/// A product per creator: its id is the app's prefix and the creator's id.
+mod creator_access_config {
+    use super::*;
+    use crate::app_store::AppStoreApp;
+    use crate::db::AppStoreRecord;
+    use std::collections::{HashMap, HashSet};
+    use uuid::Uuid;
+
+    const VIEWER: &str = "com.example.viewer";
+    const PREFIX: &str = "com.example.viewer.creator.";
+
+    fn viewer() -> AppStoreApp {
+        AppStoreApp {
+            bundle_id: VIEWER.into(),
+            app_apple_id: 77,
+            products: HashMap::new(),
+            creator_access_prefix: Some(PREFIX.into()),
+            environments: HashSet::from([Environment::Production, Environment::Sandbox]),
+        }
+    }
+
+    fn cfg(fx: &Fixture) -> AppStoreConfig {
+        let mut cfg = AppStoreConfig::for_tests(fx.root_der.clone());
+        cfg.apps.push(viewer());
+        cfg
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// One creator has one product id: the bare, lowercase, hyphenated id.
+    #[test]
+    fn only_the_canonical_id_names_a_creator() {
+        let app = viewer();
+        let creator = Uuid::new_v4();
+        let id = creator.hyphenated().to_string();
+        assert_eq!(app.creator_of(&format!("{PREFIX}{id}")), Some(creator));
+        for other in [
+            format!("{PREFIX}{}", id.to_uppercase()),
+            format!("{PREFIX}{}", creator.simple()),
+            format!("{PREFIX}{{{id}}}"),
+            format!("{PREFIX}urn:uuid:{id}"),
+            format!("{PREFIX}{id}.2"),
+            format!("com.example.other.{id}"),
+            PREFIX.to_string(),
+        ] {
+            assert_eq!(app.creator_of(&other), None, "{other}");
+            assert_eq!(app.grant_for(&other), None, "{other}");
+        }
+        assert_eq!(
+            app.grant_for(&format!("{PREFIX}{id}")),
+            Some(Grant::CreatorAccess)
+        );
+        // Without a prefix the app sells no creator.
+        let app = AppStoreApp {
+            creator_access_prefix: None,
+            ..viewer()
+        };
+        assert_eq!(app.creator_of(&format!("{PREFIX}{id}")), None);
+    }
+
+    /// A creator subscription is an auto-renewable one: Apple signs its end.
+    #[test]
+    fn a_creator_subscription_decodes_with_apple_s_expiry() {
+        let fx = fixture(Options::default());
+        let creator = Uuid::new_v4();
+        let product = format!("{PREFIX}{creator}");
+        let tx = decode_transaction(
+            &cfg(&fx),
+            &sign_jws(
+                &purchase(json!({ "bundleId": VIEWER, "productId": product })),
+                &fx,
+            ),
+        )
+        .unwrap();
+        assert_eq!(tx.grant, Grant::CreatorAccess);
+        assert!(tx.expires_at > Utc::now().timestamp());
+
+        let jws = sign_jws(
+            &purchase(json!({ "bundleId": VIEWER, "productId": product, "expiresDate": null })),
+            &fx,
+        );
+        assert_eq!(
+            decode_transaction(&cfg(&fx), &jws),
+            Err(AppStoreError::Malformed)
+        );
+        // Another spelling of the creator is not a product of the app.
+        let jws = sign_jws(
+            &purchase(json!({
+                "bundleId": VIEWER,
+                "productId": format!("{PREFIX}{}", creator.to_string().to_uppercase()),
+            })),
+            &fx,
+        );
+        assert_eq!(
+            decode_transaction(&cfg(&fx), &jws),
+            Err(AppStoreError::UnknownProduct)
+        );
+    }
+
+    /// A creator record never counts toward an entitlement.
+    #[test]
+    fn a_creator_record_grants_no_entitlement() {
+        let fx = fixture(Options::default());
+        let cfg = cfg(&fx);
+        let creator = Uuid::new_v4();
+        let record = AppStoreRecord {
+            original_transaction_id: "1".into(),
+            transaction_id: Some("1".into()),
+            product_id: format!("{PREFIX}{creator}"),
+            environment: Environment::Sandbox,
+            purchase_at: Some(1),
+            expires_at: i64::MAX,
+            grace_expires_at: None,
+            revoked_at: None,
+            last_signed_at: 1,
+        };
+        assert_eq!(cfg.grant_of(&record), Some(Grant::CreatorAccess));
+        assert_eq!(cfg.creator_of(&record), Some(creator));
+        let records = [record];
+        for grant in [Grant::Publish, Grant::OnlinePlay] {
+            assert!(!app_store_active(&cfg, grant, &records, 0));
+        }
+        assert!(app_store_active(&cfg, Grant::CreatorAccess, &records, 0));
+    }
+
+    #[test]
+    fn the_prefix_is_read_from_the_app_s_variables() {
+        let (cfg, skipped) = AppStoreConfig::parse_vars(&vars(&[
+            ("APP_STORE_VIEWER_BUNDLE_ID", VIEWER),
+            ("APP_STORE_VIEWER_APP_APPLE_ID", "77"),
+            ("APP_STORE_VIEWER_CREATOR_ACCESS_PRODUCT_PREFIX", PREFIX),
+        ]));
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.apps[0].creator_access_prefix.as_deref(), Some(PREFIX));
+        assert!(cfg.apps[0].products.is_empty());
+    }
+
+    #[test]
+    fn an_unusable_prefix_leaves_the_app_out() {
+        let long = "a".repeat(65);
+        for (prefix, products) in [
+            ("com.example viewer.", ""),
+            ("com.example/viewer.", ""),
+            (long.as_str(), ""),
+            // A listed product would also be a creator product.
+            ("com.example.viewer.", "com.example.viewer.membership"),
+        ] {
+            let (cfg, skipped) = AppStoreConfig::parse_vars(&vars(&[
+                ("APP_STORE_VIEWER_BUNDLE_ID", VIEWER),
+                ("APP_STORE_VIEWER_APP_APPLE_ID", "77"),
+                ("APP_STORE_VIEWER_CREATOR_ACCESS_PRODUCT_PREFIX", prefix),
+                ("APP_STORE_VIEWER_PUBLISH_PRODUCT_IDS", products),
+            ]));
+            assert!(cfg.is_none(), "{prefix}");
+            assert_eq!(skipped.len(), 1, "{prefix}: {skipped:?}");
+        }
+    }
+
+    /// Two apps whose creator products could share an id are both left out,
+    /// and a tagged app never takes the first app's products.
+    #[test]
+    fn prefixes_that_clash_leave_the_apps_out() {
+        let (cfg, skipped) = AppStoreConfig::parse_vars(&vars(&[
+            ("APP_STORE_BUNDLE_ID", "com.arkavo.ArkavoCreator"),
+            ("APP_STORE_APP_APPLE_ID", "1"),
+            (
+                "APP_STORE_PUBLISH_PRODUCT_IDS",
+                "com.arkavo.ArkavoCreator.membership.monthly",
+            ),
+            ("APP_STORE_A_BUNDLE_ID", "com.example.a"),
+            ("APP_STORE_A_APP_APPLE_ID", "2"),
+            (
+                "APP_STORE_A_CREATOR_ACCESS_PRODUCT_PREFIX",
+                "com.example.c.",
+            ),
+            ("APP_STORE_B_BUNDLE_ID", "com.example.b"),
+            ("APP_STORE_B_APP_APPLE_ID", "3"),
+            (
+                "APP_STORE_B_CREATOR_ACCESS_PRODUCT_PREFIX",
+                "com.example.c.x",
+            ),
+            ("APP_STORE_C_BUNDLE_ID", "com.example.c"),
+            ("APP_STORE_C_APP_APPLE_ID", "4"),
+            (
+                "APP_STORE_C_CREATOR_ACCESS_PRODUCT_PREFIX",
+                "com.arkavo.ArkavoCreator.",
+            ),
+        ]));
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.apps.len(), 1);
+        assert_eq!(cfg.apps[0].bundle_id, "com.arkavo.ArkavoCreator");
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+    }
+
+    /// Identity never stores or emits the purchase attribute: the platform
+    /// grants it.
+    #[test]
+    fn the_purchase_attribute_is_never_stored() {
+        let fqn = format!(
+            "{}value/{}",
+            crate::constants::PURCHASE_ATTRIBUTE,
+            Uuid::new_v4()
+        );
+        assert!(crate::constants::is_never_stored(&fqn));
+        assert!(crate::constants::is_never_stored(
+            &fqn.replace("arkavo.net", "Arkavo.Net")
+        ));
+        assert!(crate::entitlements::validate_fqns(std::slice::from_ref(&fqn)).is_err());
+        let claims = crate::cwt::ArkavoUserClaims {
+            account_id: Uuid::new_v4().to_string(),
+            roles: vec!["user".into()],
+            entitlements: vec![fqn.clone()],
+            derived_entitlements: vec![],
+            patreon: None,
+        };
+        assert!(!claims.effective_entitlements().contains(&fqn));
+    }
+}
+
+mod creator_access_routes {
+    use super::transactions_route::{Harness, INVALID_BODY, OTHER_ACCOUNT_BODY, json_body};
+    use super::*;
+    use crate::app_store::AppStoreApp;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Extension, Router};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const VIEWER: &str = "com.example.viewer";
+    const VIEWER_APPLE_ID: i64 = 7_777;
+    const PREFIX: &str = "com.example.viewer.creator.";
+    const PLATFORM: &str = "platform-test";
+    const DAY_MS: i64 = 86_400_000;
+
+    /// The harness with a viewer app selling creator subscriptions, the
+    /// creator-access routes, and `PLATFORM` on `ENTITY_CLIENT_IDS`. `None`
+    /// unless DynamoDB Local is configured.
+    fn harness() -> Option<Harness> {
+        let mut h = Harness::new()?;
+        let mut cfg = AppStoreConfig::for_tests(h.fx.root_der.clone());
+        cfg.apps.push(AppStoreApp {
+            bundle_id: VIEWER.into(),
+            app_apple_id: VIEWER_APPLE_ID,
+            products: HashMap::new(),
+            creator_access_prefix: Some(PREFIX.into()),
+            environments: HashSet::from([Environment::Production, Environment::Sandbox]),
+        });
+        h.state.app_store = Arc::new(Some(cfg));
+        h.state.entity_client_ids = Arc::new(vec![PLATFORM.to_string()]);
+        h.app = Router::new()
+            .route("/app-store/transactions", post(transactions_handler))
+            .route("/app-store/notifications", post(notifications_handler))
+            .route(
+                "/creator-access/purchases",
+                get(crate::creator_access::own_purchases_handler),
+            )
+            .route(
+                "/accounts/:buyer/purchases/:creator",
+                get(crate::creator_access::purchase_lookup_handler),
+            )
+            .layer(Extension(h.state.clone()));
+        Some(h)
+    }
+
+    fn service_token(h: &Harness, client: &str) -> String {
+        let claims =
+            crate::cwt::ArkavoClaims::auth(&h.state.issuer, &format!("client:{client}"), 1, None)
+                .with_arkavo_roles(vec!["service-account".into()]);
+        crate::cwt::encode_for_header(
+            &crate::cwt::mint(&claims, &h.state.cwt_signing_key, &h.state.cwt_kid).unwrap(),
+        )
+    }
+
+    async fn send(h: &Harness, req: Request<Body>) -> (StatusCode, String) {
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn lookup(h: &Harness, token: Option<&str>, buyer: &Uuid, creator: &Uuid) -> StatusCode {
+        lookup_raw(h, token, &buyer.to_string(), &creator.to_string())
+            .await
+            .0
+    }
+
+    async fn lookup_raw(
+        h: &Harness,
+        token: Option<&str>,
+        buyer: &str,
+        creator: &str,
+    ) -> (StatusCode, String) {
+        let mut req = Request::get(format!("/accounts/{buyer}/purchases/{creator}"));
+        if let Some(t) = token {
+            req = req.header("X-Auth-Token", t);
+        }
+        send(h, req.body(Body::empty()).unwrap()).await
+    }
+
+    async fn own(h: &Harness, buyer: &Uuid) -> Value {
+        let (status, body) = send(
+            h,
+            Request::get("/creator-access/purchases")
+                .header("X-Auth-Token", h.token(buyer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        json_body(&body)
+    }
+
+    fn new_tid() -> String {
+        (Uuid::new_v4().as_u128() % 10_000_000_000_000_000).to_string()
+    }
+
+    /// A first-period transaction of `buyer`'s subscription to `creator`,
+    /// bought a day ago and running a month.
+    fn subscription(buyer: &Uuid, creator: &Uuid) -> Value {
+        let tid = new_tid();
+        let bought = now_ms() - DAY_MS;
+        purchase(json!({
+            "bundleId": VIEWER,
+            "productId": format!("{PREFIX}{creator}"),
+            "transactionId": tid,
+            "originalTransactionId": tid,
+            "appAccountToken": buyer.to_string(),
+            "purchaseDate": bought,
+            "expiresDate": bought + 30 * DAY_MS,
+            "signedDate": now_ms() - 60_000,
+        }))
+    }
+
+    /// The next billing period of `tx`, signed at `signed_ms`.
+    fn renewed(tx: &Value, signed_ms: i64) -> Value {
+        let mut next = tx.clone();
+        let start = tx["expiresDate"].as_i64().unwrap();
+        next["transactionId"] = json!(new_tid());
+        next["purchaseDate"] = json!(start);
+        next["expiresDate"] = json!(start + 30 * DAY_MS);
+        next["signedDate"] = json!(signed_ms);
+        next
+    }
+
+    fn notice(h: &Harness, notification_type: &str, tx: &Value, renewal: Option<Value>) -> String {
+        let mut data = json!({
+            "bundleId": VIEWER,
+            "appAppleId": VIEWER_APPLE_ID,
+            "environment": tx["environment"],
+            "signedTransactionInfo": sign_jws(tx, &h.fx),
+        });
+        if let Some(renewal) = renewal {
+            data["signedRenewalInfo"] = json!(super::renewal(&h.fx, renewal));
+        }
+        notification(&h.fx, notification_type, data)
+    }
+
+    async fn notify(h: &Harness, signed_payload: &str) -> StatusCode {
+        send(
+            h,
+            Request::post("/app-store/notifications")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "signedPayload": signed_payload }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .0
+    }
+
+    async fn expires_at(h: &Harness, buyer: &Uuid, creator: &Uuid) -> Option<i64> {
+        let (status, body) = lookup_raw(
+            h,
+            Some(&service_token(h, PLATFORM)),
+            &buyer.to_string(),
+            &creator.to_string(),
+        )
+        .await;
+        match status {
+            StatusCode::OK => json_body(&body)["expires_at"].as_i64(),
+            StatusCode::NOT_FOUND => None,
+            other => panic!("lookup answered {other}: {body}"),
+        }
+    }
+
+    /// Covers: the post, the platform's lookup and the buyer's own read.
+    #[tokio::test]
+    async fn a_subscription_gives_access_to_its_creator() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator, other) = (h.user().await, h.user().await, h.user().await);
+        let tx = subscription(&buyer, &creator);
+        let ends = tx["expiresDate"].as_i64().unwrap() / 1000;
+
+        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            json_body(&body),
+            json!({
+                "active": true,
+                "expires_at": ends,
+                "environment": "Sandbox",
+                "creator": creator.to_string(),
+            })
+        );
+
+        assert_eq!(expires_at(&h, &buyer, &creator).await, Some(ends));
+        // Not another creator, and not the other way round.
+        assert_eq!(expires_at(&h, &buyer, &other).await, None);
+        assert_eq!(expires_at(&h, &creator, &buyer).await, None);
+
+        assert_eq!(
+            own(&h, &buyer).await,
+            json!({ "purchases": [{
+                "creator": creator.to_string(),
+                "expires_at": ends,
+                "active": true,
+                "creator_live": true,
+            }]})
+        );
+        assert_eq!(own(&h, &creator).await, json!({ "purchases": [] }));
+
+        // It grants the buyer no entitlement.
+        let state = h.store.get_publishing_state(&buyer).await.unwrap().unwrap();
+        let cfg = h.state.app_store.as_ref().as_ref().unwrap();
+        let now = Utc::now().timestamp();
+        assert!(!app_store_active(
+            cfg,
+            Grant::Publish,
+            &state.app_store,
+            now
+        ));
+        assert!(!app_store_active(
+            cfg,
+            Grant::OnlinePlay,
+            &state.app_store,
+            now
+        ));
+    }
+
+    /// Renewal, grace, lapse and refund all arrive through Apple's
+    /// notifications, as for the membership.
+    #[tokio::test]
+    async fn the_access_follows_apple_s_notifications() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let first = subscription(&buyer, &creator);
+
+        // A notification alone records the subscription.
+        assert_eq!(
+            notify(&h, &notice(&h, "SUBSCRIBED", &first, None)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            expires_at(&h, &buyer, &creator).await,
+            Some(first["expiresDate"].as_i64().unwrap() / 1000)
+        );
+
+        // A renewal extends it.
+        let second = renewed(&first, now_ms() - 30_000);
+        assert_eq!(
+            notify(&h, &notice(&h, "DID_RENEW", &second, None)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            expires_at(&h, &buyer, &creator).await,
+            Some(second["expiresDate"].as_i64().unwrap() / 1000)
+        );
+
+        // A refund takes it away, and the own read leaves the creator out.
+        let mut refunded = second.clone();
+        refunded["signedDate"] = json!(now_ms() - 20_000);
+        refunded["revocationDate"] = json!(now_ms() - 20_000);
+        assert_eq!(
+            notify(&h, &notice(&h, "REFUND", &refunded, None)).await,
+            StatusCode::OK
+        );
+        assert_eq!(expires_at(&h, &buyer, &creator).await, None);
+        assert_eq!(own(&h, &buyer).await, json!({ "purchases": [] }));
+
+        // A lapsed period in billing-retry grace still gives access until
+        // the grace ends.
+        let (buyer2, creator2) = (h.user().await, h.user().await);
+        let mut lapsed = subscription(&buyer2, &creator2);
+        lapsed["purchaseDate"] = json!(now_ms() - 31 * DAY_MS);
+        lapsed["expiresDate"] = json!(now_ms() - DAY_MS);
+        let grace_ms = now_ms() + 6 * DAY_MS;
+        assert_eq!(
+            notify(
+                &h,
+                &notice(
+                    &h,
+                    "DID_FAIL_TO_RENEW",
+                    &lapsed,
+                    Some(json!({
+                        "originalTransactionId": lapsed["originalTransactionId"],
+                        "gracePeriodExpiresDate": grace_ms,
+                    })),
+                ),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            expires_at(&h, &buyer2, &creator2).await,
+            Some(grace_ms / 1000)
+        );
+        // Renewal info without a grace ends it: the creator stays listed,
+        // lapsed.
+        let mut expired = lapsed.clone();
+        expired["signedDate"] = json!(now_ms());
+        assert_eq!(
+            notify(
+                &h,
+                &notice(
+                    &h,
+                    "EXPIRED",
+                    &expired,
+                    Some(json!({ "originalTransactionId": lapsed["originalTransactionId"] })),
+                ),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(expires_at(&h, &buyer2, &creator2).await, None);
+        assert_eq!(
+            own(&h, &buyer2).await,
+            json!({ "purchases": [{
+                "creator": creator2.to_string(),
+                "expires_at": lapsed["expiresDate"].as_i64().unwrap() / 1000,
+                "active": false,
+                "creator_live": true,
+            }]})
+        );
+    }
+
+    /// Two Arkavo accounts on one Apple Account: the subscription follows the
+    /// account the newest period names, once the old one's has lapsed.
+    #[tokio::test]
+    async fn a_resubscription_moves_to_the_account_it_names() {
+        let Some(h) = harness() else { return };
+        let (first, second, creator) = (h.user().await, h.user().await, h.user().await);
+        let mut old = subscription(&first, &creator);
+        old["environment"] = json!("Production");
+        old["purchaseDate"] = json!(now_ms() - 60 * DAY_MS);
+        old["expiresDate"] = json!(now_ms() - 30 * DAY_MS);
+        old["signedDate"] = json!(now_ms() - 30 * DAY_MS);
+        let (status, body) = h.post(&h.token(&first), &sign_jws(&old, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_body(&body)["active"], false);
+
+        // The second account can't claim the first one's period.
+        let (status, body) = h.post(&h.token(&second), &sign_jws(&old, &h.fx)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::FORBIDDEN, OTHER_ACCOUNT_BODY)
+        );
+
+        // Its own resubscription, on the same subscription, is its own.
+        let mut again = old.clone();
+        again["transactionId"] = json!(new_tid());
+        again["appAccountToken"] = json!(second.to_string());
+        again["purchaseDate"] = json!(now_ms() - DAY_MS);
+        again["expiresDate"] = json!(now_ms() + 29 * DAY_MS);
+        again["signedDate"] = json!(now_ms() - 60_000);
+        let (status, body) = h.post(&h.token(&second), &sign_jws(&again, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_body(&body)["active"], true);
+        assert!(expires_at(&h, &second, &creator).await.is_some());
+        assert_eq!(expires_at(&h, &first, &creator).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_product_that_names_no_creator_is_refused() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let mut tx = subscription(&buyer, &creator);
+        tx["productId"] = json!(format!("{PREFIX}{}", creator.to_string().to_uppercase()));
+        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, INVALID_BODY)
+        );
+    }
+
+    /// 200 is the only yes and 404 the only no; 401 and 403 are the
+    /// caller's credentials, 400 a malformed id.
+    #[tokio::test]
+    async fn the_lookup_answers_only_its_clients() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let (status, body) = h
+            .post(
+                &h.token(&buyer),
+                &sign_jws(&subscription(&buyer, &creator), &h.fx),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        assert_eq!(
+            lookup(&h, None, &buyer, &creator).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            lookup(&h, Some(&h.token(&buyer)), &buyer, &creator).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            lookup(
+                &h,
+                Some(&service_token(&h, "someone-else")),
+                &buyer,
+                &creator
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        let platform = service_token(&h, PLATFORM);
+        assert_eq!(
+            lookup_raw(&h, Some(&platform), "nope", &creator.to_string())
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            lookup(&h, Some(&platform), &buyer, &creator).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            lookup(&h, Some(&platform), &buyer, &buyer).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A deleted creator's subscribers get nothing (and the own read says
+    /// why), and a deleted buyer holds nothing.
+    #[tokio::test]
+    async fn deletion_ends_the_access() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let tx = subscription(&buyer, &creator);
+        h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        assert!(expires_at(&h, &buyer, &creator).await.is_some());
+
+        h.store
+            .tombstone_account(&creator, &format!("{creator}.test"), None, 1_700_000_000)
+            .await
+            .unwrap();
+        assert_eq!(expires_at(&h, &buyer, &creator).await, None);
+        let listed = own(&h, &buyer).await;
+        assert_eq!(listed["purchases"][0]["creator_live"], false);
+        assert_eq!(listed["purchases"][0]["active"], true);
+
+        let (buyer2, creator2) = (h.user().await, h.user().await);
+        h.post(
+            &h.token(&buyer2),
+            &sign_jws(&subscription(&buyer2, &creator2), &h.fx),
+        )
+        .await;
+        h.store
+            .tombstone_account(&buyer2, &format!("{buyer2}.test"), None, 1_700_000_000)
+            .await
+            .unwrap();
+        assert_eq!(expires_at(&h, &buyer2, &creator2).await, None);
     }
 }

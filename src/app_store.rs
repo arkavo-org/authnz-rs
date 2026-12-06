@@ -257,14 +257,22 @@ pub enum Grant {
     Publish,
     /// Play over the operator's network ([`ENTITLEMENT_ONLINE_PLAY`]).
     OnlinePlay,
+    /// A subscription to one creator's catalog (#189), bought in a viewer
+    /// app: a product per creator, whose id names the creator
+    /// ([`AppStoreApp::creator_of`]). It grants no entitlement: identity
+    /// records the subscription and answers the platform's lookup
+    /// (`crate::creator_access`), and the platform decides.
+    CreatorAccess,
 }
 
 impl Grant {
-    /// The entitlement's attribute FQN.
-    pub fn fqn(self) -> &'static str {
+    /// The entitlement's attribute FQN. `None` for creator access, which no
+    /// token ever carries.
+    pub fn fqn(self) -> Option<&'static str> {
         match self {
-            Self::Publish => ENTITLEMENT_CREATOR_PUBLISH,
-            Self::OnlinePlay => ENTITLEMENT_ONLINE_PLAY,
+            Self::Publish => Some(ENTITLEMENT_CREATOR_PUBLISH),
+            Self::OnlinePlay => Some(ENTITLEMENT_ONLINE_PLAY),
+            Self::CreatorAccess => None,
         }
     }
 }
@@ -276,6 +284,9 @@ pub struct AppStoreApp {
     pub app_apple_id: i64,
     /// Each configured product and the one entitlement it grants.
     pub products: HashMap<String, Grant>,
+    /// The product id prefix of the app's creator subscriptions (#189): a
+    /// product `<prefix><creator uuid>` is a subscription to that creator.
+    pub creator_access_prefix: Option<String>,
     pub environments: HashSet<Environment>,
 }
 
@@ -314,6 +325,7 @@ impl AppStoreApp {
         app_apple_id: Option<&str>,
         publish_products: Option<&str>,
         online_play_products: Option<&str>,
+        creator_access_prefix: Option<&str>,
         environments: Option<&str>,
     ) -> Result<Option<Self>, &'static str> {
         let (Some(bundle_id), Some(app_apple_id)) = (present(bundle_id), present(app_apple_id))
@@ -331,7 +343,26 @@ impl AppStoreApp {
                 }
             }
         }
-        if products.is_empty() {
+        let creator_access_prefix = match present(creator_access_prefix) {
+            None => None,
+            Some(prefix) => {
+                if prefix.len() > MAX_CREATOR_ACCESS_PREFIX_BYTES
+                    || !prefix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(
+                        "the creator-access product prefix is not a product id start \
+                                (letters, digits, '.', '_', '-'; at most 64)",
+                    );
+                }
+                if products.keys().any(|p| p.starts_with(prefix)) {
+                    return Err("a product id starts with the creator-access product prefix");
+                }
+                Some(prefix.to_string())
+            }
+        };
+        if products.is_empty() && creator_access_prefix.is_none() {
             return Ok(None);
         }
         let app_apple_id: i64 = app_apple_id
@@ -349,9 +380,46 @@ impl AppStoreApp {
             bundle_id: bundle_id.to_string(),
             app_apple_id,
             products,
+            creator_access_prefix,
             environments,
         }))
     }
+
+    /// The entitlement `product_id` grants in this app: a listed product's,
+    /// or creator access for a creator product.
+    pub(crate) fn grant_for(&self, product_id: &str) -> Option<Grant> {
+        match self.products.get(product_id) {
+            Some(grant) => Some(*grant),
+            None => self.creator_of(product_id).map(|_| Grant::CreatorAccess),
+        }
+    }
+
+    /// The creator a creator product is a subscription to: the product id is
+    /// the app's prefix followed by the creator's account id, bare,
+    /// lowercase and hyphenated. Any other spelling of the id is not a
+    /// creator product, so one creator has one product id.
+    pub(crate) fn creator_of(&self, product_id: &str) -> Option<Uuid> {
+        let rest = product_id.strip_prefix(self.creator_access_prefix.as_deref()?)?;
+        let creator = Uuid::parse_str(rest).ok()?;
+        (creator.hyphenated().to_string() == rest).then_some(creator)
+    }
+}
+
+/// The longest creator-access prefix: Apple's product ids are at most 100
+/// characters, and the creator's id takes 36.
+const MAX_CREATOR_ACCESS_PREFIX_BYTES: usize = 64;
+
+/// Whether a product id of `b` could be one of `a`'s creator products: `a`'s
+/// prefix starts one of `b`'s products or `b`'s prefix, or `b`'s prefix
+/// starts `a`'s.
+fn prefixes_clash(a: &AppStoreApp, b: &AppStoreApp) -> bool {
+    let Some(prefix) = a.creator_access_prefix.as_deref() else {
+        return false;
+    };
+    b.products.keys().any(|p| p.starts_with(prefix))
+        || b.creator_access_prefix
+            .as_deref()
+            .is_some_and(|other| other.starts_with(prefix) || prefix.starts_with(other))
 }
 
 /// The variable `suffix` of the app tagged `tag` (`None`: the first app).
@@ -373,7 +441,14 @@ impl AppStoreConfig {
         product_ids: Option<&str>,
         environments: Option<&str>,
     ) -> Result<Option<Self>, &'static str> {
-        let app = AppStoreApp::parse(bundle_id, app_apple_id, product_ids, None, environments)?;
+        let app = AppStoreApp::parse(
+            bundle_id,
+            app_apple_id,
+            product_ids,
+            None,
+            None,
+            environments,
+        )?;
         Ok(app.map(|app| Self {
             apps: vec![app],
             root_der: None,
@@ -409,6 +484,7 @@ impl AppStoreConfig {
                 get("APP_APPLE_ID"),
                 get("PUBLISH_PRODUCT_IDS"),
                 get("ONLINE_PLAY_PRODUCT_IDS"),
+                get("CREATOR_ACCESS_PRODUCT_PREFIX"),
                 get("ENVIRONMENTS"),
             ) {
                 Ok(Some(app)) => Some(app),
@@ -441,6 +517,8 @@ impl AppStoreConfig {
                 Some("bundle id")
             } else if a.products.keys().any(|p| b.products.contains_key(p)) {
                 Some("product id")
+            } else if prefixes_clash(a, b) || prefixes_clash(b, a) {
+                Some("creator-access product prefix")
             } else {
                 None
             }
@@ -489,11 +567,13 @@ impl AppStoreConfig {
                     let count = |grant| app.products.values().filter(|g| **g == grant).count();
                     info!(
                         "App Store purchases ENABLED: bundle_id={} app_apple_id={} \
-                         publish_products={} online_play_products={} environments={}",
+                         publish_products={} online_play_products={} \
+                         creator_access_prefix={} environments={}",
                         app.bundle_id,
                         app.app_apple_id,
                         count(Grant::Publish),
                         count(Grant::OnlinePlay),
+                        app.creator_access_prefix.as_deref().unwrap_or("none"),
                         app.environments.len()
                     );
                 }
@@ -519,6 +599,7 @@ impl AppStoreConfig {
                     "com.arkavo.ArkavoCreator.membership.monthly".to_string(),
                     Grant::Publish,
                 )]),
+                creator_access_prefix: None,
                 environments: HashSet::from([Environment::Production, Environment::Sandbox]),
             }],
             root_der: Some(root_der),
@@ -538,10 +619,21 @@ impl AppStoreConfig {
     /// environment. A product id belongs to one app.
     pub(crate) fn grant_of(&self, record: &AppStoreRecord) -> Option<Grant> {
         self.apps.iter().find_map(|app| {
-            let grant = app.products.get(&record.product_id)?;
+            let grant = app.grant_for(&record.product_id)?;
             app.environments
                 .contains(&record.environment)
-                .then_some(*grant)
+                .then_some(grant)
+        })
+    }
+
+    /// The creator a stored record subscribes to, while its app still has
+    /// the creator-access prefix and accepts the record's environment.
+    pub(crate) fn creator_of(&self, record: &AppStoreRecord) -> Option<Uuid> {
+        self.apps.iter().find_map(|app| {
+            let creator = app.creator_of(&record.product_id)?;
+            app.environments
+                .contains(&record.environment)
+                .then_some(creator)
         })
     }
 
@@ -672,9 +764,8 @@ pub(crate) fn decode_transaction(
     let app = cfg.app(string_field(&payload, "bundleId")?)?;
     let environment = accepted_environment(app, string_field(&payload, "environment")?)?;
     let product_id = string_field(&payload, "productId")?;
-    let grant = *app
-        .products
-        .get(product_id)
+    let grant = app
+        .grant_for(product_id)
         .ok_or(AppStoreError::UnknownProduct)?;
     if payload.get("inAppOwnershipType").and_then(Value::as_str) != Some("PURCHASED") {
         return Err(AppStoreError::NotPurchased);
@@ -802,7 +893,7 @@ pub(crate) fn decode_notification(
     // `data` decided which app's Apple ID was checked, so the nested
     // transaction must be that app's.
     if let Some(tx) = &transaction
-        && !app.products.contains_key(&tx.product_id)
+        && app.grant_for(&tx.product_id).is_none()
     {
         return Err(AppStoreError::WrongApp);
     }
@@ -872,8 +963,9 @@ enum Binding {
     Elsewhere(Uuid),
 }
 
-/// Whether a Sandbox transaction `tx` is fresh enough to move a live
-/// owner's subscription link to `to`. Refuses cross-environment moves,
+/// Whether a transaction `tx` that may move (Sandbox, or a creator
+/// subscription) is fresh enough to move a live owner's subscription link to
+/// `to`. Refuses cross-environment moves,
 /// earlier billing periods, older `signedDate` snapshots, or replays of the
 /// same billing period at or before the stored `last_signed_at`.
 fn sandbox_tx_may_move_from(stored: &AppStoreRecord, tx: &VerifiedTransaction) -> bool {
@@ -907,10 +999,13 @@ fn sandbox_tx_may_move_from(stored: &AppStoreRecord, tx: &VerifiedTransaction) -
 /// when the move rule allows it, which is when either holds:
 ///
 /// - (a) the owner is not live (deleted, not yet swept, or unknown);
-/// - (b) the transaction is Sandbox and its `appAccountToken` names `to`, and
-///   the live owner has a stored Sandbox record that `tx` supersedes.
-///   App Review reuses Sandbox Apple IDs with fresh accounts, and a
-///   resubscription keeps its `originalTransactionId`.
+/// - (b) the transaction is Sandbox or a creator subscription, its
+///   `appAccountToken` names `to`, and the live owner has a stored record
+///   of the same environment that `tx` supersedes. App Review reuses
+///   Sandbox Apple IDs with fresh accounts, and a resubscription keeps its
+///   `originalTransactionId`: so a second Arkavo account on the same Apple
+///   Account that subscribes to a creator after the first one's lapsed
+///   gets the subscription it paid for (#189).
 ///
 /// A Production subscription of another live account stays where it is. The
 /// move is conditional on the owner read, so a race with another bind, move
@@ -922,8 +1017,8 @@ async fn bind_or_move(
     to: &Uuid,
 ) -> Result<Binding, DynamoDBError> {
     let otid = &tx.original_transaction_id;
-    let sandbox_for_to =
-        tx.environment == Environment::Sandbox && tx.app_account_token == Some(*to);
+    let token_moves = (tx.environment == Environment::Sandbox || tx.grant == Grant::CreatorAccess)
+        && tx.app_account_token == Some(*to);
     for _ in 0..3 {
         match store.bind_app_store_link(otid, to).await? {
             LinkOutcome::Bound => return Ok(Binding::Bound),
@@ -937,11 +1032,11 @@ async fn bind_or_move(
         if owner == *to {
             continue;
         }
-        if sandbox_for_to {
+        if token_moves {
             // Check whether the current owner is live: if live, only move when
-            // it holds a stored Sandbox record that `tx` supersedes (so an old
-            // Sandbox JWS cannot hijack a subscription while the new live owner
-            // is still finishing its write or holds a fresher record).
+            // it holds a stored record that `tx` supersedes (so an old JWS
+            // cannot hijack a subscription while the new live owner is still
+            // finishing its write or holds a fresher record).
             if let Some(state) = store.get_publishing_state(&owner).await? {
                 match state
                     .app_store
@@ -1139,16 +1234,31 @@ async fn post_transaction(
         error!("app store transaction: stored record unreadable after write");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let active = app_store_active(
+        cfg,
+        tx.grant,
+        std::slice::from_ref(&stored),
+        chrono::Utc::now().timestamp(),
+    );
+    // A creator subscription grants no entitlement: it names its creator.
+    let Some(entitlement) = tx.grant.fqn() else {
+        let Some(creator) = cfg.creator_of(&stored) else {
+            error!("app store transaction: stored creator record names no creator");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        return Json(crate::creator_access::SubscriptionResponse {
+            active,
+            expires_at: crate::creator_access::ends_at(&stored),
+            environment: stored.environment,
+            creator,
+        })
+        .into_response();
+    };
     Json(TransactionResponse {
-        active: app_store_active(
-            cfg,
-            tx.grant,
-            std::slice::from_ref(&stored),
-            chrono::Utc::now().timestamp(),
-        ),
+        active,
         expires_at: stored.expires_at,
         environment: stored.environment,
-        entitlement: tx.grant.fqn(),
+        entitlement,
         token_can_publish: caller.token_can_publish,
     })
     .into_response()

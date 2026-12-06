@@ -478,6 +478,19 @@ pub const ACTIVITY_TOKEN_MINTS_PER_MINUTE: u32 = 30;
 /// how long one can still be written after the account is deleted.
 pub const ACTIVITY_OWNER_CACHE_SECONDS: i64 = 3600;
 
+/// The purchase attribute (#189): `<this>value/<creator account id>`. Content
+/// a creator sells is sealed to it, and the OpenTDF platform grants it to a
+/// buyer after asking identity whether the buyer holds an unexpired purchase
+/// of that creator (`GET /accounts/:buyer/purchases/:creator`). Identity
+/// states the purchase and never emits, stores or delegates this attribute:
+/// the platform decides.
+pub const PURCHASE_ATTRIBUTE: &str = "https://arkavo.net/attr/purchase/";
+
+/// How long the buyer's own read (`GET /creator-access/purchases`, #189)
+/// keeps listing a creator whose subscription lapsed, so the app can offer to
+/// renew it.
+pub const CREATOR_ACCESS_LISTED_SECONDS: i64 = 90 * 86_400;
+
 /// The market attribute: `<this>value/<what an agent may do at the market>`.
 /// Reserved: no value of it is ever stored on an account.
 pub const MARKET_ATTRIBUTE: &str = "https://arkavo.net/attr/market/";
@@ -570,10 +583,11 @@ fn fqn_starts_with(fqn: &str, prefix: &str) -> bool {
 }
 
 /// Whether `fqn` is a value of an attribute no account may store although
-/// it is not derived at mint ([`MARKET_ATTRIBUTE`]). ASCII case-insensitive
-/// and URL-normalization-aware, like [`is_derived_only`].
+/// it is not derived at mint ([`MARKET_ATTRIBUTE`], [`PURCHASE_ATTRIBUTE`]).
+/// ASCII case-insensitive and URL-normalization-aware, like
+/// [`is_derived_only`].
 pub fn is_never_stored(fqn: &str) -> bool {
-    fqn_starts_with(fqn, MARKET_ATTRIBUTE)
+    fqn_starts_with(fqn, MARKET_ATTRIBUTE) || fqn_starts_with(fqn, PURCHASE_ATTRIBUTE)
 }
 
 /// Whether `fqn` may only be derived at mint, never stored or delegated.

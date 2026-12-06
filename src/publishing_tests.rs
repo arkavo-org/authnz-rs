@@ -1058,6 +1058,7 @@ mod online_play_source {
             bundle_id: "com.example.game".into(),
             app_apple_id: 4_242,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production, Environment::Sandbox].into(),
         });
         cfg
@@ -1312,6 +1313,7 @@ mod paths {
             bundle_id: "com.example.game".into(),
             app_apple_id: 4_242,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production].into(),
         });
         app_state.app_store = Arc::new(Some(cfg));

@@ -43,7 +43,11 @@ paths:
   (Apple's `signedDate`) per otid, never by JWS bytes (an ECDSA signature is
   malleable); the JWS is not stored. Read with the suspension in one
   `consistent_read(true)` `GetItem` (`get_publishing_state`). The entitlement
-  derived from it is never stored.
+  derived from it is never stored. It also holds the account's creator
+  subscriptions as a buyer (#189): records whose `product_id` is a creator
+  product (`<prefix><creator uuid>`), never counted toward an entitlement,
+  and never pruned (one per subscription; a viewer's row grows by about
+  200 bytes per creator ever subscribed).
 - **market_links** (String Set, optional; #141): the checkout session ids of
   the account's market.arkavo.com purchases (`cs_live_…` / `cs_test_…`),
   the account's side of the `market#` links below (`identity_links` has no
