@@ -602,6 +602,15 @@ pub const PATREON_CAMPAIGNS_SCOPE: &str = "campaigns";
 /// `reason` and `reportId`. `reportId` is also restricted to
 /// `[A-Za-z0-9._:-]` because it is written into audit log lines.
 pub const SUSPENSION_REASON_MAX_LEN: usize = 1024;
+
+/// The role every person token carries in `arkavo_roles`, first.
+pub const ROLE_USER: &str = "user";
+/// The moderator role (#182), after [`ROLE_USER`] on a person token whose
+/// account holds it. Only short-lived person tokens carry it; see
+/// `docs/moderator-role.md`.
+pub const ROLE_MODERATOR: &str = "moderator";
+/// Bound on the operator's reason for a moderator grant or removal.
+pub const MODERATOR_REASON_MAX_LEN: usize = 1024;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

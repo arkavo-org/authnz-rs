@@ -394,7 +394,7 @@ pub async fn refresh_session(
         return Err(end(&app_state, &session, Ended::AccountDeleted).await?);
     };
 
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = crate::oidc::AuthenticatedUser::person(&record);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
     let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
     mint_and_rotate(

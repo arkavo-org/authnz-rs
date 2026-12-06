@@ -87,6 +87,7 @@ mod identity;
 mod listeners;
 mod market;
 mod mint;
+mod moderator;
 mod oidc;
 mod owner_kas;
 mod owner_kas_routes;
@@ -455,6 +456,11 @@ pub struct AppState {
     /// suspensions at `/admin/users/:id/publishing-suspension`
     /// (`MODERATION_CLIENT_IDS`). Empty ⇒ 403.
     pub moderation_client_ids: Arc<Vec<String>>,
+    /// client_ids whose service CWTs may grant, remove and read the
+    /// `moderator` role at `/admin/users/:id/moderator`
+    /// (`MODERATOR_ADMIN_CLIENT_IDS`, #182). Never one of
+    /// `moderation_client_ids` (startup fails). Empty ⇒ 403.
+    pub moderator_admin_client_ids: Arc<Vec<String>>,
     /// Arkavo's Patreon campaign + qualifying tier IDs for the derived
     /// creator-publishing entitlement (`PATREON_PUBLISHER_CAMPAIGN_ID`,
     /// `PATREON_PUBLISHER_TIER_IDS`). `None` ⇒ never granted.
@@ -748,6 +754,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "MODERATION_CLIENT_IDS is empty: /admin/users/:id/publishing-suspension will 403"
         );
     }
+    let moderator_admin_client_ids = moderator::admin_client_ids(
+        env::var("MODERATOR_ADMIN_CLIENT_IDS").ok(),
+        &moderation_client_ids,
+    )?;
     let publisher = publishing::PublisherConfig::from_env();
     let app_store = app_store::AppStoreConfig::from_env();
     // The claims' audience is this identity's issuer.
@@ -820,6 +830,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_delegate_client_ids: Arc::new(agent_delegate_client_ids),
         agent_status_client_ids: Arc::new(agent_status_client_ids),
         moderation_client_ids: Arc::new(moderation_client_ids),
+        moderator_admin_client_ids: Arc::new(moderator_admin_client_ids),
         publisher: Arc::new(publisher),
         app_store: Arc::new(app_store),
         market: Arc::new(market),
@@ -972,6 +983,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(publishing::get_publishing_suspension)
                 .put(publishing::put_publishing_suspension)
                 .delete(publishing::delete_publishing_suspension),
+        )
+        // Admin: the moderator role (#182). Service CWT on
+        // MODERATOR_ADMIN_CLIENT_IDS, an operator's client only.
+        .route(
+            "/admin/users/:id/moderator",
+            get(moderator::get_moderator)
+                .put(moderator::put_moderator)
+                .delete(moderator::delete_moderator),
         )
         // App Store Creator Membership: bind a purchased subscription to the
         // caller and report its state. Auth CWT required.
@@ -2531,6 +2550,7 @@ pub(crate) mod test_helpers {
             agent_delegate_client_ids: Arc::new(vec!["arkavo-edge".into()]),
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
+            moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
             publisher: Arc::new(None),
             app_store: Arc::new(None),
             market: Arc::new(None),

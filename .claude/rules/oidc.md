@@ -16,7 +16,9 @@ paths:
   `aud` names a registered OIDC client (#146); any other identity CWT is 401
 - Issues OpenTDF-compatible claims: `iss`, `sub` (always `arkavo:UUID`),
   `aud`, `idp` (`webauthn` for every user token), `arkavo_account_id`,
-  `arkavo_roles`, `arkavo_entitlements`
+  `arkavo_roles` (`user`, then `moderator` while the account holds it,
+  re-read from the row at the code exchange and every refresh; #182),
+  `arkavo_entitlements`
 - Authorization codes and refresh tokens use Redis (`GETDEL` single-use) when
   connected, failing closed on Redis write/read errors rather than splitting
   across Redis and local memory; local memory fallback is used only when Redis

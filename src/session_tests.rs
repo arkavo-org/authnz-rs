@@ -743,3 +743,65 @@ async fn a_renewed_token_says_whether_apple_is_linked_now() {
         credential = renewed["credential"].as_str().unwrap().to_string();
     }
 }
+
+/// #182: a renewal re-reads the account, so the moderator role appears on
+/// the next renewed token after a grant and is gone from the next one after
+/// a removal: a removal lasts at most one token lifetime.
+#[tokio::test]
+async fn a_renewed_token_carries_the_moderator_role_while_it_is_held() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let h = harness(&r);
+    let device = Device::new();
+    let sign_in = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 10);
+    let (st, opened) = h.open(&sign_in, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let mut credential = opened["credential"].as_str().unwrap().to_string();
+
+    let store = &r.ceremony.store;
+    let grant = crate::db::ModeratorRecord {
+        reason: "test".into(),
+        granted_by: "client:moderator-admin".into(),
+        granted_at: Utc::now().timestamp(),
+        removed_by: None,
+        removed_at: None,
+        removal_reason: None,
+    };
+    for (step, want) in [
+        ("never granted", vec!["user"]),
+        ("granted", vec!["user", "moderator"]),
+        ("removed", vec!["user"]),
+    ] {
+        match step {
+            "granted" => {
+                store.grant_moderator(&r.user_id, &grant).await.unwrap();
+            }
+            "removed" => {
+                store
+                    .remove_moderator(
+                        &r.user_id,
+                        "client:moderator-admin",
+                        Utc::now().timestamp(),
+                        "test",
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let (st, renewed) = h.refresh(&device, &id, &credential).await;
+        assert_eq!(st, StatusCode::OK, "{step}: {renewed}");
+        let bytes = crate::cwt::decode_from_header(renewed["token"].as_str().unwrap()).unwrap();
+        let opts = crate::cwt::VerifyOptions {
+            expected_iss: Some(&h.state.issuer),
+            expected_aud: Some("arkavo"),
+            now: Utc::now().timestamp(),
+            skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
+        };
+        let claims = crate::cwt::verify(&bytes, &h.state.cwt_keys, &opts).unwrap();
+        assert_eq!(claims.custom.arkavo_roles.unwrap(), want, "{step}");
+        credential = renewed["credential"].as_str().unwrap().to_string();
+    }
+}

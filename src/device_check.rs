@@ -934,7 +934,7 @@ pub async fn finish_assertion(
         .await
         .map_err(|e| DeviceCheckError::DynamoDBOperationError(Box::new(e)))?
         .ok_or(DeviceCheckError::UserNotFound)?;
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = device_token_user(record);
     let arkavo_user = crate::oidc::arkavo_user_claims(&app_state, &patreon, &user).await;
 
     // Mint CWT assertion token with device public key bound via cnf claim
@@ -1712,8 +1712,29 @@ impl IntoResponse for DeviceCheckError {
     }
 }
 
+/// The person behind a DeviceCheck assertion token. Never the moderator
+/// role, whatever the account holds (#182, owner decision 2026-12-06): a
+/// device token is not a person session.
+fn device_token_user(record: crate::db::UserCredentials) -> crate::oidc::AuthenticatedUser {
+    crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_token_never_carries_the_moderator_role() {
+        let record = crate::db::UserCredentials {
+            user_id: uuid::Uuid::new_v4(),
+            username: "m".into(),
+            handle: "m.arkavo.social".into(),
+            credentials: vec![],
+            did: "did:key:z6Mk".into(),
+            entitlements: vec![],
+            apple_linked: false,
+            moderator: true,
+        };
+        assert_eq!(super::device_token_user(record).roles, vec!["user"]);
+    }
 
     use super::{
         PreflightRejection, REG_TICKET_TTL_SECONDS, RegistrationTicket, preflight_error_mapping,

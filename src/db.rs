@@ -16,6 +16,7 @@ mod apple_tokens;
 mod game_session;
 mod guardians;
 mod market;
+mod moderator;
 mod owner_kas;
 mod passkeys;
 mod patreon_campaigns;
@@ -35,6 +36,7 @@ pub use app_store::{AppStoreRecord, GraceUpdate, LinkOutcome, PublishingState, S
 pub use game_session::GameSession;
 pub use guardians::Guardian;
 pub use market::MarketLinkOutcome;
+pub use moderator::{ModeratorGrant, ModeratorRecord, ModeratorRemoval, ModeratorState};
 pub use owner_kas::{OwnerKasRoute, RouteWrite};
 pub use passkeys::PasskeyLinked;
 pub(crate) use patreon_links::PATREON_PROVIDER;
@@ -70,6 +72,12 @@ pub struct UserCredentials {
     /// it as `arkavo_apple_linked`.
     #[serde(default)]
     pub apple_linked: bool,
+    /// Whether the account holds the `moderator` role now (#182): its
+    /// `moderator` record is present, readable and not removed
+    /// (`db/moderator.rs`). A person token minted from this row carries
+    /// the role; a registration, DeviceCheck or agent token never does.
+    #[serde(default)]
+    pub moderator: bool,
 }
 
 /// Delegation of a human (PE) or agent to an agent NPE identified by did:key.
@@ -959,6 +967,7 @@ impl DynamoDBStore {
             did: did.to_string(),
             entitlements: self.default_entitlements.clone(),
             apple_linked: false,
+            moderator: false,
         };
 
         // Try to create user record first
@@ -1104,6 +1113,7 @@ impl DynamoDBStore {
                         did: did.to_string(),
                         entitlements: self.default_entitlements.clone(),
                         apple_linked: false,
+                        moderator: false,
                     });
                 }
                 Err(err) => {
@@ -1541,6 +1551,7 @@ impl DynamoDBStore {
             did,
             entitlements,
             apple_linked: item.contains_key(apple_tokens::APPLE_LINKED_AT),
+            moderator: moderator::is_moderator_item(item, &user_id),
         })
     }
 
@@ -2962,6 +2973,7 @@ pub(crate) mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             apple_linked: false,
+            moderator: false,
         };
 
         assert_eq!(user.username, "testuser");
@@ -2982,6 +2994,7 @@ pub(crate) mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             apple_linked: false,
+            moderator: false,
         };
 
         // Serialize to JSON

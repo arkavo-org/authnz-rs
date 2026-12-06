@@ -155,10 +155,28 @@ impl AuthenticatedUser {
             subject: format!("arkavo:{}", user_id),
             arkavo_account_id: user_id.to_string(),
             idp: "webauthn".to_string(),
-            roles: vec!["user".to_string()],
+            roles: person_roles(false),
             entitlements,
             auth_time: None,
         }
+    }
+
+    /// The person behind a short-lived person token, read from the account
+    /// row: [`Self::webauthn`] plus the moderator role while the account
+    /// holds it (#182). Every such mint (passkey sign-in, renewal, the
+    /// age-range re-mint, `/oauth/authorize`, `/entities`) builds its user
+    /// here; a DeviceCheck or registration mint never does.
+    pub fn person(record: &crate::db::UserCredentials) -> Self {
+        Self::webauthn(record.user_id, record.entitlements.clone()).with_moderator(record.moderator)
+    }
+
+    /// The roles of an account that holds the moderator role or not
+    /// (`UserCredentials::moderator`, #182). Only [`Self::person`] and the
+    /// token grants that re-read the row call it, so a mint that does not
+    /// carries no moderator role.
+    pub fn with_moderator(mut self, moderator: bool) -> Self {
+        self.roles = person_roles(moderator);
+        self
     }
 
     pub fn with_auth_time(mut self, auth_time: Option<i64>) -> Self {
@@ -1236,7 +1254,10 @@ async fn handle_authorization_code_grant(
         let original_record = record.clone();
         match app_state.db_store.get_user_by_id(&user_id).await {
             Ok(Some(user)) => {
+                // Roles too (#182): a removal between authorize and the
+                // exchange applies to the tokens it mints.
                 record.user.entitlements = user.entitlements;
+                record.user.roles = person_roles(user.moderator);
             }
             Ok(None) => {
                 return oidc_error_response(
@@ -1647,14 +1668,14 @@ async fn handle_refresh_token_grant(
         if auth_idp != "webauthn" {
             return oidc_error_response(StatusCode::BAD_REQUEST, "invalid_grant", PASSKEY_ONLY);
         }
-        let entitlements = match Uuid::parse_str(&record.arkavo_account_id) {
+        let (entitlements, moderator) = match Uuid::parse_str(&record.arkavo_account_id) {
             // A DB failure here must NOT silently mint an entitlement-free
             // token: the client would get a valid access_token that quietly
             // decrypts nothing for its full lifetime, with no error to react
             // to. Surface it as retryable, the same way the authorize path
             // does, and let the client retry the refresh.
             Ok(user_id) => match app_state.db_store.get_user_by_id(&user_id).await {
-                Ok(Some(user)) => user.entitlements,
+                Ok(Some(user)) => (user.entitlements, user.moderator),
                 // Deleted (#88): the consumed refresh token stays consumed.
                 Ok(None) => {
                     return oidc_error_response(
@@ -1692,16 +1713,19 @@ async fn handle_refresh_token_grant(
                     "refresh_token grant: arkavo_account_id {:?} is not a uuid, using default entitlements",
                     record.arkavo_account_id
                 );
-                DEFAULT_USER_ENTITLEMENTS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
+                (
+                    DEFAULT_USER_ENTITLEMENTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    false,
+                )
             }
         };
         // The account id claim is the Arkavo user UUID, which OpenTDF keys
         // off; the subject is `arkavo:<uuid>`.
         (
-            vec!["user".to_string()],
+            person_roles(moderator),
             entitlements,
             auth_idp,
             record.arkavo_account_id.clone(),
@@ -2078,15 +2102,13 @@ pub(crate) async fn resolve_from_arkavo_jwt(
         .map_err(|_| AuthorizeError::InvalidArkavoJwt("sub is not a uuid".into()))?;
     // The row, not just the entitlements: a deleted account's tokens still
     // verify, and an empty entitlement list would otherwise pass (#88).
-    let entitlements = app_state
+    let account = app_state
         .db_store
         .get_user_by_id(&user_id)
         .await
         .map_err(|e| AuthorizeError::Database(e.to_string()))?
-        .ok_or_else(|| AuthorizeError::InvalidArkavoJwt("account does not exist".into()))?
-        .entitlements;
-    Ok(AuthenticatedUser::webauthn(user_id, entitlements)
-        .with_auth_time(webauthn_auth_time(&claims)))
+        .ok_or_else(|| AuthorizeError::InvalidArkavoJwt("account does not exist".into()))?;
+    Ok(AuthenticatedUser::person(&account).with_auth_time(webauthn_auth_time(&claims)))
 }
 
 /// Decode an `application/x-www-form-urlencoded` component per RFC 6749 §2.3.1
@@ -2190,6 +2212,16 @@ pub fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
     hasher.update(verifier.as_bytes());
     let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize());
     constant_time_eq(&expected, challenge)
+}
+
+/// `arkavo_roles` of a person token: `user`, then `moderator` for an account
+/// that holds it (#182).
+pub(crate) fn person_roles(moderator: bool) -> Vec<String> {
+    let mut roles = vec![crate::constants::ROLE_USER.to_string()];
+    if moderator {
+        roles.push(crate::constants::ROLE_MODERATOR.to_string());
+    }
+    roles
 }
 
 /// The Arkavo custom claims for a user record — the single place a record
@@ -3242,6 +3274,7 @@ pub(crate) mod tests {
             agent_delegate_client_ids: Arc::new(vec!["arkavo-edge".into()]),
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
+            moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
             entity_client_ids: Arc::new(Vec::new()),
             publisher: Arc::new(None),
             app_store: Arc::new(None),
@@ -3427,6 +3460,174 @@ pub(crate) mod tests {
         }
     }
 
+    /// #182: the refresh grant re-reads the role from the row, so a grant
+    /// and a removal reach the next access and id token; the code exchange
+    /// does the same for a code parked before either.
+    #[tokio::test]
+    async fn the_moderator_role_follows_the_row_on_refresh_and_exchange() {
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let uid = store
+            .create_user(
+                &format!("md-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkmoderatorrefresh",
+            )
+            .await
+            .unwrap()
+            .user_id;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "test-client".to_string(),
+            OidcClient {
+                client_id: "test-client".to_string(),
+                client_secret: Some("test-secret".to_string()),
+                redirect_uris: vec!["https://rp.example/cb".to_string()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let refresh_store = RefreshTokenStore::new(test_redis());
+        let roles_of = |body: &str| {
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            let bytes =
+                crate::cwt::decode_from_header(json["access_token"].as_str().unwrap()).unwrap();
+            let opts = crate::cwt::VerifyOptions {
+                expected_iss: Some(&state.issuer),
+                expected_aud: None,
+                now: Utc::now().timestamp(),
+                skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
+            };
+            let access = crate::cwt::verify(&bytes, &state.cwt_keys, &opts).unwrap();
+            let payload = json["id_token"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .nth(1)
+                .unwrap();
+            let id: serde_json::Value = serde_json::from_slice(
+                &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+                    .unwrap(),
+            )
+            .unwrap();
+            let id_roles: Vec<String> = serde_json::from_value(id["arkavo_roles"].clone()).unwrap();
+            let access_roles = access.custom.arkavo_roles.unwrap();
+            assert_eq!(access_roles, id_roles, "access and id token agree");
+            access_roles
+        };
+        let refresh = || {
+            let (state, oidc, store) = (state.clone(), oidc.clone(), refresh_store.clone());
+            async move {
+                let now = Utc::now().timestamp();
+                let token = format!("rt-{}", Uuid::new_v4().simple());
+                let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+                    "subject": format!("arkavo:{uid}"),
+                    "arkavo_account_id": uid.to_string(),
+                    "client_id": "test-client",
+                    "scopes": "openid offline_access",
+                    "idp": "webauthn",
+                    "expires_at": now + 3600,
+                    "created_at": now,
+                    "session_created_at": now,
+                }))
+                .unwrap();
+                store.insert(&token, record).await.unwrap();
+                let form = TokenForm {
+                    grant_type: "refresh_token".to_string(),
+                    code: None,
+                    redirect_uri: None,
+                    client_id: Some("test-client".to_string()),
+                    client_secret: Some("test-secret".to_string()),
+                    code_verifier: None,
+                    refresh_token: Some(token),
+                    scope: None,
+                    resource: None,
+                };
+                let patreon = crate::account_tests::patreon_off();
+                let resp =
+                    handle_refresh_token_grant(state, oidc, store, patreon, HeaderMap::new(), form)
+                        .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+        let grant = crate::db::ModeratorRecord {
+            reason: "test".into(),
+            granted_by: "client:moderator-admin".into(),
+            granted_at: Utc::now().timestamp(),
+            removed_by: None,
+            removed_at: None,
+            removal_reason: None,
+        };
+
+        assert_eq!(roles_of(&refresh().await), vec!["user"]);
+        store.grant_moderator(&uid, &grant).await.unwrap();
+        assert_eq!(roles_of(&refresh().await), vec!["user", "moderator"]);
+
+        // A code parked as a moderator's, exchanged after the removal,
+        // mints tokens without the role.
+        let code_store = AuthorizationCodeStore::new(test_redis());
+        let code = format!("code-{}", Uuid::new_v4().simple());
+        let parked = AuthenticatedUser::webauthn(uid, vec![]).with_moderator(true);
+        assert_eq!(parked.roles, vec!["user", "moderator"]);
+        code_store
+            .insert(
+                code.clone(),
+                AuthorizationCodeRecord {
+                    client_id: "test-client".to_string(),
+                    redirect_uri: "https://rp.example/cb".to_string(),
+                    scope: "openid".to_string(),
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    user: parked,
+                    expires_at: Utc::now().timestamp() + 300,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .remove_moderator(
+                &uid,
+                "client:moderator-admin",
+                Utc::now().timestamp(),
+                "test",
+            )
+            .await
+            .unwrap();
+        let form = TokenForm {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code),
+            redirect_uri: Some("https://rp.example/cb".to_string()),
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: None,
+            scope: None,
+            resource: None,
+        };
+        let resp = handle_authorization_code_grant(
+            state.clone(),
+            oidc.clone(),
+            code_store,
+            refresh_store.clone(),
+            crate::account_tests::patreon_off(),
+            HeaderMap::new(),
+            form,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(roles_of(&String::from_utf8_lossy(&bytes)), vec!["user"]);
+        assert_eq!(roles_of(&refresh().await), vec!["user"]);
+    }
+
     #[tokio::test]
     async fn test_refresh_token_grant() {
         use p256::pkcs8::EncodePrivateKey;
@@ -3508,6 +3709,7 @@ pub(crate) mod tests {
             agent_delegate_client_ids: Arc::new(vec!["arkavo-edge".into()]),
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
+            moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
             entity_client_ids: Arc::new(Vec::new()),
             publisher: Arc::new(None),
             app_store: Arc::new(None),

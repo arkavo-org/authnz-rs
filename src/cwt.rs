@@ -205,12 +205,18 @@ impl ArkavoUserClaims {
         out
     }
 
-    /// These claims without the derived entitlements, for a token whose
-    /// lifetime outlives any membership check (the ~99-year registration
-    /// token).
+    /// These claims without the derived entitlements and without the
+    /// moderator role, for a token whose lifetime outlives any membership
+    /// or role check (the ~99-year registration token).
     pub fn stored_only(&self) -> Self {
         Self {
             derived_entitlements: Vec::new(),
+            roles: self
+                .roles
+                .iter()
+                .filter(|r| r.as_str() != crate::constants::ROLE_MODERATOR)
+                .cloned()
+                .collect(),
             ..self.clone()
         }
     }
