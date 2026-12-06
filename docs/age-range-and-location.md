@@ -194,7 +194,8 @@ and returns a fresh passkey auth CWT carrying `arkavo_facts_id` and
 Authorized exclusively to service CWTs (passed in `X-Auth-Token`) listed in
 `ENTITY_CLIENT_IDS` or `ADMIN_CLIENT_IDS` (same gate as `GET /entities/:id`,
 for `opentdf-platform`).
-Returns `404` when unknown/expired, or `200 OK` with
+Returns `404` when unknown, expired or its account has been deleted (that
+bundle is evicted), or `200 OK` with
 `Cache-Control: private, max-age=<remaining>`:
 
 ```json
