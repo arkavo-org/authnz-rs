@@ -148,10 +148,11 @@ Where one names the account, it is by its random account id.
   for abuse prevention.
 
 **Expires rather than deleted.** An OIDC refresh token that another service
-holds is refused at once, but its server-side record, which keeps the email
-address and name that service received at an Apple or Google sign-in, stays
-until it expires, within 30 days. The record is keyed by the token, so the
-deletion cannot find it.
+holds is refused at once; its server-side record, keyed by the token, stays
+until it expires, within 30 days. Since 0.48.0 such a record holds no email
+address or name (only a passkey signs in there). One written before 0.48.0
+for an Apple sign-in may hold the email address that service received, until
+it expires.
 
 **Not changed.** Deleting the account cancels no subscription and refunds
 no purchase. An App Store subscription keeps billing through Apple until
