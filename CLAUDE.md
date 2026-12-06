@@ -66,13 +66,12 @@ when unset.
 | `ENABLE_HTTP3` | QUIC listener on UDP/`PORT` (binary built with `--features http3`, TLS required). |
 | `DYNAMODB_*_TABLE` | `CREDENTIALS`, `HANDLES`, `DEVICE_BINDINGS`, `IDENTITY_LINKS`, `PATREON_TOKENS`, `AGENT_DELEGATIONS`, `DEVICE_ATTEST_KEYS`, `GUARDIANS`. Default to the unprefixed table names in the DynamoDB Schema section. |
 | `AWS_REGION`, `AWS_ENDPOINT_URL_DYNAMODB` | Standard AWS SDK settings (`load_defaults`); the endpoint override points at local DynamoDB. |
-| `REDIS_URL` | Cache for Patreon snapshots and pending Google logins; in-memory fallback when unset. |
+| `REDIS_URL` | Patreon snapshots, OIDC codes and refresh tokens, and short-lived ceremony state; in-memory fallback when unset. |
 | `OIDC_ISSUER` | Issuer URL in tokens and the discovery doc. Required to act as an OIDC IdP. |
-| `OIDC_CLIENT_<TAG>_ID`, `_REDIRECT_URIS`, `_SECRET` | One relying party per tag. `<TAG>` is operator-chosen and never appears in tokens. Omit `_SECRET` for public PKCE-S256 clients. A client_id of `arkavo` (the passkey CWT audience) fails startup. `_REDIRECT_URIS` is exact-match and required even for `client_credentials` service clients (use a dummy URI). See `docs/pep-service-clients.md`, `docs/google-signin.md`. |
+| `OIDC_CLIENT_<TAG>_ID`, `_REDIRECT_URIS`, `_SECRET` | One relying party per tag. `<TAG>` is operator-chosen and never appears in tokens. Omit `_SECRET` for public PKCE-S256 clients. A client_id of `arkavo` (the passkey CWT audience) fails startup. `_REDIRECT_URIS` is exact-match and required even for `client_credentials` service clients (use a dummy URI). Users sign in at `/oauth/authorize` with a passkey only (0.48.0). See `docs/pep-service-clients.md`. |
 | `OIDC_PLATFORM_AUDIENCE` | Extra `aud` appended to every OIDC access token so any RP's token passes the OpenTDF platform's single-audience check. Also the only `resource` value (besides the client id) accepted under RFC 8707. `arkavo` (the passkey CWT audience) fails startup. |
 | `APPLE_CLIENT_ID` | Comma-separated iOS bundle ids / web Service IDs whose id_tokens are accepted. |
 | `APPLE_TEAM_ID`, `APPLE_SIWA_KEY_ID`, `APPLE_SIWA_PRIVATE_KEY_PATH` (or `APPLE_SIWA_PRIVATE_KEY`, the PEM itself; not both) | Sign in with Apple token revocation (TN3194, `apple_tokens.rs`). The team's Sign in with Apple key signs the ES256 client secret for Apple's `/auth/token` and `/auth/revoke`. Needs `PATREON_KMS_KEY_ID` too: the refresh tokens are sealed with the Patreon KMS sealer. All set ⇒ `POST /oauth/apple/link` requires `authorization_code` and account deletion revokes the stored tokens. Otherwise links are stored without a token, as before (startup warns; logs an error when the key is set but invalid, or the sealer is missing). The token is stored on the `identity_links` row; no table of its own. |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | Sign in with Google for `idp=google`. Both id and secret required or the flow fails closed. Redirect defaults to `<OIDC_ISSUER>/oauth/google/callback`. |
 | `PATREON_CLIENT_<TAG>_ID`, `_SECRET`, `_REDIRECT_URIS`; `PATREON_KMS_KEY_ID` | One Patreon OAuth client per tag (legacy untagged `PATREON_CLIENT_ID/_SECRET/_REDIRECT_URIS` still works). A redirect URI may belong to one client only. Any malformed registration or missing KMS key disables Patreon entirely (link and unlink endpoints ⇒ 503). |
 | `APP_ATTEST_APP_ID` | **Comma-separated set** of hex SHA-256 of `<TeamID>.<BundleID>`, one per app that registers users. An attestation is accepted when its `rpIdHash` matches any member; a single value is a one-element set. When non-empty, `POST /device-check/attest` enforces the match. Unset ⇒ recorded but not enforced (warns). **Mandatory on the registration-gate path and both age-range routes**, where unset fails closed (age range: 503). |
 | `GEOIP_MMDB_PATH` | Optional local MaxMind DB (`.mmdb`) path for server-side IP geolocation (`geo.rs`). Resolves the socket peer IP (`ConnectInfo<SocketAddr>`, never `X-Forwarded-For`) at passkey auth CWT mint and renewal time into an ML-KEM-1024 TDF-CBOR location envelope referenced by `arkavo_facts_id`. Requires `FACTS_KAS_*` (setting `GEOIP_MMDB_PATH` alone fails startup). Unset/empty ⇒ disabled. A set path that cannot be opened or parsed, or an ASN database, fails startup; another type that names neither country nor city warns. |
@@ -90,7 +89,7 @@ contract changes only with the teams that build against it.
 |---|---|---|---|
 | Passkey registration and sign-in | `authn.rs` | `authn.md` | |
 | OIDC provider, OAuth bounce | `oidc.rs`, `main.rs` | `oidc.md` | `docs/pep-service-clients.md` |
-| Apple and Google sign-in (link-only) | `apple_signin.rs`, `apple_tokens.rs`, `google_signin.rs`, `identity.rs` | `federated-signin.md` | `docs/google-signin.md` |
+| Apple sign-in (link-only) | `apple_signin.rs`, `apple_tokens.rs`, `identity.rs` | `federated-signin.md` | |
 | Patreon link and snapshot | `patreon.rs` | `patreon.md` | |
 | Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
@@ -112,9 +111,9 @@ holds only what applies across modules.
 
 ### Rules that apply everywhere
 
-- **Accounts are created by passkey registration alone.** Apple and Google
-  sign-in reach an account only through its `identity_links` row and never
-  provision one.
+- **Accounts are created by passkey registration alone.** Apple sign-in
+  reaches an account only through its `identity_links` row and never
+  provisions one. `/oauth/authorize` accepts a passkey only.
 - **The handle is permanent and never issued twice; the username is a
   changeable label.** Read `UserCredentials::handle`, never re-derive it.
 - **Every write to a `credentials` row carries `LIVE_ROW`**
