@@ -429,7 +429,8 @@ impl IntoResponse for FactsError {
 /// by a passkey auth CWT's `arkavo_facts_id` claim.
 ///
 /// Authorized exclusively to service CWTs listed in `ENTITY_CLIENT_IDS` or
-/// `ADMIN_CLIENT_IDS` (the OpenTDF platform entity resolver).
+/// `ADMIN_CLIENT_IDS` (the OpenTDF platform entity resolver). A bundle whose
+/// account has been deleted is 404, like an unknown or expired one.
 pub async fn get_facts(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
@@ -466,6 +467,27 @@ pub async fn get_facts(
     let now = Utc::now().timestamp();
     if bundle.exp <= now {
         warn!("Facts bundle expired before eviction");
+        return Err(FactsError::NotFound);
+    }
+    // The bundle lives as long as the token that names it, which outlives a
+    // deleted account. The sweep cannot find it (it is keyed by `facts_id`
+    // alone), so a deleted account's bundle is refused, and evicted, here.
+    let live = match Uuid::parse_str(&bundle.sub) {
+        Ok(uid) => app_state
+            .db_store
+            .is_account_live(&uid)
+            .await
+            .map_err(|e| {
+                error!("Facts bundle account check failed: {e}");
+                FactsError::Internal
+            })?,
+        Err(_) => false,
+    };
+    if !live {
+        app_state
+            .ephemeral_store
+            .delete(EPH_NS_FACTS, &facts_id)
+            .await;
         return Err(FactsError::NotFound);
     }
     let remaining = (bundle.exp - now).max(1);
