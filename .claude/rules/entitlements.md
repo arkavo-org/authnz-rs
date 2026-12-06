@@ -163,8 +163,10 @@ paths:
   `MODERATOR_ADMIN_CLIENT_IDS` only (an operator's client; startup fails
   if an id is also on `MODERATION_CLIENT_IDS`). `PUT` and `DELETE` require
   `{"reason"}`. A removal is recorded on the record, never deleted; a
-  re-grant moves the removed record to `moderator_history`. One
-  `audit moderator_role` line per change (no reason in the log).
+  re-grant moves the removed record to `moderator_history`. **The row is
+  the audit record** (owner decision 2026-12-06): an append-only history
+  of every grant and removal. The `audit moderator_role` line (info, no
+  reason) appears only where info logging is on.
 - `UserCredentials::moderator` reads a malformed record as not held.
 
 ## market.rs: market.arkavo.com lifetime membership (#141)

@@ -8,8 +8,9 @@
 //! moderating never grants moderators. Contract: `docs/moderator-role.md`.
 //!
 //! Every grant and removal is recorded on the `credentials` row
-//! (`db/moderator.rs`: who, when, why; a removal is kept, never deleted)
-//! and logged as one `audit moderator_role` line. A removal reaches arks
+//! (`db/moderator.rs`: who, when, why; a removal is kept, never deleted).
+//! That row is the audit record. The `audit moderator_role` line is
+//! info level, written only where info logging is on. A removal reaches arks
 //! when the last token minted before it expires: at most an hour plus
 //! clock skew, since every renewal and refresh re-reads the row.
 

@@ -88,5 +88,12 @@ Each answer is the account's state:
 A removal adds `removed_by`, `removed_at` and `removal_reason` to `record`
 and sets `moderator` to `false`. A grant after a removal moves that record
 to `history` (oldest first). Nothing is ever deleted except by account
-deletion. Each change also writes one `audit moderator_role` log line on
-the identity host.
+deletion.
+
+**The account row is the audit record.** It keeps every grant and every
+removal, each with who, when and why: the current one in `record`, earlier
+ones in `history`, all returned by `GET`. A request that changes nothing
+(granting the role to a holder, removing it from an account without it)
+leaves the row as it is. Each change is also logged as an
+`audit moderator_role` line at info level, so a server writes it only when
+its operator turns on info logging. The log is never the record.
