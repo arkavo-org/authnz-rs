@@ -499,6 +499,51 @@ async fn a_fresh_registration_opens_a_session_without_a_second_prompt() {
     assert!(renewed.exp - renewed.iat <= PASSKEY_SESSION_TOKEN_SECONDS);
 }
 
+/// The renewal straight after registration is what a new account's first
+/// protected call carries, so it must have a passkey sign-in token's shape:
+/// the platform audience beside `arkavo`, the account `sub`, `idp` and the
+/// account claims, all from configuration and the account row, never from
+/// the registration token that opened the session.
+#[tokio::test]
+async fn the_first_renewal_after_registration_carries_the_sign_in_claims() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let mut state = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let platform = "https://platform.example";
+    state.platform_audience = std::sync::Arc::new(Some(platform.to_string()));
+    let h = harness_with(state);
+    let device = Device::new();
+    let registered = claims_of(&h.state, &r.token);
+
+    let (st, opened) = h.open(&r.token, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let credential = opened["credential"].as_str().unwrap().to_string();
+    let (st, b) = h.refresh(&device, &id, &credential).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let renewed = claims_of(&h.state, b["token"].as_str().unwrap());
+
+    let signed_in = crate::authn::passkey_auth_claims(
+        &h.state,
+        &uuid::Uuid::parse_str(&registered.sub).unwrap(),
+        false,
+    );
+    assert_eq!(
+        renewed.aud,
+        crate::cwt::Audience::Multiple(vec!["arkavo".into(), platform.into()])
+    );
+    assert_eq!(renewed.aud, signed_in.aud);
+    assert_eq!(renewed.sub, registered.sub);
+    assert_eq!(renewed.custom.idp, signed_in.custom.idp);
+    assert_eq!(
+        renewed.custom.arkavo_account_id.as_deref(),
+        Some(registered.sub.as_str())
+    );
+    assert!(renewed.custom.arkavo_entitlements.is_some());
+    assert_eq!(renewed.custom.auth_time, Some(registered.iat));
+}
+
 #[tokio::test]
 async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
     let Some(r) = registered_account(&unique_name()).await else {

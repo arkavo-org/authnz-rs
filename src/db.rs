@@ -3231,6 +3231,14 @@ pub(crate) mod tests {
     // `tests/agent_flow.rs`: absent endpoint => the test returns early rather
     // than failing, so `cargo test` stays green without Docker.
     pub(crate) fn local_store() -> Option<DynamoDBStore> {
+        local_store_with_credentials_table("credentials")
+    }
+
+    /// [`local_store`] whose credentials table is `credentials_table`: a
+    /// name with no table makes every write to it fail as a storage fault.
+    pub(crate) fn local_store_with_credentials_table(
+        credentials_table: &str,
+    ) -> Option<DynamoDBStore> {
         // Deliberately NOT `AWS_ENDPOINT_URL_DYNAMODB`: a test elsewhere in this
         // binary sets that to a dead `http://127.0.0.1:1` to exercise failure
         // handling, and the whole suite shares one process environment. This
@@ -3255,7 +3263,7 @@ pub(crate) mod tests {
             .build();
         Some(DynamoDBStore::with_client(
             Client::from_conf(conf),
-            "credentials".into(),
+            credentials_table.into(),
             "handles".into(),
             "device_bindings".into(),
             "identity_links".into(),

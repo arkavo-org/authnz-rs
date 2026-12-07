@@ -183,15 +183,20 @@ The ticket lives in the session for **600 seconds** and is spent by exactly one 
 - **Recovering an unknown outcome: do not register again.** Sign in name-free
   (`GET`/`POST /authenticate`) with the passkey just created:
   - **200:** the account exists.
-  - **503 `{"error":"registration_pending"}` with `Retry-After`** (at most 90 s): the
-    registration verified this passkey and may still write it. Wait, then post the **same
-    assertion** again (the sign-in ceremony stays open, so no second prompt) or sign in again.
-    Never remove the passkey on it.
-  - **404 `Unknown Passkey`:** the account was not created, with one exception. A registration
-    that identity had not yet verified (its body still arriving, or the server stalled before
-    the WebAuthn check) has no pending mark yet, and can still write until 90 s after the client
-    sent the `POST /register`. So a 404 is final only from 90 s after that POST; before then,
-    wait and sign in again. When it is final, run the preflight and register again.
+  - **503 `{"error":"registration_pending"}` with `Retry-After`**: a
+    registration that could still store this passkey is in progress. Wait, then post the
+    **same assertion** again (the sign-in ceremony stays open, so no second prompt) or sign in
+    again. Never remove the passkey on it. `Retry-After` is always present, in integer
+    seconds (never a date), from 5 to 90 (since 0.54.1; before, from 1): the time a write
+    that could still store the passkey may need, at most 90. Treat a later 404 as final only
+    once that time has passed; each further 503 gives a new one.
+  - **404 `Unknown Passkey`:** the account was not created. Since 0.54.1 this is final: from
+    `GET /register` until any write of a passkey that ceremony created can no longer land, a
+    sign-in with that passkey answers 503 instead. A new account's `POST /register` refused
+    with nothing written ends that at once, so the 404 follows the refusal without a wait. Run the preflight and register again.
+    Before 0.54.1, a registration identity had not yet verified (its body still arriving)
+    could still write for 90 s after the client sent the `POST /register`, so a 404 was final
+    only from then.
 - **One ticket, one account.** An account written by `finish_register` consumes it, so a second
   registration needs a second attestation — and `attestKey` is once-per-key, so that means a fresh
   `key_id`.

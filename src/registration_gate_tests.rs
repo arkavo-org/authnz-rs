@@ -244,12 +244,16 @@ use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredentia
 /// The whole registration surface, including `POST /register`, over a real
 /// store, plus the sign-in routes so a registered session can sign in.
 pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
-    ceremony_router_with(crate::test_helpers::build_test_app_state_with_store(store))
+    ceremony_router_with(
+        crate::test_helpers::build_test_app_state_with_store(store),
+        MemoryStore::default(),
+    )
 }
 
 /// [`ceremony_router`] over `app_state`, which the test keeps to reach the
-/// same ephemeral store.
-fn ceremony_router_with(app_state: crate::AppState) -> Router {
+/// same ephemeral store, and `sessions`, so a second router can serve the
+/// same session.
+fn ceremony_router_with(app_state: crate::AppState, sessions: MemoryStore) -> Router {
     // Patreon disabled: `materialize_for_user` returns before touching Redis,
     // so the unreachable client below is never dialled.
     let redis =
@@ -273,7 +277,7 @@ fn ceremony_router_with(app_state: crate::AppState) -> Router {
         .route("/test-only/seed-ticket", get(seed_ticket))
         .layer(Extension(app_state))
         .layer(Extension(patreon))
-        .layer(SessionManagerLayer::new(MemoryStore::default()))
+        .layer(SessionManagerLayer::new(sessions))
 }
 
 /// One client session: a fresh username and a fresh attested `key_id`, so
@@ -283,6 +287,8 @@ pub(super) struct Ceremony {
     pub(super) store: Arc<DynamoDBStore>,
     /// The router's state: its ephemeral store holds the ceremonies.
     pub(super) state: crate::AppState,
+    /// The router's session store.
+    sessions: MemoryStore,
     cookie: String,
     pub(super) username: String,
     key_id: String,
@@ -294,10 +300,12 @@ impl Ceremony {
         let store = Arc::new(crate::db::tests::local_store()?);
         let id = uuid::Uuid::new_v4().simple().to_string();
         let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let sessions = MemoryStore::default();
         let mut c = Ceremony {
-            app: ceremony_router_with(state.clone()),
+            app: ceremony_router_with(state.clone(), sessions.clone()),
             store,
             state,
+            sessions,
             cookie: String::new(),
             username: format!("gate-{}", &id[..12]),
             key_id: format!("gate-test-{id}"),
@@ -366,6 +374,45 @@ impl Ceremony {
             Body::from(serde_json::to_vec(credential).unwrap()),
         )
         .await
+    }
+
+    /// `POST /register` on this session, served over `state` instead of the
+    /// ceremony's own: the same sessions and ceremonies, another store.
+    pub(super) async fn finish_over(
+        &self,
+        state: crate::AppState,
+        credential: &RegisterPublicKeyCredential,
+    ) -> axum::response::Response {
+        ceremony_router_with(state, self.sessions.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/register")
+                    .header("content-type", "application/json")
+                    .header("cookie", &self.cookie)
+                    .body(Body::from(serde_json::to_vec(credential).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Another client session on the same server (router, state, sessions),
+    /// with a ticket of its own, for the same username.
+    pub(super) async fn another_session(&self) -> Ceremony {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut other = Ceremony {
+            app: self.app.clone(),
+            store: self.store.clone(),
+            state: self.state.clone(),
+            sessions: self.sessions.clone(),
+            cookie: String::new(),
+            username: self.username.clone(),
+            key_id: format!("gate-test-{id}"),
+        };
+        let seeded = other.seed(300).await;
+        other.cookie = session_cookie(&seeded);
+        other
     }
 
     pub(super) async fn credential_count(&self) -> usize {
@@ -615,6 +662,7 @@ async fn a_lost_handle_race_gives_the_ticket_and_the_slot_back() {
         app: c.app.clone(),
         store: c.store.clone(),
         state: c.state.clone(),
+        sessions: c.sessions.clone(),
         cookie: c.cookie.clone(),
         username: format!("{}-b", c.username),
         key_id: c.key_id.clone(),
@@ -645,6 +693,7 @@ async fn a_repeated_register_post_answers_what_the_first_did() {
         app: c.app.clone(),
         store: c.store.clone(),
         state: c.state.clone(),
+        sessions: c.sessions.clone(),
         cookie: c.cookie.clone(),
         username: format!("{}-b", c.username),
         key_id: c.key_id.clone(),
@@ -666,10 +715,62 @@ async fn a_repeated_register_post_answers_what_the_first_did() {
         .await
         .unwrap();
     let response = elsewhere.finish(&second).await;
-    assert!(response.headers().contains_key("retry-after"));
+    let retry_after: i64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (crate::authn::REGISTRATION_PENDING_MIN_RETRY_SECONDS
+            ..=crate::authn::REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+            .contains(&retry_after),
+        "Retry-After {retry_after}"
+    );
     let (status, code, _) = refusal_code(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(code, "registration_pending");
+}
+
+/// ArkavoKit#109: an account write that fails without saying whether it landed
+/// keeps the passkey's marker and the open-registration mark (a sign-in with
+/// it answers 503 until they lapse, never 404) and keeps the ticket spent:
+/// the account may exist.
+#[tokio::test]
+async fn an_ambiguous_account_write_keeps_the_marker_and_the_ticket_spent() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let faulty =
+        crate::db::tests::local_store_with_credentials_table("no-such-credentials-table").unwrap();
+    let options = c.options().await;
+    let user_id = uuid::Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+    let registration = soft_authenticator_signs(options);
+    let mut state = c.state.clone();
+    state.db_store = Arc::new(faulty);
+
+    let response = c.finish_over(state, &registration).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(matches!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(Some(crate::authn::RegistrationMark::Writing { .. }))
+    ));
+    assert!(
+        matches!(
+            crate::authn::registration_open(&c.state, &user_id).await,
+            Ok(Some(_))
+        ),
+        "an ambiguous write keeps the open-registration mark"
+    );
+    assert_eq!(c.registrations().await, Some(1), "the charge stands");
+    let (status, code, text) =
+        refusal_code(c.get(&register_uri(&format!("{}-b", c.username))).await).await;
+    // The session may still name the taken ticket (`ticket_expired`); either
+    // way it admits nothing.
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        code == "ticket_missing" || code == "ticket_expired",
+        "{text}"
+    );
 }
 
 /// ArkavoKit#109: `add_credential_if_empty` is idempotent. An `UpdateItem` has no

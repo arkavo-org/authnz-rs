@@ -47,9 +47,49 @@ const _: () = assert!(
     "a pending-registration marker must outlive the request that put it"
 );
 
-/// `Retry-After` of a 503 `registration_pending` when the marker could not
-/// be read.
-const PENDING_UNREADABLE_RETRY_SECONDS: i64 = 5;
+/// Bounds of the `Retry-After` of every 503 `registration_pending`, integer
+/// seconds. A client takes a later 404 `Unknown Passkey` as final only after
+/// it, so it covers the time a write that may land still needs, capped at the
+/// settle time; each further 503 renews it.
+pub(crate) const REGISTRATION_PENDING_MIN_RETRY_SECONDS: i64 = 5;
+pub(crate) const REGISTRATION_PENDING_MAX_RETRY_SECONDS: i64 = REGISTRATION_SETTLE_SECONDS;
+
+/// `Retry-After` of a 503 `registration_pending` when a mark could not be
+/// read: how long a write may still need is unknown, so the longest.
+const PENDING_UNREADABLE_RETRY_SECONDS: i64 = REGISTRATION_PENDING_MAX_RETRY_SECONDS;
+
+/// The `Retry-After` for a write that can land until `until` (unix seconds).
+fn retry_after_until(until: i64, now: i64) -> i64 {
+    until.saturating_sub(now).clamp(
+        REGISTRATION_PENDING_MIN_RETRY_SECONDS,
+        REGISTRATION_PENDING_MAX_RETRY_SECONDS,
+    )
+}
+
+/// Open registrations, keyed by the user id `GET /register` issued: the user
+/// handle every passkey created from that ceremony carries. Put before the
+/// options are returned, so before any such passkey exists.
+const EPH_NS_REG_OPEN: &str = "webauthn_reg_open";
+
+/// How long an open-registration mark lasts: the ceremony's lifetime, then
+/// the settle time of a `POST /register` that took it at the last moment
+/// (that finish puts its own marker before this one lapses).
+pub(crate) const REGISTRATION_OPEN_SECONDS: i64 =
+    crate::ephemeral::WEBAUTHN_CEREMONY_TTL_SECONDS + REGISTRATION_SETTLE_SECONDS;
+const _: () = assert!(
+    REGISTRATION_OPEN_SECONDS as u64
+        >= crate::ephemeral::WEBAUTHN_CEREMONY_TTL_SECONDS as u64
+            + crate::edge::REQUEST_TIMEOUT.as_secs()
+            + 30,
+    "an open-registration mark must outlive any finish of its ceremony"
+);
+
+/// An open-registration mark.
+#[derive(Serialize, Deserialize)]
+struct OpenRegistration {
+    /// When the mark lapses, unix seconds.
+    lapses_at: i64,
+}
 
 /// What a `POST /register` did with this passkey, for lost-reply recovery
 /// (ArkavoKit#109). While it says writing, a name-free sign-in with the passkey
@@ -147,10 +187,77 @@ pub(crate) async fn registration_mark(
             RegistrationMark::Stored
         } else {
             RegistrationMark::Writing {
-                retry_after: (m.settles_at - now).clamp(1, REGISTRATION_SETTLE_SECONDS),
+                retry_after: retry_after_until(m.settles_at, now),
             }
         }
     }))
+}
+
+/// Mark a registration ceremony for `user_id` open, before its options go out.
+/// It lapses after [`REGISTRATION_OPEN_SECONDS`]. Only the finish that took a
+/// new account's ceremony removes it, once it wrote the account or was
+/// definitely refused ([`registration_refused`]): that user id was issued to
+/// its ceremony alone. Never after an ambiguous write. An enrollment's mark is
+/// never removed early: another ceremony may be open for the account.
+async fn mark_registration_open(app_state: &AppState, user_id: &Uuid) -> Result<(), WebauthnError> {
+    let mark = OpenRegistration {
+        lapses_at: chrono::Utc::now().timestamp() + REGISTRATION_OPEN_SECONDS,
+    };
+    app_state
+        .ephemeral_store
+        .put_keyed(
+            EPH_NS_REG_OPEN,
+            &user_id.simple().to_string(),
+            &mark,
+            REGISTRATION_OPEN_SECONDS,
+        )
+        .await
+        .map_err(WebauthnError::SessionError)
+}
+
+/// The new account `user_id` is written: no other ceremony holds its user id.
+async fn clear_registration_open(app_state: &AppState, user_id: &Uuid) {
+    app_state
+        .ephemeral_store
+        .delete(EPH_NS_REG_OPEN, &user_id.simple().to_string())
+        .await;
+}
+
+/// A finish that took a ceremony ends refused, with the account write never
+/// sent or refused outright, so nothing was written. A store fault before
+/// the write (the marker put, the budget charge) counts: the ceremony is
+/// taken and the write never sent. Moving the write earlier, or the take
+/// later, must revisit those. For a new account
+/// (`new_account`, the user id issued to that ceremony alone) no passkey of
+/// it can be stored any more, and a sign-in with one is a true 404: its
+/// open-registration mark goes. An enrollment's stays, since another
+/// ceremony may be open for the account. Never after an ambiguous write.
+async fn registration_refused(app_state: &AppState, new_account: Option<&Uuid>) {
+    if let Some(user_id) = new_account {
+        clear_registration_open(app_state, user_id).await;
+    }
+}
+
+/// [`registration_refused`], after the passkey's marker was put: it goes too.
+async fn nothing_written(app_state: &AppState, cred_id: &[u8], new_account: Option<&Uuid>) {
+    clear_registration_pending(app_state, cred_id).await;
+    registration_refused(app_state, new_account).await;
+}
+
+/// Whether a registration ceremony for `user_id` opened in the last
+/// [`REGISTRATION_OPEN_SECONDS`], so a passkey it created may still be
+/// written: `Some(retry_after)`, the time until the mark lapses within the
+/// `Retry-After` bounds, or `None`.
+pub(crate) async fn registration_open(
+    app_state: &AppState,
+    user_id: &Uuid,
+) -> Result<Option<i64>, String> {
+    let mark: Option<OpenRegistration> = app_state
+        .ephemeral_store
+        .peek_either(EPH_NS_REG_OPEN, &user_id.simple().to_string())
+        .await?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(mark.map(|m| retry_after_until(m.lapses_at, now)))
 }
 
 /// `POST /register` found no open ceremony: none was started, it lapsed, or
@@ -643,6 +750,9 @@ pub async fn start_register(
                     reg_state,
                 }
             };
+            // Before the ceremony exists, so no passkey it creates is ever
+            // without the mark.
+            mark_registration_open(&app_state, &user_id).await?;
             let state_id = app_state
                 .ephemeral_store
                 .insert(
@@ -708,6 +818,9 @@ pub async fn finish_register(
             reg_state,
         } => (username, user_id, reg_state, None, authenticated),
     };
+    // A new account's user id was issued to this ceremony alone, which this
+    // finish now holds: a definite refusal below ends every passkey of it.
+    let new_account = new_account_did.is_some().then_some(user_id);
 
     info!(
         "Finishing registration for user: {} ({})",
@@ -728,7 +841,13 @@ pub async fn finish_register(
             // What the token needs from the passkey is computed before
             // anything is written or spent (ArkavoKit#109): a passkey whose key cannot
             // be a `cnf` is refused with nothing stored and the ticket kept.
-            let cnf = crate::cwt::cnf_from_passkey(&passkey)?;
+            let cnf = match crate::cwt::cnf_from_passkey(&passkey) {
+                Ok(cnf) => cnf,
+                Err(e) => {
+                    registration_refused(&app_state, new_account.as_ref()).await;
+                    return Err(e.into());
+                }
+            };
             let cred_id = passkey.cred_id().to_vec();
 
             // Lost-reply recovery (ArkavoKit#109): until this finish's outcome is known,
@@ -737,7 +856,10 @@ pub async fn finish_register(
             // budget charge, which can stall. Removed below only on exits that
             // wrote nothing and once the write succeeded; never after an
             // ambiguous write error, and never when the handler is dropped.
-            mark_registration_pending(&app_state, &cred_id).await?;
+            if let Err(e) = mark_registration_pending(&app_state, &cred_id).await {
+                registration_refused(&app_state, new_account.as_ref()).await;
+                return Err(e);
+            }
 
             // Atomically consume and re-validate the registration ticket: one
             // ticket buys one account, and concurrent finish_register calls or
@@ -745,7 +867,7 @@ pub async fn finish_register(
             let ticket = match take_registration_ticket(&app_state, &session).await {
                 Ok(ticket) => ticket,
                 Err(refusal) => {
-                    clear_registration_pending(&app_state, &cred_id).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                     return Err(refusal);
                 }
             };
@@ -764,7 +886,7 @@ pub async fn finish_register(
                         "Registration cap reached for key {} between attest and finish",
                         ticket.key_id
                     );
-                    clear_registration_pending(&app_state, &cred_id).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                     return Err(WebauthnError::AttestationRequired(
                         TicketRefusal::RegistrationCap,
                     ));
@@ -775,14 +897,14 @@ pub async fn finish_register(
                         ticket.key_id
                     );
                     give_back_ticket(&app_state, &session, &ticket).await;
-                    clear_registration_pending(&app_state, &cred_id).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                     return Err(WebauthnError::AttestationRequired(
                         TicketRefusal::RateLimited { retry_after },
                     ));
                 }
                 Err(other) => {
                     give_back_ticket(&app_state, &session, &ticket).await;
-                    clear_registration_pending(&app_state, &cred_id).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                     return Err(WebauthnError::DynamoDBOperationError(Box::new(other)));
                 }
             };
@@ -799,13 +921,14 @@ pub async fn finish_register(
                             "Successfully created account and stored credential for user: {}",
                             username
                         );
+                        clear_registration_open(&app_state, &user_id).await;
                     }
                     Err(DynamoDBError::LinkConflict) => {
                         // The handle's conditional write refused the whole
                         // transaction: nothing was written.
                         warn!("Registration race lost for handle of {}", username);
                         refund_registration(&app_state, &session, &ticket, &charged).await;
-                        clear_registration_pending(&app_state, &cred_id).await;
+                        nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                         return Err(WebauthnError::UsernameUnavailable);
                     }
                     Err(e) => {
@@ -850,7 +973,7 @@ pub async fn finish_register(
                             user_id
                         );
                         refund_registration(&app_state, &session, &ticket, &charged).await;
-                        clear_registration_pending(&app_state, &cred_id).await;
+                        nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                         return Err(WebauthnError::AccountExistsAuthRequired);
                     }
                     Err(e) => {
@@ -968,6 +1091,7 @@ pub async fn finish_register(
         }
         Err(error) => {
             error!("WebAuthn registration failed for {}: {:?}", username, error);
+            registration_refused(&app_state, new_account.as_ref()).await;
             Err(WebauthnError::WebAuthnError(error.to_string()))
         }
     }
@@ -1275,11 +1399,35 @@ async fn finish_discoverable_authentication(
                     retry_after: PENDING_UNREADABLE_RETRY_SECONDS,
                 });
             }
-            Ok(Some(RegistrationMark::Stored) | None) => app_state
-                .db_store
-                .get_user_by_id(&user_id)
-                .await
-                .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?,
+            Ok(Some(RegistrationMark::Stored) | None) => {
+                let record = app_state
+                    .db_store
+                    .get_user_by_id(&user_id)
+                    .await
+                    .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
+                // A finish that has not put its marker yet (its request still
+                // arriving, or not sent) is seen only through the ceremony
+                // that issued this user handle.
+                if !holds_passkey(record.as_ref(), cred_id) {
+                    match registration_open(app_state, &user_id).await {
+                        Ok(None) => {}
+                        Ok(Some(retry_after)) => {
+                            warn!(
+                                "Passkey of {} is not stored; a registration for it is open",
+                                user_id
+                            );
+                            return Err(WebauthnError::RegistrationPending { retry_after });
+                        }
+                        Err(e) => {
+                            error!("Open-registration check for {} failed: {}", user_id, e);
+                            return Err(WebauthnError::RegistrationPending {
+                                retry_after: PENDING_UNREADABLE_RETRY_SECONDS,
+                            });
+                        }
+                    }
+                }
+                record
+            }
         }
     };
 
@@ -1743,17 +1891,22 @@ const REGISTRATION_PENDING_MESSAGE: &str = "A registration of this passkey may s
      post the same assertion again, or sign in again, after Retry-After seconds";
 
 /// 503: the outcome is not known yet, and will be within `retry_after`.
+/// Every such answer is built here, so each carries `Retry-After` as integer
+/// seconds within the bounds.
 fn registration_pending_response(retry_after: i64) -> Response {
     let body = serde_json::json!({
         "error": "registration_pending",
         "message": REGISTRATION_PENDING_MESSAGE,
     });
     let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
-    if let Ok(value) = HeaderValue::from_str(&retry_after.max(1).to_string()) {
-        response
-            .headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, value);
-    }
+    let retry_after = retry_after.clamp(
+        REGISTRATION_PENDING_MIN_RETRY_SECONDS,
+        REGISTRATION_PENDING_MAX_RETRY_SECONDS,
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from(retry_after),
+    );
     response
 }
 
@@ -2107,6 +2260,65 @@ mod tests {
         );
     }
 
+    /// Clients read `Retry-After` as integer seconds only (a date or a
+    /// missing header is a fixed default), and take a later 404 as final
+    /// after it: every 503 `registration_pending` carries one, 5 to 90.
+    #[test]
+    fn every_registration_pending_answer_carries_integer_seconds_in_bounds() {
+        for asked in [i64::MIN, -1, 0, 1, 4, 5, 42, 90, 91, 690, i64::MAX] {
+            let response =
+                WebauthnError::RegistrationPending { retry_after: asked }.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let header = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap_or_else(|| panic!("no Retry-After for {asked}"))
+                .to_str()
+                .unwrap();
+            assert!(header.bytes().all(|b| b.is_ascii_digit()), "{header}");
+            let seconds: i64 = header.parse().unwrap();
+            assert!(
+                (REGISTRATION_PENDING_MIN_RETRY_SECONDS..=REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+                    .contains(&seconds),
+                "{asked} gave {seconds}"
+            );
+        }
+    }
+
+    /// The time left until a write can no longer land, at least 5 s and at
+    /// most the settle time.
+    #[test]
+    fn retry_after_is_the_time_left_within_bounds() {
+        let now = 1_800_000_000;
+        assert_eq!(retry_after_until(now + REGISTRATION_OPEN_SECONDS, now), 90);
+        assert_eq!(retry_after_until(now + 90, now), 90);
+        assert_eq!(retry_after_until(now + 20, now), 20);
+        assert_eq!(retry_after_until(now + 2, now), 5);
+        assert_eq!(retry_after_until(now - 10, now), 5);
+    }
+
+    /// An open-registration mark answers the time until it lapses, capped at
+    /// the settle time, until the new account's write removes it.
+    #[tokio::test]
+    async fn an_open_registration_mark_answers_its_time_left() {
+        unsafe {
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
+        }
+        let app_state = crate::test_helpers::build_test_app_state().await;
+        let (user, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(registration_open(&app_state, &user).await, Ok(None));
+        mark_registration_open(&app_state, &user).await.unwrap();
+        assert_eq!(
+            registration_open(&app_state, &user).await,
+            Ok(Some(REGISTRATION_PENDING_MAX_RETRY_SECONDS))
+        );
+        assert_eq!(registration_open(&app_state, &other).await, Ok(None));
+        clear_registration_open(&app_state, &user).await;
+        assert_eq!(registration_open(&app_state, &user).await, Ok(None));
+    }
+
     /// The marker answers until cleared, with a `Retry-After` within the
     /// settle time; keyed by the credential, so another passkey has none.
     #[tokio::test]
@@ -2125,7 +2337,10 @@ mod tests {
         else {
             panic!("marked as writing");
         };
-        assert!((1..=REGISTRATION_SETTLE_SECONDS).contains(&retry_after));
+        assert!(
+            (REGISTRATION_PENDING_MIN_RETRY_SECONDS..=REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+                .contains(&retry_after)
+        );
         assert_eq!(registration_mark(&app_state, other).await, Ok(None));
         mark_registration_stored(&app_state, cred).await;
         assert_eq!(
