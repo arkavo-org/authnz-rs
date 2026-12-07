@@ -41,7 +41,10 @@ paths:
   `LIVE_ROW AND (attribute_not_exists(app_store.#otid) OR
   app_store.#otid.last_signed_at <= :signed)`. Order is by `last_signed_at`
   (Apple's `signedDate`) per otid, never by JWS bytes (an ECDSA signature is
-  malleable); the JWS is not stored. Read with the suspension in one
+  malleable); the JWS is not stored. A step refused with
+  `TransactionConflictException` (a link bind's condition check on the same
+  row, e.g. parallel restore posts) makes the whole write run once more
+  after about 100 ms (`DynamoDBError::TransactionConflict`, 0.52.2). Read with the suspension in one
   `consistent_read(true)` `GetItem` (`get_publishing_state`). The entitlement
   derived from it is never stored. It also holds the account's creator
   subscriptions as a buyer (#189): records whose `product_id` is a creator

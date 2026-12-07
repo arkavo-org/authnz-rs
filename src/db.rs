@@ -233,6 +233,13 @@ pub enum DynamoDBError {
     #[error("conditional write rejected")]
     ConditionalConflict,
 
+    /// The item is part of a DynamoDB transaction still in flight
+    /// (`TransactionConflictException`), so nothing was written. Transient:
+    /// the write may be tried again once that transaction ends. Reported
+    /// only by the App Store state write, which retries it once.
+    #[error("item is part of an ongoing transaction")]
+    TransactionConflict,
+
     /// The attested key has exhausted its rolling-window registration
     /// budget ([`crate::constants::ATTEST_REG_PER_WINDOW`]). Transient: the
     /// window rolls over, so `retry_after` (seconds) is a meaningful
