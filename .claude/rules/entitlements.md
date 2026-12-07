@@ -143,6 +143,15 @@ paths:
   and catalog metadata with it (tdf-iroh-s3#38). The platform defines it with
   no listed values, `anyOf` (opentdf-platform#64). No viewer is granted
   another creator's value yet.
+- **Official attribute** (#191, `constants::OFFICIAL_ATTRIBUTE`):
+  `https://arkavo.net/attr/official/value/<account id>` seals what an
+  operator's own account publishes for every signed-in person. The
+  platform grants it from its own fixed source (read to every person,
+  publish to that account; owner decision 2026-12-07). Identity holds no
+  "official" concept and never emits, stores or delegates it
+  (`is_never_stored`): `validate_fqns` refuses it, `effective_entitlements`
+  drops a stored copy, and the `credentials` read strips one
+  (`db::strip_never_stored`) so no delegation can name it.
 
 ## creator_access.rs: Creator subscriptions (#189)
 

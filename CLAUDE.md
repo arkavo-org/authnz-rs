@@ -141,7 +141,9 @@ holds only what applies across modules.
   (`constants::is_derived_only`). Online play rides only in tokens that
   expire within an hour. `https://arkavo.net/attr/purchase/` is never
   stored or emitted (`constants::is_never_stored`): the platform grants it
-  after asking `GET /accounts/:buyer/purchases/:creator` (#189).
+  after asking `GET /accounts/:buyer/purchases/:creator` (#189). Nor is
+  `https://arkavo.net/attr/official/` (#191): the platform grants it from
+  its own source, and identity never mints it.
 - **The `moderator` role rides only person tokens that expire within an
   hour** (passkey auth, its renewal, OIDC access and id tokens), read from
   the `credentials` row at each mint. Never a registration, DeviceCheck or

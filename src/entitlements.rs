@@ -407,6 +407,49 @@ mod tests {
         );
     }
 
+    /// Identity never stores, emits or delegates the official attribute: the
+    /// platform grants it from its own source (#191).
+    #[test]
+    fn the_official_attribute_is_never_stored_emitted_or_delegated() {
+        let fqn = format!(
+            "{}value/{}",
+            crate::constants::OFFICIAL_ATTRIBUTE,
+            uuid::Uuid::new_v4()
+        );
+        for variant in [
+            fqn.clone(),
+            fqn.replace("arkavo.net", "Arkavo.NET"),
+            fqn.replace("arkavo.net", "arkavo.net:443"),
+        ] {
+            assert!(crate::constants::is_never_stored(&variant), "{variant}");
+        }
+        assert!(!crate::constants::is_derived_only(&fqn));
+        assert!(!crate::constants::is_never_stored(
+            "https://arkavo.net/attr/officials/value/x"
+        ));
+        assert!(matches!(
+            validate_fqns(&[ENTITLEMENT_READ.into(), fqn.clone()]),
+            Err(EntitlementError::NeverStored(f)) if f == fqn
+        ));
+        // A copy stored before this refusal reaches no token...
+        let claims = crate::cwt::ArkavoUserClaims {
+            account_id: uuid::Uuid::new_v4().to_string(),
+            roles: vec!["user".into()],
+            entitlements: vec![ENTITLEMENT_READ.into(), fqn.clone()],
+            derived_entitlements: vec![],
+            patreon: None,
+        };
+        assert_eq!(
+            claims.effective_entitlements(),
+            vec![ENTITLEMENT_READ.to_string()]
+        );
+        // ...and no delegation: the credentials read drops it.
+        assert_eq!(
+            crate::db::strip_never_stored(vec![ENTITLEMENT_READ.into(), fqn], &"test"),
+            vec![ENTITLEMENT_READ.to_string()]
+        );
+    }
+
     const ENTITLEMENT_READ: &str = "https://arkavo.ai/attr/action/value/read";
 
     #[test]
