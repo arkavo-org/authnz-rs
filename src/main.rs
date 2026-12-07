@@ -766,14 +766,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Set up Redis Client using fred (created before AppState so
     // `ephemeral_store` shares the same connection pool).
-    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
-    let redis_config = fred::types::RedisConfig::from_url(&redis_url).unwrap_or_else(|_| {
-        log::warn!(
-            "Invalid REDIS_URL '{}', falling back to default config",
-            redis_url
-        );
-        fred::types::RedisConfig::default()
-    });
+    // Unset is the local default; a set value that does not parse fails
+    // startup, and is never logged (it may hold a password).
+    let redis_config = ephemeral::redis_config_from_env(env::var("REDIS_URL").ok().as_deref())?;
     let reconnect_policy = fred::types::ReconnectPolicy::new_exponential(0, 100, 5_000, 2);
     let redis_client =
         fred::clients::RedisClient::new(redis_config, None, None, Some(reconnect_policy));
