@@ -173,13 +173,13 @@ The ticket lives in the session for **600 seconds** and is spent by exactly one 
   | 200 with `X-Auth-Token` | Yes. |
   | 500 `{"error":"registered","message":"Account created; sign in"}` | Yes, but no token came back. Sign in name-free. Also the answer to a repeated delivery of a request that stored it. |
   | 400 `WebAuthn operation failed: …` or a JSON body rejection; 401 `CWT error: …` (the passkey's key cannot be bound into a token); 401 `Account exists; authenticate (X-Auth-Token) to add a passkey`; 403 ticket codes; 409 `Username is not available`; 429 `rate_limited`; 500 `Deserializing Session failed: …` or `Session operation failed: …` | No. |
-  | 500 `Corrupt Session` | No, with one exception: a repeat of the same request that arrives while the first is between taking the ceremony and marking it, a few milliseconds. Any later repeat, within 90 s of the first's write, answers 500 `registered` or 503 `registration_pending` instead. So never re-send `POST /register` yourself. |
+  | 500 `Corrupt Session` | Unknown: recover as below. Usually nothing was stored (no ceremony open: a lost cookie, a restart, a lapsed ceremony), but a repeated delivery of the same request gets it too, and the client cannot know whether its network stack sent the request twice. Within 90 s of the first's write a repeat mostly answers 500 `registered` or 503 `registration_pending` instead, but not while the first is between taking the ceremony and marking it (two Redis commands, at worst the 60 s request deadline), nor after the mark lapses. Never re-send `POST /register` yourself. |
   | 503 `{"error":"registration_pending"}` with `Retry-After` | Unknown: a repeat of a request that may still write it. Recover as below. |
   | 500 `Database operation failed: …` or `Service setup incomplete: …`; 503 `{"error":"timeout"}`; no reply; any other 5xx | Unknown: recover as below. |
 
   Before 0.53.1, a 401 `CWT error`, a 500 `Missing token`, a 401 `Account exists…` (after a
   retried write on a legacy row) and a 500 `Corrupt Session` (on a repeated delivery) could all
-  follow a stored passkey.
+  follow a stored passkey. Since 0.53.1 only the rows marked "Unknown" can.
 - **Recovering an unknown outcome: do not register again.** Sign in name-free
   (`GET`/`POST /authenticate`) with the passkey just created:
   - **200:** the account exists.

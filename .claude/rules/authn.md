@@ -67,8 +67,12 @@ paths:
   or the state already taken) answers from the marker of the credential id
   in its body (unverified; it only picks the marker): stored ⇒ 500
   `registered`, writing ⇒ 503 `registration_pending`, none ⇒ 500 `Corrupt
-  Session`, unreadable ⇒ 503 with `Retry-After` 5. So a repeated delivery
-  of the same request never hides what the first did.
+  Session`, unreadable ⇒ 503 with `Retry-After` 5. A repeat that arrives
+  while the first is between taking the ceremony and putting its marker
+  (two Redis commands, no command timeout) or after the marker lapsed still
+  gets `Corrupt Session`, so the contract lists it as unknown. Making it
+  exact would need a mark put before the ceremony is taken (proposed, not
+  built).
 - Client requests `/register/:username?handle=...&did=...`
 - Validates DID format and handle consistency, after the ticket: a bad
   `did` or a `handle` not starting with the username is 400 (500 before
