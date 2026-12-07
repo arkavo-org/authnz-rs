@@ -684,6 +684,8 @@ pub struct VerifiedNotification {
     /// date, or cleared) when the notification carries renewal info, `Keep`
     /// when it does not.
     pub grace: GraceUpdate,
+    /// The renewal info's `autoRenewStatus`; `None` without renewal info.
+    pub will_renew: Option<bool>,
 }
 
 /// `Xcode` and `LocalTesting` payloads are unsigned, so they are refused
@@ -801,6 +803,10 @@ pub(crate) struct RenewalInfo {
     pub original_transaction_id: Option<String>,
     pub environment: Option<Environment>,
     pub grace_expires_at: Option<i64>,
+    /// `autoRenewStatus`: `1` renews, `0` does not. Absent or any other
+    /// value: unknown. A display hint, so it never refuses the notification
+    /// (a refund or revocation must still land).
+    pub will_renew: Option<bool>,
 }
 
 pub(crate) fn decode_renewal_info(
@@ -832,6 +838,11 @@ pub(crate) fn decode_renewal_info(
         original_transaction_id,
         environment,
         grace_expires_at: seconds_field(&payload, "gracePeriodExpiresDate")?,
+        will_renew: match payload.get("autoRenewStatus").and_then(Value::as_i64) {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
     })
 }
 
@@ -870,6 +881,7 @@ pub(crate) fn decode_notification(
             environment: None,
             transaction: None,
             grace: GraceUpdate::Keep,
+            will_renew: None,
         });
     };
 
@@ -900,7 +912,7 @@ pub(crate) fn decode_notification(
     // Renewal info only qualifies a transaction; without one there is
     // nothing to apply it to. Only renewal info speaks about the grace
     // period, so a notification without it leaves a stored grace alone.
-    let grace = match (&transaction, data.get("signedRenewalInfo")) {
+    let (grace, will_renew) = match (&transaction, data.get("signedRenewalInfo")) {
         (Some(tx), Some(renewal)) => {
             let renewal =
                 decode_renewal_info(cfg, renewal.as_str().ok_or(AppStoreError::Malformed)?)?;
@@ -912,9 +924,12 @@ pub(crate) fn decode_notification(
             if renewal.environment.is_some_and(|e| e != tx.environment) {
                 return Err(AppStoreError::WrongEnvironment);
             }
-            GraceUpdate::Set(renewal.grace_expires_at)
+            (
+                GraceUpdate::Set(renewal.grace_expires_at),
+                renewal.will_renew,
+            )
         }
-        _ => GraceUpdate::Keep,
+        _ => (GraceUpdate::Keep, None),
     };
 
     Ok(VerifiedNotification {
@@ -922,6 +937,7 @@ pub(crate) fn decode_notification(
         environment: Some(environment),
         transaction,
         grace,
+        will_renew,
     })
 }
 
@@ -982,6 +998,7 @@ fn sandbox_tx_may_move_from(stored: &AppStoreRecord, tx: &VerifiedTransaction) -
         grace_expires_at: None,
         revoked_at: tx.revoked_at,
         last_signed_at: tx.signed_at,
+        will_renew: None,
     };
     if crate::db::app_store_is_past_period(stored, &incoming) {
         return false;
@@ -1190,6 +1207,8 @@ async fn post_transaction(
         grace_expires_at: None,
         revoked_at: tx.revoked_at,
         last_signed_at: tx.signed_at,
+        // The app posts no renewal info: keep what a notification said.
+        will_renew: None,
     };
     match app_state
         .db_store
@@ -1425,6 +1444,7 @@ async fn post_notification(
         },
         revoked_at: tx.revoked_at,
         last_signed_at: tx.signed_at,
+        will_renew: notification.will_renew,
     };
     match store
         .put_app_store_state(&owner, &record, notification.grace)

@@ -193,7 +193,11 @@ lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
   deleted buyer or creator, buyer = creator); 401 means re-mint the
   service token. Strongly consistent, no cache at identity.
 - `GET /creator-access/purchases` (passkey CWT): per creator
-  `{creator, expires_at, active, creator_live}`, listed until
+  `{creator, expires_at, active, will_renew, creator_live}` (`will_renew`,
+  0.54.0: Apple's `autoRenewStatus` from the last notification's renewal
+  info, of the record giving `expires_at`; `null` until one arrives; stored
+  as a Set-only key of the `app_store` record, so the app's post keeps it),
+  listed until
   `CREATOR_ACCESS_LISTED_SECONDS` (90 d) after the access ended; all
   refunded ⇒ left out. `creator_live: false` tells the app to have the
   buyer cancel: Apple keeps billing a deleted creator's subscribers.

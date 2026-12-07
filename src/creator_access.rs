@@ -47,19 +47,39 @@ pub(crate) fn ends_at(record: &AppStoreRecord) -> i64 {
         .max(record.grace_expires_at.unwrap_or(i64::MIN))
 }
 
+/// The buyer's access to one creator: when it ends, and whether the
+/// subscription that gives that end renews then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Access {
+    ends_at: i64,
+    /// From the record that gives [`Access::ends_at`]; `None` until a
+    /// notification's renewal info has said.
+    will_renew: Option<bool>,
+}
+
 /// When the buyer's access to each creator ends, over the records that still
 /// count: an unrevoked record of a creator product, in an app that still has
 /// the creator-access prefix and accepts its environment. The latest end per
-/// creator.
-fn access_by_creator(cfg: &AppStoreConfig, records: &[AppStoreRecord]) -> BTreeMap<Uuid, i64> {
-    let mut ends = BTreeMap::new();
+/// creator, with that record's `will_renew`.
+fn access_by_creator(cfg: &AppStoreConfig, records: &[AppStoreRecord]) -> BTreeMap<Uuid, Access> {
+    let mut access: BTreeMap<Uuid, Access> = BTreeMap::new();
     for record in records.iter().filter(|r| r.revoked_at.is_none()) {
         if let Some(creator) = cfg.creator_of(record) {
-            let end = ends.entry(creator).or_insert(i64::MIN);
-            *end = (*end).max(ends_at(record));
+            let this = Access {
+                ends_at: ends_at(record),
+                will_renew: record.will_renew,
+            };
+            access
+                .entry(creator)
+                .and_modify(|best| {
+                    if this.ends_at > best.ends_at {
+                        *best = this;
+                    }
+                })
+                .or_insert(this);
         }
     }
-    ends
+    access
 }
 
 fn internal(what: &str, e: &DynamoDBError) -> Response {
@@ -84,6 +104,11 @@ struct OwnPurchase {
     creator: Uuid,
     expires_at: i64,
     active: bool,
+    /// Whether the subscription renews at `expires_at`: Apple's
+    /// `autoRenewStatus` from the last notification with renewal info;
+    /// `null` until one has arrived. The app shows "Renews", "Ends" or
+    /// "Active until" from it.
+    will_renew: Option<bool>,
     /// `false` once the creator's account is deleted: Apple keeps billing
     /// until the buyer cancels, and the platform grants nothing, so the app
     /// tells the buyer.
@@ -122,7 +147,8 @@ pub(crate) async fn own_purchases_handler(
     let now = chrono::Utc::now().timestamp();
     let listed_from = now.saturating_sub(CREATOR_ACCESS_LISTED_SECONDS);
     let mut purchases = Vec::new();
-    for (creator, expires_at) in access_by_creator(cfg, &state.app_store) {
+    for (creator, access) in access_by_creator(cfg, &state.app_store) {
+        let expires_at = access.ends_at;
         if expires_at < listed_from {
             continue;
         }
@@ -134,6 +160,7 @@ pub(crate) async fn own_purchases_handler(
             creator,
             expires_at,
             active: now < expires_at,
+            will_renew: access.will_renew,
             creator_live,
         });
     }
@@ -190,7 +217,7 @@ pub async fn purchase_lookup_handler(
     let now = chrono::Utc::now().timestamp();
     let Some(expires_at) = access_by_creator(cfg, &state.app_store)
         .get(&creator)
-        .copied()
+        .map(|access| access.ends_at)
         .filter(|end| now < *end)
     else {
         return StatusCode::NOT_FOUND.into_response();

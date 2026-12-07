@@ -872,6 +872,37 @@ fn only_renewal_info_sets_or_clears_the_grace() {
     );
 }
 
+/// `autoRenewStatus` rides the renewal info: 1 renews, 0 does not; absent,
+/// no renewal info or any other value is unknown, never a refusal (a refund
+/// in the same notification must still land).
+#[test]
+fn renewal_info_carries_the_auto_renew_status() {
+    let fx = fixture(Options::default());
+    let cfg = AppStoreConfig::for_tests(fx.root_der.clone());
+    let status = |value: Value| {
+        decode_renewal_info(&cfg, &renewal(&fx, json!({ "autoRenewStatus": value })))
+            .map(|info| info.will_renew)
+    };
+    assert_eq!(status(json!(1)), Ok(Some(true)));
+    assert_eq!(status(json!(0)), Ok(Some(false)));
+    assert_eq!(status(Value::Null), Ok(None));
+    assert_eq!(status(json!("1")), Ok(None));
+    assert_eq!(status(json!(2)), Ok(None));
+
+    let without = notification(&fx, "REFUND", notification_data(&fx, "Sandbox"));
+    assert_eq!(
+        decode_notification(&cfg, &without).unwrap().will_renew,
+        None
+    );
+    let mut data = notification_data(&fx, "Sandbox");
+    data["signedRenewalInfo"] = json!(renewal(&fx, json!({ "autoRenewStatus": 0 })));
+    let disabled = notification(&fx, "DID_CHANGE_RENEWAL_STATUS", data);
+    assert_eq!(
+        decode_notification(&cfg, &disabled).unwrap().will_renew,
+        Some(false)
+    );
+}
+
 #[test]
 fn summary_notification_decodes_without_a_transaction() {
     let fx = fixture(Options::default());
@@ -985,6 +1016,7 @@ mod active_rule {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: NOW - 100,
+            will_renew: None,
         }
     }
 
@@ -1706,6 +1738,7 @@ mod transactions_route {
             grace_expires_at: Some(now + 3_600),
             revoked_at: None,
             last_signed_at: now + 60,
+            will_renew: None,
         };
         assert_eq!(
             h.store
@@ -1905,6 +1938,7 @@ mod transactions_route {
             grace_expires_at: Some(now + 3_600),
             revoked_at: None,
             last_signed_at: now - 100,
+            will_renew: None,
         };
         h.store
             .put_app_store_state(&id, &stored, GraceUpdate::Set(stored.grace_expires_at))
@@ -2971,6 +3005,7 @@ mod several_apps {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: NOW - 100,
+            will_renew: None,
         }
     }
 
@@ -3630,6 +3665,7 @@ mod creator_access_config {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: 1,
+            will_renew: None,
         };
         assert_eq!(cfg.grant_of(&record), Some(Grant::CreatorAccess));
         assert_eq!(cfg.creator_of(&record), Some(creator));
@@ -3939,6 +3975,7 @@ mod creator_access_routes {
                 "creator": creator.to_string(),
                 "expires_at": ends,
                 "active": true,
+                "will_renew": null,
                 "creator_live": true,
             }]})
         );
@@ -4053,8 +4090,100 @@ mod creator_access_routes {
                 "creator": creator2.to_string(),
                 "expires_at": lapsed["expiresDate"].as_i64().unwrap() / 1000,
                 "active": false,
+                "will_renew": null,
                 "creator_live": true,
             }]})
+        );
+    }
+
+    /// The buyer's list says whether each subscription renews, from the
+    /// last notification's renewal info; the app's own post keeps it.
+    #[tokio::test]
+    async fn will_renew_follows_the_renewal_info() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let tx = subscription(&buyer, &creator);
+        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let will_renew = |listed: Value| listed["purchases"][0]["will_renew"].clone();
+        assert_eq!(will_renew(own(&h, &buyer).await), Value::Null);
+
+        // The buyer turns auto-renew off.
+        let mut off = tx.clone();
+        off["signedDate"] = json!(now_ms() - 30_000);
+        let original = tx["originalTransactionId"].clone();
+        assert_eq!(
+            notify(
+                &h,
+                &notice(
+                    &h,
+                    "DID_CHANGE_RENEWAL_STATUS",
+                    &off,
+                    Some(json!({ "originalTransactionId": original, "autoRenewStatus": 0 })),
+                ),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(will_renew(own(&h, &buyer).await), json!(false));
+
+        // The app posts the transaction again, with no renewal info.
+        let mut again = tx.clone();
+        again["signedDate"] = json!(now_ms() - 20_000);
+        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&again, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(will_renew(own(&h, &buyer).await), json!(false));
+
+        // And back on.
+        let mut on = tx.clone();
+        on["signedDate"] = json!(now_ms() - 10_000);
+        assert_eq!(
+            notify(
+                &h,
+                &notice(
+                    &h,
+                    "DID_CHANGE_RENEWAL_STATUS",
+                    &on,
+                    Some(json!({ "originalTransactionId": original, "autoRenewStatus": 1 })),
+                ),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(will_renew(own(&h, &buyer).await), json!(true));
+    }
+
+    /// A notification signed before what is stored is refused whole, its
+    /// renewal info included, as for the grace: `will_renew` is left as it
+    /// was until a newer notification says.
+    #[tokio::test]
+    async fn a_stale_notification_leaves_will_renew() {
+        let Some(h) = harness() else { return };
+        let (buyer, creator) = (h.user().await, h.user().await);
+        let mut tx = subscription(&buyer, &creator);
+        tx["signedDate"] = json!(now_ms() - 10_000);
+        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let mut older = tx.clone();
+        older["signedDate"] = json!(now_ms() - 30_000);
+        let original = tx["originalTransactionId"].clone();
+        assert_eq!(
+            notify(
+                &h,
+                &notice(
+                    &h,
+                    "DID_CHANGE_RENEWAL_STATUS",
+                    &older,
+                    Some(json!({ "originalTransactionId": original, "autoRenewStatus": 0 })),
+                ),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            own(&h, &buyer).await["purchases"][0]["will_renew"],
+            Value::Null
         );
     }
 

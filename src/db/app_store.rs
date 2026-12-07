@@ -57,6 +57,12 @@ pub struct AppStoreRecord {
     pub grace_expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub last_signed_at: i64,
+    /// Apple's `autoRenewStatus` from the last renewal info a notification
+    /// carried with this subscription's transaction: whether it renews at
+    /// `expires_at`. `None` until one has. Only renewal info speaks about
+    /// it, so a write with `None` (the app's post, a notification without
+    /// renewal info) leaves the stored value alone; it is never removed.
+    pub will_renew: Option<bool>,
 }
 
 /// Outcome of [`DynamoDBStore::bind_app_store_link`].
@@ -146,6 +152,9 @@ fn to_attr(rec: &AppStoreRecord) -> AttributeValue {
         m.insert("revoked_at".to_string(), n(r));
     }
     m.insert("last_signed_at".to_string(), n(rec.last_signed_at));
+    if let Some(w) = rec.will_renew {
+        m.insert("will_renew".to_string(), AttributeValue::Bool(w));
+    }
     AttributeValue::M(m)
 }
 
@@ -178,6 +187,9 @@ fn from_attr(otid: &str, v: &AttributeValue) -> Option<AppStoreRecord> {
         grace_expires_at: optional("grace_expires_at")?,
         revoked_at: optional("revoked_at")?,
         last_signed_at: num("last_signed_at")?,
+        // A display hint, never a grant: an unreadable one is unknown rather
+        // than a malformed record, which would grant nothing.
+        will_renew: m.get("will_renew").and_then(|v| v.as_bool().ok()).copied(),
     })
 }
 
@@ -703,6 +715,10 @@ impl DynamoDBStore {
             Some(_) => sets.push(format!("{entry}.#rev = :rev")),
             None => removes.push(format!("{entry}.#rev")),
         }
+        // Set only: `None` keeps what renewal info last said.
+        if rec.will_renew.is_some() {
+            sets.push(format!("{entry}.#wr = :wr"));
+        }
         match grace {
             GraceUpdate::Keep => {}
             GraceUpdate::Set(Some(_)) => sets.push(format!("{entry}.#grace = :grace")),
@@ -812,6 +828,11 @@ impl DynamoDBStore {
                 update = update.expression_attribute_names("#grace", "grace_expires_at");
             }
             GraceUpdate::Keep => {}
+        }
+        if let Some(w) = rec.will_renew {
+            update = update
+                .expression_attribute_names("#wr", "will_renew")
+                .expression_attribute_values(":wr", AttributeValue::Bool(w));
         }
         match update.send().await {
             Ok(_) => Ok(Ok(StateOutcome::Applied)),
@@ -1108,6 +1129,7 @@ mod tests {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: signed,
+            will_renew: None,
         }
     }
 

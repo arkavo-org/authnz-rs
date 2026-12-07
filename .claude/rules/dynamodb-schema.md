@@ -41,7 +41,12 @@ paths:
   expression attribute name). Each value: `product_id` (String),
   `environment` (`Production`|`Sandbox`), `expires_at` (Number),
   `grace_expires_at` (Number, optional), `revoked_at` (Number, optional),
-  `last_signed_at` (Number); all times unix seconds. Written by
+  `last_signed_at` (Number); all times unix seconds. `will_renew` (BOOL,
+  optional, 0.54.0): Apple's `autoRenewStatus` from the last notification
+  whose renewal info named it; only `SET`, never removed, so a write
+  without renewal info (the app's post) keeps it. A display hint for
+  `GET /creator-access/purchases`, never a grant: an unreadable one reads
+  as unknown, not as a malformed record. Written by
   `put_app_store_state` in two conditional `UpdateItem`s (DynamoDB rejects
   overlapping paths in one expression): `SET app_store = :empty` on `LIVE_ROW
   AND attribute_not_exists(app_store)`, then `SET app_store.#otid = :rec` on

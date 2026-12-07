@@ -375,6 +375,7 @@ mod app_store_source {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: signed,
+            will_renew: None,
         }
     }
 
@@ -1099,6 +1100,7 @@ mod online_play_source {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: Utc::now().timestamp(),
+            will_renew: None,
         };
         let out = f
             .store
@@ -1305,6 +1307,7 @@ mod paths {
                     grace_expires_at: None,
                     revoked_at: None,
                     last_signed_at: now,
+                    will_renew: None,
                 })
                 .into_iter()
                 .collect(),

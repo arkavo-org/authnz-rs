@@ -590,6 +590,7 @@ async fn an_account_that_may_publish_gets_the_pass_and_no_other_entitlement() {
                     grace_expires_at: None,
                     revoked_at: None,
                     last_signed_at: now,
+                    will_renew: None,
                 },
                 GraceUpdate::Keep,
             )

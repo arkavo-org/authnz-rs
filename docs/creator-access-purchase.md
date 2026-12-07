@@ -144,8 +144,22 @@ GET /creator-access/purchases
 X-Auth-Token: <the buyer's passkey auth CWT>
 ```
 
-`200 {"purchases": [{"creator", "expires_at", "active", "creator_live"}]}`:
+`200 {"purchases": [{"creator", "expires_at", "active", "will_renew", "creator_live"}]}`:
 one entry per creator the caller subscribes to, sorted by creator id.
+
+- **`will_renew`** (0.54.0): whether the subscription renews at
+  `expires_at`, from Apple's `autoRenewStatus` in the renewal info of the
+  last App Store notification for it (`DID_CHANGE_RENEWAL_STATUS`,
+  `SUBSCRIBED`, `DID_RENEW` and others carry it). `null` until such a
+  notification has arrived: the app's own post carries no renewal info, so
+  it needs the app's App Store Server Notifications URL pointing at
+  identity. Taken from the record that gives `expires_at`. A notification
+  whose transaction is signed before the stored one (the app posted a newer
+  copy first) is ignored whole, as for the grace, until a newer one says.
+  A value other than 0 or 1 reads as `null`. Suggested
+  wording: `true` "Renews <date>", `false` "Ends <date>", `null` "Active
+  until <date>". Don't read it from StoreKit: its status is the Apple
+  Account's, not the Arkavo account's.
 
 - **Lapsed subscriptions:** listed until 90 days after the access ended, so
   the app can offer to renew.
@@ -182,7 +196,8 @@ one entry per creator the caller subscribes to, sorted by creator id.
 
 - **No new table or attribute.** The subscription is the Creator
   membership's: an `appstore#<original_transaction_id>` link row, and a
-  record in the buyer's `app_store` map.
+  record in the buyer's `app_store` map. The record's `will_renew` (BOOL,
+  0.54.0) is a key inside that map value.
 - **Kept apart from entitlements.** A creator record never counts toward
   an entitlement. See `.claude/rules/dynamodb-schema.md`.
 
