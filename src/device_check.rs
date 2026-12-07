@@ -381,8 +381,10 @@ pub const SESSION_REG_CHALLENGE_KEY: &str = "reg_attest_challenge";
 /// Session key holding the ticket an attested caller spends at `/register`.
 pub const SESSION_REG_TICKET_KEY: &str = "reg_attest_ticket";
 
-/// How long an attested registration ticket remains spendable.
-const REG_TICKET_TTL_SECONDS: i64 = 300;
+/// How long an attested registration ticket remains spendable: the WebAuthn
+/// ceremony's lifetime (#193), so a ticket outlives any ceremony it admits.
+pub(crate) const REG_TICKET_TTL_SECONDS: i64 = 600;
+const _: () = assert!(REG_TICKET_TTL_SECONDS >= crate::ephemeral::WEBAUTHN_CEREMONY_TTL_SECONDS);
 
 /// Proof that a caller attested, spendable once at `/register`.
 ///
@@ -1485,13 +1487,16 @@ async fn authenticate_for_username(
     let claims = verify_inbound_token(app_state, token)?;
     let token_user_id = Uuid::parse_str(&claims.sub).map_err(|_| DeviceCheckError::UserNotFound)?;
 
+    // The account by the token's `sub`, a consistent read (#193): the
+    // `username-index` GSI lags, so a seconds-old account read by name was
+    // not found. The path still has to name that account.
     let user = app_state
         .db_store
-        .get_user_by_name(username)
+        .get_user_by_id(&token_user_id)
         .await
         .map_err(|e| DeviceCheckError::DynamoDBOperationError(Box::new(e)))?
         .ok_or(DeviceCheckError::UserNotFound)?;
-    if token_user_id != user.user_id {
+    if user.username != username {
         return Err(DeviceCheckError::UserNotFound);
     }
     Ok(user.user_id)

@@ -49,6 +49,17 @@ pub use session::{Session, SessionOpened};
 /// registration and reading a row from before the `handle` attribute; every
 /// other path reads [`UserCredentials::handle`], because the username is a
 /// changeable label and the handle is permanent (#132).
+/// What [`DynamoDBStore::handle_row_state`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleRowState {
+    /// No row: the handle was never issued.
+    Absent,
+    /// Retired by an account deletion: never issued again.
+    Retired,
+    /// An account's, or a legacy seed.
+    Issued,
+}
+
 pub fn handle_for_new_account(username: &str) -> String {
     format!("{}.arkavo.social", username.to_lowercase())
 }
@@ -778,6 +789,27 @@ impl DynamoDBStore {
             .await
             .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
         Ok(result.item.is_some())
+    }
+
+    /// The kind of row `handle` has in the handles table (#193's name
+    /// check): none, one retired by a deletion, or another (an account's or
+    /// a legacy seed). Strongly consistent, like [`Self::handle_has_row`].
+    pub async fn handle_row_state(&self, handle: &str) -> Result<HandleRowState, DynamoDBError> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.handles_table)
+            .key("handle", AttributeValue::S(handle.to_lowercase()))
+            .projection_expression("handle, retired_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
+        Ok(match result.item {
+            None => HandleRowState::Absent,
+            Some(item) if item.contains_key("retired_at") => HandleRowState::Retired,
+            Some(_) => HandleRowState::Issued,
+        })
     }
 
     /// Point identity links at another table, to make their writes fail.
@@ -2206,6 +2238,31 @@ impl DynamoDBStore {
         // retry_after is appropriate rather than the window-remainder value
         // used for a genuine policy refusal above.
         Err(DynamoDBError::RateLimited { retry_after: 1 })
+    }
+
+    /// Give back the slot [`Self::reserve_attest_registration`] took, when
+    /// the registration it was taken for wrote nothing and its ticket goes
+    /// back for a retry, which takes a slot again (#193). Conditional on the
+    /// count still being the one that reservation set, so a later
+    /// reservation is never undone: a lost race keeps the charge.
+    pub async fn release_attest_registration(
+        &self,
+        charged: &AttestKeyRecord,
+    ) -> Result<(), DynamoDBError> {
+        if charged.registrations == 0 {
+            return Ok(());
+        }
+        let previous = AttestKeyRecord {
+            registrations: charged.registrations - 1,
+            ..charged.clone()
+        };
+        match self
+            .update_attest_key_record(&previous, charged.registrations)
+            .await
+        {
+            Ok(()) | Err(DynamoDBError::ConditionalConflict) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     // ------------------------------------------------------------------

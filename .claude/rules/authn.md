@@ -19,13 +19,36 @@ paths:
 
 ## Registration Flow
 
+- **The name is decided before the ticket** (#193, owner decision
+  2026-12-07, reversing the ticket-first rule): `authn::name_status` is the
+  one decision, read by `start_register` and by `GET
+  /register/available/:username` (no ticket, token or cookie; its own
+  `name_check` rate-limit group; `{available, reason}` with `taken`,
+  `retired`, `invalid`, `reserved`; 503 `unavailable` on a storage fault).
+  A test pins that the availability answer predicts the start. A name a live
+  account with a passkey holds answers **409 `Username is not available`**
+  without `X-Auth-Token` (401 before 0.53.0); with one, the token is checked
+  as before. A taken name must not cost an attestation: each raises the
+  device's attested-key count, which cannot be reset in production.
 - **Requires a verified App Attest registration ticket in the session**
-  (`GET /device-check/register-challenge` → `POST /device-check/register-attest`).
-  Checked before any lookup, so an unattested caller cannot probe which handles
-  exist (HTTP 403 otherwise). `finish_register` re-checks it, charges the
-  `device_attest_keys` budget, and removes it: one attestation, one account.
+  (`GET /device-check/register-challenge` → `POST /device-check/register-attest`),
+  checked after the name. 403 JSON `{error, message}` (`TicketRefusal`):
+  `ticket_missing`, `ticket_expired`, and at finish `attest_registration_cap`
+  (no `Retry-After`) or `attest_rate_limited` (`Retry-After`). No body names
+  "reserved": ArkavoKit reads a 403 containing it as a reserved username.
+  `finish_register` re-checks it, charges the `device_attest_keys` budget,
+  and removes it: one attestation, one account. **A finish that writes
+  nothing gives the ticket back** (`give_back_ticket`, its own `expires_at`):
+  `attest_rate_limited`, a storage fault on the charge, and a refused
+  conditional account write (`LinkConflict` 409, a non-empty legacy row 401),
+  which also release the charged slot (`release_attest_registration`,
+  conditional on the count it set). Never after an ambiguous write error: the
+  account may exist, and one ticket buys one account. A WebAuthn failure
+  never takes it.
 - Client requests `/register/:username?handle=...&did=...`
-- Validates DID format and handle consistency
+- Validates DID format and handle consistency, after the ticket: a bad
+  `did` or a `handle` not starting with the username is 400 (500 before
+  0.53.0), the text unchanged
 - **The handle is permanent; the username is a changeable label** (owner
   decision 2026-11-03, #132). The handle `<username>.arkavo.social` is
   stored on the `credentials` row at `create_user` (`handle`; a row from

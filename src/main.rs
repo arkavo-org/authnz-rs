@@ -924,6 +924,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         edge::PeerRateLimiter::new("mint", edge::MINT_LIMIT),
         edge::limit_peer,
     );
+    // Its own bucket, so a client checking names as the user types never
+    // spends the registration's ceremony budget (#193).
+    let name_check_limit = axum::middleware::from_fn_with_state(
+        edge::PeerRateLimiter::new("name_check", edge::NAME_CHECK_LIMIT),
+        edge::limit_peer,
+    );
 
     // build our application with routes
     let app = Router::<()>::new()
@@ -1101,6 +1107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/register",
             post(finish_register).layer(ceremony_limit.clone()),
+        )
+        .route(
+            "/register/available/:username",
+            get(authn::username_availability).layer(name_check_limit.clone()),
         )
         .route(
             "/authenticate",

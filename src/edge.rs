@@ -112,6 +112,15 @@ pub const CEREMONY_LIMIT: RateLimit = RateLimit {
     refill: Duration::from_secs(2),
 };
 
+/// `GET /register/available/:username` (#193): reads only, but answers
+/// whether a name is held, so it is bounded; its own group so that checking
+/// names while the user types never spends the registration's ceremony
+/// budget.
+pub const NAME_CHECK_LIMIT: RateLimit = RateLimit {
+    burst: 60,
+    refill: Duration::from_secs(1),
+};
+
 /// `GET /oauth/authorize` and `POST /oauth/token`. A relying party's
 /// backend exchanges and refreshes for all its users from one address, so
 /// this is the most generous.
