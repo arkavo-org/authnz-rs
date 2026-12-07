@@ -214,8 +214,11 @@ When modifying token lifetimes, update these in authn.rs:
 - Authentication token: `PASSKEY_SESSION_TOKEN_SECONDS` (3600 s; becomes
   900 s once clients renew, #108). Used only by `mint_auth_token` and the
   session renewal; DeviceCheck keeps `AUTH_TOKEN_HOURS`.
-- Session: `SESSION_IDLE_SECONDS` (3600), `SESSION_MAX_SECONDS` (86400);
-  the enforced `SESSION_IDLE_LIMIT_SECONDS` is never below
+- Session: `SESSION_MAX_SECONDS` (86400) from the passkey assertion, with
+  no idle limit (owner decision 2026-12-06, #183): `SESSION_IDLE_SECONDS`
+  equals `SESSION_MAX_SECONDS`, so the idle check never ends a session
+  before its deadline. Should an idle limit return, the enforced
+  `SESSION_IDLE_LIMIT_SECONDS` stays at or above
   `PASSKEY_SESSION_TOKEN_SECONDS` + skew + `SESSION_RENEWAL_GRACE_SECONDS`
   (asserted at compile time), or the renewal an expired token's 401
   prompts is refused as idle.

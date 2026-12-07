@@ -15,14 +15,22 @@ paths:
 
 - A session lets a client renew its passkey auth CWT without a new passkey
   prompt: at most `SESSION_MAX_SECONDS` (24 h) after the passkey assertion,
-  and only while renewals arrive within `SESSION_IDLE_LIMIT_SECONDS` of each
-  other (NIST SP 800-63B-4 AAL2). That is `SESSION_IDLE_SECONDS` (1 h), but
-  never before the last token's `exp` + skew +
-  `SESSION_RENEWAL_GRACE_SECONDS`, so the renewal an expired token's 401
-  prompts succeeds: 3960 s while the token lasts 1 h. Contract:
+  with **no idle limit** (owner decision 2026-12-06, #183; 1 h, AAL2, before
+  0.52.0). `SESSION_IDLE_SECONDS` equals `SESSION_MAX_SECONDS`, so the idle
+  checks (renewal, game session open and mint, age range) never fire before
+  the deadline; they stay so an idle limit can return. Should it, the
+  enforced `SESSION_IDLE_LIMIT_SECONDS` is never below the last token's
+  `exp` + skew + `SESSION_RENEWAL_GRACE_SECONDS`, so the renewal an expired
+  token's 401 prompts succeeds. Contract:
   [docs/session-renewal.md](docs/session-renewal.md).
 - `POST /session`: an *original* passkey auth CWT (no `auth_time`, assertion
-  ≤ `SESSION_OPEN_MAX_AUTH_AGE_SECONDS` = 300 s) plus a device public key
+  ≤ `SESSION_OPEN_MAX_AUTH_AGE_SECONDS` = 300 s), or since 0.52.0 the
+  registration CWT within the same 300 s of registration (#183: a new
+  account needs no second prompt). `opens_a_session` accepts only those two
+  lifetimes (≤ 1 h + skew, or exactly the registration lifetime), read
+  through `agent::verify_passkey_or_registration_claims`, which no other
+  route may call: everywhere else a registration token is not a passkey
+  sign-in. Plus a device public key
   (65-byte X9.63 P-256, the client's Secure Enclave key) and its signature
   over the open message. One session per token (`session_id` derives from
   the token's `cti`; 409 on a second open).

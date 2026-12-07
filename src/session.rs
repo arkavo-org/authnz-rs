@@ -10,15 +10,16 @@
 //! - `POST /session/signout`: the device key ends the session.
 //!
 //! A session lasts at most [`SESSION_MAX_SECONDS`] after its passkey
-//! assertion and ends after [`SESSION_IDLE_LIMIT_SECONDS`] without a renewal. A
-//! renewed token carries `auth_time` = that assertion, so it never passes
+//! assertion, with no idle limit ([`SESSION_IDLE_LIMIT_SECONDS`] equals it,
+//! #183). A renewed token carries `auth_time` = that assertion, so it never passes
 //! for a fresh sign-in ([`crate::cwt::passkey_assertion_time`]).
 //!
 //! Contract: [docs/session-renewal.md](../docs/session-renewal.md).
 
 use crate::AppState;
 use crate::constants::{
-    SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
+    PASSKEY_SESSION_TOKEN_SECONDS, REGISTRATION_TOKEN_WEEKS, SESSION_IDLE_LIMIT_SECONDS,
+    SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
 };
 use crate::db::{DynamoDBError, Session, SessionOpened};
 use axum::extract::ConnectInfo;
@@ -215,6 +216,18 @@ pub struct OpenResponse {
     pub idle_timeout_seconds: i64,
 }
 
+/// Whether a verified `aud` `arkavo` token may open a session: a passkey auth
+/// CWT (at most an hour) or, since #183, a registration CWT (owner decision
+/// 2026-12-06: a new account needs no second passkey prompt). Both follow a
+/// passkey ceremony, and `open_session` accepts either only within
+/// [`SESSION_OPEN_MAX_AUTH_AGE_SECONDS`] of it, so a registration token
+/// captured later opens nothing.
+fn opens_a_session(claims: &crate::cwt::ArkavoClaims) -> bool {
+    let lifetime = claims.exp.saturating_sub(claims.iat);
+    lifetime <= PASSKEY_SESSION_TOKEN_SECONDS + crate::cwt::DEFAULT_SKEW_SECS
+        || lifetime == REGISTRATION_TOKEN_WEEKS * 7 * 86_400
+}
+
 /// `POST /session`.
 pub async fn open_session(
     Extension(app_state): Extension<AppState>,
@@ -222,11 +235,14 @@ pub async fn open_session(
     Json(req): Json<OpenRequest>,
 ) -> Result<(StatusCode, Json<OpenResponse>), SessionError> {
     let refuse = |why: &str| SessionError::PasskeyAssertionRequired(why.to_string());
-    let (user_id, claims) = crate::agent::verify_passkey_auth_claims(&app_state, &headers)
-        .map_err(|e| {
+    let (user_id, claims) =
+        crate::agent::verify_passkey_or_registration_claims(&app_state, &headers).map_err(|e| {
             warn!("Refused session open: {e}");
             refuse("X-Auth-Token must be a passkey auth CWT")
         })?;
+    if !opens_a_session(&claims) {
+        return Err(refuse("X-Auth-Token must be a passkey auth CWT"));
+    }
     // A renewed token opening sessions would only multiply rows: its
     // assertion is no fresher than the session it came from.
     if claims.custom.auth_time.is_some() {

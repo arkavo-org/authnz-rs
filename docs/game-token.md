@@ -33,9 +33,8 @@ a game token ends with the session whose key it is bound to.
 A client without an open session signs in with the passkey and opens one
 first.
 
-A passkey session goes idle after about an hour without a renewal and ends
-24 hours after the sign-in, which would put a passkey prompt before most
-play. So the mint also takes a **game session** (below): opened from a
+A passkey session ends 24 hours after the sign-in, which would put a
+passkey prompt before most play. So the mint also takes a **game session** (below): opened from a
 passkey session, bound to the same device key, good for 30 days, and
 accepted by this mint only.
 
@@ -68,14 +67,14 @@ arkavo-game-session-open-v1
 ```
 
 The passkey session must be in service, exactly as for a mint with it:
-inside its 24 h deadline and its idle limit, its account live. So open the
+inside its 24 h deadline, its account live. So open the
 game session right after `POST /session`.
 
 | Status | Body | When |
 |---|---|---|
 | 200 | `{"gameSessionId": "<uuid>", "sub": "<account uuid>", "expiresAt": <unix s>, "serverTime": <unix s>}` | opened, or already open |
 | 400 | `{"error":"invalid_request"}` / `{"error":"invalid_issued_at", "serverTime": …}` | as for the mint |
-| 401 | `{"error":"unauthorized"}` | no such passkey session, the signature does not verify, the session is over or idle, or its account is deleted |
+| 401 | `{"error":"unauthorized"}` | no such passkey session, the signature does not verify, the session is over, or its account is deleted |
 | 429 | `{"error":"rate_limited"}`, `Retry-After` | counted with the account's mints |
 | 503 | `{"error":"game_tokens_unavailable"}` | `GAME_TOKEN_AUDIENCES` unset |
 
@@ -93,7 +92,7 @@ game session right after `POST /session`.
 - **The key.** The game session is bound to the passkey session's device
   key as identity stored it; the caller sends no key. The client must
   **keep that key for as long as it keeps the game session**, also after
-  the passkey session has ended (idle, expired, a refused renewal).
+  the passkey session has ended (expired, a refused renewal).
 - **A new passkey sign-in on the same device** opens a new passkey session,
   with a new device key, and so a new game session. Identity cannot tell
   that the two are one device. The client opens the new game session, ends
@@ -106,7 +105,7 @@ game session right after `POST /session`.
 - `POST /game/session/end`.
 - `POST /session/signout` of the passkey session that opened it. This works
   after that session has ended too (the usual case for a game: the session
-  went idle the day before): the game session holds the same device key,
+  expired the day before): the game session holds the same device key,
   so the same sign-out request, with the passkey session's id and the same
   signature, ends it. A client needs only one of the two calls. Once the
   passkey session is gone, a sign-out with a wrong signature answers 204
@@ -114,8 +113,8 @@ game session right after `POST /session`.
 - Deletion of the account: mints are refused at once, and the row is
   removed with the account's other rows.
 
-The passkey session going idle, expiring or being ended for credential
-reuse does **not** end it: that is its purpose.
+The passkey session expiring or being ended for credential reuse does
+**not** end it: that is its purpose.
 
 ### End: `POST /game/session/end`
 
@@ -185,8 +184,7 @@ Content-Type: application/json
 No `X-Auth-Token` is needed, and none is read.
 
 The mint reads the session and never writes it. It is not a renewal: it
-does not rotate the session credential, and it does not keep an idle session
-alive. A request can be sent again, and a lost answer costs nothing; a
+does not rotate the session credential, and it does not extend the session. A request can be sent again, and a lost answer costs nothing; a
 replay within the 60 seconds only yields another token bound to the same
 device key.
 
@@ -200,7 +198,7 @@ device key.
 | 400 | `{"error":"invalid_request"}` | the body is not `{sessionId, audience, issuedAt, signature}`, or it names both sessions or neither |
 | 400 | `{"error":"invalid_audience"}` | not a listed audience |
 | 400 | `{"error":"invalid_issued_at", "serverTime": <unix s>}` | `issuedAt` is more than 60 s from identity's clock. Decided before the session is read: it needs no secret. Correct the clock offset from `serverTime` and send again; do **not** renew the session for it |
-| 401 | `{"error":"unauthorized"}` | no such session or game session; the signature does not verify; the passkey session is past its 24 h deadline or its idle limit; or the account is deleted |
+| 401 | `{"error":"unauthorized"}` | no such session or game session; the signature does not verify; the passkey session is past its 24 h deadline; or the account is deleted |
 | 401 | `{"error":"game_session_ended"}` | `gameSessionId` only: the game session is past its deadline. Told only to a caller whose signature verified, for a live account, and counted by the rate limit like a mint. The person signs in with the passkey again |
 | 429 | `{"error":"rate_limited"}`, `Retry-After` | more than 30 mints by the account in a minute |
 | 500 | `{"error":"server_error"}` | a read or signing failed |
@@ -374,14 +372,10 @@ has the same claims, content type, lifetime bound and proof as one minted
 with a passkey session. Its `cnf` key stays the same for the whole game
 session, up to 30 days.
 
-**Without a game session, keep the passkey session alive while playing.**
-The mint is not a renewal, and with a `sessionId` it answers 401 once the
-session is idle. A person who plays for more than an
-hour and talks only to the game server must still renew the session
-(`POST /session/refresh`) within its idle limit, under the usual rule: only
-while the app is in use (frontmost with recent input; active play counts).
-Otherwise the next mint fails and the person meets a passkey prompt
-mid-game. The device key, and so `cnf`, stays the same across renewals of
+**Without a game session, play ends with the passkey session.** The mint
+is not a renewal, and with a `sessionId` it answers 401 once the session is
+past its 24 h deadline. A passkey session has no idle limit (0.52.0), so
+play that talks only to the game server needs no renewal in between. The device key, and so `cnf`, stays the same across renewals of
 one session. A new passkey sign-in opens a new session with a new key; the
 `sub` is the same, so a game server keys what it stores by `sub`, never by
 `cnf`.

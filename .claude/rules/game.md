@@ -23,9 +23,9 @@ paths:
   an integer, unix seconds within `GAME_TOKEN_PROOF_SKEW_SECONDS` = 60 of
   identity's clock, else 400 `invalid_issued_at` with `serverTime`, decided
   before the session is read so a wrong clock never costs a renewal). The session must be
-  inside its 24 h deadline and its idle limit, and its account live. The
-  mint reads the session and never writes it: it is not a renewal and does
-  not keep an idle session alive. 200 `{token, expiresAt, onlinePlay, serverTime}`;
+  inside its 24 h deadline (and its idle limit, which is the same since
+  #183), and its account live. The mint reads the session and never writes
+  it: it is not a renewal and does not extend the session. 200 `{token, expiresAt, onlinePlay, serverTime}`;
   401 `unauthorized` (every session or proof failure, one body; the session
   is never ended here); 400 `invalid_request` / `invalid_audience`; 429
   `rate_limited` + `Retry-After` past `GAME_TOKEN_MINTS_PER_MINUTE`; 503
@@ -43,8 +43,8 @@ paths:
 - The pass is derived as at any mint (`publishing::load_sources` with
   recheck, then `derive`), without Patreon: no publishing source grants it.
 - **Game sessions** (0.36.0, owner decision 2026-11-10): a passkey session
-  goes idle in about an hour and ends in a day, which would put a passkey
-  prompt before most play. `POST /game/session` `{sessionId, issuedAt,
+  ends a day after the sign-in, which would put a passkey prompt before
+  most play. `POST /game/session` `{sessionId, issuedAt,
   signature}` (the passkey session's device key over
   `arkavo-game-session-open-v1\n<sessionId>\n<issuedAt>`; the session in
   service as for a mint) opens that session's game session: the same
@@ -63,8 +63,7 @@ paths:
   `POST /session/signout` of its passkey session (also after that session's
   row is gone: the signature is then checked against the game session's
   key), and account deletion (the mint's liveness check, then the sweep's
-  link step); **not** by the passkey session going idle, expiring or being
-  reused. The open takes a row back only if **that request wrote it**
+  link step); **not** by the passkey session expiring or being reused. The open takes a row back only if **that request wrote it**
   (`open_game_session` says so) and the passkey session or the account is
   gone on a second look; sign-out deletes the game session before and
   after the passkey session. Together these close the open/sign-out race;

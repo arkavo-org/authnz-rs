@@ -16,13 +16,17 @@ pub const AUTH_TOKEN_HOURS: i64 = 1;
 /// (#108 rollout order); DeviceCheck keeps [`AUTH_TOKEN_HOURS`].
 pub const PASSKEY_SESSION_TOKEN_SECONDS: i64 = 3600;
 
-/// A session ends when no renewal arrives for this long (#108; NIST SP
-/// 800-63B-4 AAL2 inactivity timeout).
-pub const SESSION_IDLE_SECONDS: i64 = 3600;
-
 /// A session ends this long after the passkey assertion that opened it, however
 /// often it is renewed (#108; AAL2 overall reauthentication timeout).
 pub const SESSION_MAX_SECONDS: i64 = 86_400;
+
+/// A session ends when no renewal arrives for this long. Equal to
+/// [`SESSION_MAX_SECONDS`]: **no idle limit** (owner decision 2026-12-06,
+/// #183: a passkey sign-in once a day, a fresh one only for elevated actions).
+/// A renewal is never earlier than the assertion, so the idle check cannot
+/// end a session before its deadline. This leaves the NIST SP 800-63B-4 AAL2
+/// inactivity timeout (1 h before 0.52.0) on purpose; the 24 h limit stays.
+pub const SESSION_IDLE_SECONDS: i64 = SESSION_MAX_SECONDS;
 
 /// How old the passkey assertion behind `POST /session`'s token may be.
 pub const SESSION_OPEN_MAX_AUTH_AGE_SECONDS: i64 = 300;
@@ -34,8 +38,8 @@ pub const SESSION_RENEWAL_GRACE_SECONDS: i64 = 300;
 
 /// The idle limit enforced: [`SESSION_IDLE_SECONDS`], but never before the
 /// last token has expired and the skew and grace have passed. A renewal is
-/// the server's only sign of activity, so while the token lasts 1 h the
-/// session outlives it (3960 s); at 15 min this is [`SESSION_IDLE_SECONDS`].
+/// the server's only sign of activity, so a session must outlive its last
+/// token. With no idle limit this is [`SESSION_MAX_SECONDS`].
 pub const SESSION_IDLE_LIMIT_SECONDS: i64 = {
     let after_token = PASSKEY_SESSION_TOKEN_SECONDS
         + crate::cwt::DEFAULT_SKEW_SECS
@@ -53,7 +57,7 @@ const _: () = assert!(
     PASSKEY_SESSION_TOKEN_SECONDS + crate::cwt::DEFAULT_SKEW_SECS + SESSION_RENEWAL_GRACE_SECONDS
         <= SESSION_IDLE_LIMIT_SECONDS
 );
-const _: () = assert!(SESSION_IDLE_LIMIT_SECONDS < SESSION_MAX_SECONDS);
+const _: () = assert!(SESSION_IDLE_LIMIT_SECONDS <= SESSION_MAX_SECONDS);
 
 /// `aud` of Arkavo-issued passkey auth and registration CWTs. Reserved: it
 /// may not be an OIDC client_id or the platform audience, because an access
@@ -243,10 +247,9 @@ pub const GAME_TOKEN_PROOF_SKEW_SECONDS: i64 = 60;
 /// can still mint game tokens: 30 days, with no idle limit. Counted from the
 /// assertion, never from the open, so opening again cannot extend it.
 ///
-/// This is outside the AAL2 limits the passkey session keeps
-/// ([`SESSION_IDLE_SECONDS`], [`SESSION_MAX_SECONDS`]) by owner decision
-/// (2026-11-10): a game session can only mint a game token, which carries
-/// online play and nothing else.
+/// This is outside the 24 h limit the passkey session keeps
+/// ([`SESSION_MAX_SECONDS`]) by owner decision (2026-11-10): a game session
+/// can only mint a game token, which carries online play and nothing else.
 pub const GAME_SESSION_SECONDS: i64 = 30 * 86_400;
 
 // Agent delegation (PE → agent NPE) constants
@@ -538,7 +541,11 @@ fn normalize_fqn_for_check(fqn: &str) -> Option<String> {
     // Percent-decode path segments so `%63reator` normalizes to `creator`.
     let raw_path = parsed.path();
     let decoded_path = percent_decode_ascii(raw_path);
-    Some(format!("https://{}{}", host.to_ascii_lowercase(), decoded_path))
+    Some(format!(
+        "https://{}{}",
+        host.to_ascii_lowercase(),
+        decoded_path
+    ))
 }
 
 fn percent_decode_ascii(input: &str) -> String {
