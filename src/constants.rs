@@ -25,7 +25,7 @@ pub const SESSION_MAX_SECONDS: i64 = 86_400;
 /// #183: a passkey sign-in once a day, a fresh one only for elevated actions).
 /// A renewal is never earlier than the assertion, so the idle check cannot
 /// end a session before its deadline. This leaves the NIST SP 800-63B-4 AAL2
-/// inactivity timeout (1 h before 0.51.0) on purpose; the 24 h limit stays.
+/// inactivity timeout (1 h before 0.52.0) on purpose; the 24 h limit stays.
 pub const SESSION_IDLE_SECONDS: i64 = SESSION_MAX_SECONDS;
 
 /// How old the passkey assertion behind `POST /session`'s token may be.

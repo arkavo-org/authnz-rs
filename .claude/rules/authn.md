@@ -60,6 +60,10 @@ paths:
 - Server verifies registration via `/register` POST
 - Stores credential in DynamoDB
 - Returns attestation envelope (signed with ECDSA) + CWT in X-Auth-Token header (COSE_Sign1, ES256)
+- That registration CWT opens a passkey session (`POST /session`) within
+  300 s of registration (#183, 0.52.0), so a new account is fully signed in
+  without a second prompt; the client renews at once for a normal 1 h
+  token. Contract: `docs/session-renewal.md` "After registration"
 
 ## Authentication Flow
 

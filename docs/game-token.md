@@ -374,7 +374,7 @@ session, up to 30 days.
 
 **Without a game session, play ends with the passkey session.** The mint
 is not a renewal, and with a `sessionId` it answers 401 once the session is
-past its 24 h deadline. A passkey session has no idle limit (0.51.0), so
+past its 24 h deadline. A passkey session has no idle limit (0.52.0), so
 play that talks only to the game server needs no renewal in between. The device key, and so `cnf`, stays the same across renewals of
 one session. A new passkey sign-in opens a new session with a new key; the
 `sub` is the same, so a game server keys what it stores by `sub`, never by

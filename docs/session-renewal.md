@@ -9,7 +9,7 @@ the passkey again:
   signs in with the passkey once a day, however long the app goes unused,
   and again only for an action that needs a fresh passkey (below).
   `idleTimeoutSeconds` is 86400, so it never ends a session before
-  `sessionExpiresAt`. Before 0.51.0 a session ended after 66 min without a
+  `sessionExpiresAt`. Before 0.52.0 a session ended after 66 min without a
   renewal (`idleTimeoutSeconds` 3960).
 
 The renewal is bound to a non-exportable P-256 key the client holds in the
@@ -34,11 +34,13 @@ Until then a renewed token lasts as long as a fresh one.
 
 ## Open: `POST /session`
 
-Call it right after `POST /authenticate`, with the token it returned.
+Call it right after `POST /authenticate` or `POST /register`, with the
+token it returned.
 
-- `X-Auth-Token`: a passkey auth CWT from `POST /authenticate`, minted at
-  most **300 s** ago. A renewed token (one carrying `auth_time`) cannot open
-  a session.
+- `X-Auth-Token`: a passkey auth CWT from `POST /authenticate`, or (since
+  0.52.0, #183) the registration CWT from `POST /register`, minted at most
+  **300 s** ago. A renewed token (one carrying `auth_time`) cannot open a
+  session, and a registration token older than 300 s opens nothing.
 - Body:
 
   ```json
@@ -70,6 +72,44 @@ Call it right after `POST /authenticate`, with the token it returned.
 | 400 | `invalid_public_key` | Not a 65-byte uncompressed P-256 point on the curve. |
 | 400 | `invalid_proof` | Not 64 bytes, or not a valid signature by `publicKey` over the open message. |
 | 409 | `session_exists` | This token already opened a session (`sessionId` is derived from its `cti`). |
+
+## After registration (#183, 0.52.0)
+
+Registration is the passkey sign-in: a new account needs no second
+prompt. A client's registration ends like this:
+
+1. `POST /register` answers with the registration CWT in `X-Auth-Token`
+   (~99 years, `aud` `arkavo` only, the account's stored claims only).
+2. Within 300 s, `POST /session` with that token and the device key, as
+   above. `sessionExpiresAt` is the registration time + 86400.
+3. At once, `POST /session/refresh`; no wait is needed. Its `token` is an
+   ordinary renewed passkey auth CWT: at most an hour, the platform
+   audience, the full claims (entitlements, roles), and `auth_time` = the
+   registration.
+4. The app uses that token from then on. The registration token is never
+   presented to the platform: KAS rewrap and `/media/v1` refuse it (`aud`
+   `arkavo` only), and a Patreon link finishes on a renewal.
+
+Adding a passkey to an existing account (`POST /register` after a fresh
+sign-in) answers with the same registration token, so it may open a session
+the same way.
+
+### When the open or the first renewal fails
+
+Once `POST /register` succeeded the account and its passkey exist, so the
+registration succeeds. Its result says whether a session was opened.
+Without one, the app asks for a passkey sign-in (`POST /authenticate`,
+then `POST /session`) before anything that needs a session, and never
+carries on with the registration token.
+
+| Step | Answer | Then |
+|---|---|---|
+| open | no reply, or `5xx` | Retry the open with the same token, key and proof while the registration is under 300 s old. |
+| open | `409 session_exists` | The session was opened and its reply lost. Its credential cannot be recovered: sign in with the passkey. |
+| open | `401 passkey_assertion_required` | The 300 s have passed, or the account is gone. Sign in with the passkey. |
+| open | `400` | A client fault (key or proof). Sign in with the passkey. |
+| first renewal | no reply, or `500` | Retry with the same credential. A `500` leaves the session unchanged. If the lost reply had rotated the credential, the retry answers `401` `reused` and ends the session: sign in with the passkey. |
+| first renewal | `401 session_ended` | Sign in with the passkey. |
 
 ## Renew: `POST /session/refresh`
 
@@ -118,7 +158,7 @@ and the client signs in with the passkey:
 | `invalid_proof` | `signature` is not a valid signature by the session's device key. The session is kept. |
 | `invalid_credential` | The credential is not the session's current one and not an older one. The session is kept. |
 | `reused` | An already-spent credential: the session is ended (RFC 9700). |
-| `idle` | No renewal for `idleTimeoutSeconds`. Not sent since 0.51.0: that is 86400 s, so a session reaches `expired` first. Treat it as ended. |
+| `idle` | No renewal for `idleTimeoutSeconds`. Not sent since 0.52.0: that is 86400 s, so a session reaches `expired` first. Treat it as ended. |
 | `expired` | 24 h since the assertion. Ended. |
 | `account_deleted` | The account was deleted. Ended. |
 

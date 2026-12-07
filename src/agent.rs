@@ -332,6 +332,24 @@ pub(crate) fn verify_passkey_auth_claims(
     app_state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(Uuid, cwt::ArkavoClaims), AgentError> {
+    let (user_id, claims) = verify_passkey_or_registration_claims(app_state, headers)?;
+    let lifetime = claims.exp.saturating_sub(claims.iat);
+    let max_auth = crate::constants::PASSKEY_SESSION_TOKEN_SECONDS + cwt::DEFAULT_SKEW_SECS;
+    if lifetime > max_auth {
+        return Err(AgentError::Unauthorized(
+            "delegator token is not a short-lived auth CWT".into(),
+        ));
+    }
+    Ok((user_id, claims))
+}
+
+/// [`verify_passkey_auth_claims`] without its lifetime bound, so a ~99-year
+/// registration CWT passes too. Only `session::open_session` calls it, and it
+/// accepts nothing but those two lifetimes and bounds the token's age itself.
+pub(crate) fn verify_passkey_or_registration_claims(
+    app_state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(Uuid, cwt::ArkavoClaims), AgentError> {
     let token = headers
         .get("X-Auth-Token")
         .ok_or(AgentError::MissingToken)?
@@ -361,14 +379,6 @@ pub(crate) fn verify_passkey_auth_claims(
     if claims.custom.scope.is_some() {
         return Err(AgentError::Unauthorized(
             "X-Auth-Token must be a passkey auth CWT".into(),
-        ));
-    }
-
-    let lifetime = claims.exp.saturating_sub(claims.iat);
-    let max_auth = crate::constants::PASSKEY_SESSION_TOKEN_SECONDS + cwt::DEFAULT_SKEW_SECS;
-    if lifetime > max_auth {
-        return Err(AgentError::Unauthorized(
-            "delegator token is not a short-lived auth CWT".into(),
         ));
     }
 

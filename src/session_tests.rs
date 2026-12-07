@@ -466,6 +466,40 @@ async fn a_session_renews_rotates_and_ends_on_reuse() {
 }
 
 #[tokio::test]
+async fn a_fresh_registration_opens_a_session_without_a_second_prompt() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let h = harness(&r);
+    let device = Device::new();
+    // The token `POST /register` answered with.
+    let registered = claims_of(&h.state, &r.token);
+
+    let (st, opened) = h.open(&r.token, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    assert_eq!(
+        opened["sessionExpiresAt"],
+        registered.iat + SESSION_MAX_SECONDS
+    );
+    let (st, again) = h.open(&r.token, &device).await;
+    assert_eq!(
+        (st, again["error"].as_str()),
+        (StatusCode::CONFLICT, Some("session_exists"))
+    );
+
+    // The first renewal may follow at once. Its token is an ordinary renewed
+    // passkey auth token: an hour at most, and `auth_time` = the registration,
+    // so it never passes for a fresh sign-in.
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let credential = opened["credential"].as_str().unwrap().to_string();
+    let (st, b) = h.refresh(&device, &id, &credential).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let renewed = claims_of(&h.state, b["token"].as_str().unwrap());
+    assert_eq!(renewed.custom.auth_time, Some(registered.iat));
+    assert!(renewed.exp - renewed.iat <= PASSKEY_SESSION_TOKEN_SECONDS);
+}
+
+#[tokio::test]
 async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
@@ -512,15 +546,34 @@ async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
         (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
     );
 
-    // A registration CWT is not a passkey sign-in.
-    let (st, _) = h
+    // A registration CWT more than 300 s old opens nothing (#183): one
+    // captured later is no passkey ceremony.
+    let old_registration = crate::test_helpers::registration_cwt_aged(&h.state, r.user_id, 301);
+    let (st, b) = h
         .post(
             "/session",
-            Some(&r.token),
-            json!({"publicKey": pk, "proof": "AA"}),
+            Some(&old_registration),
+            json!({"publicKey": pk, "proof": proof_for(&old_registration)}),
         )
         .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        (st, b["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
+    );
+
+    // Neither an auth token's lifetime nor a registration's.
+    let two_hours = crate::test_helpers::auth_cwt_lasting(&h.state, r.user_id, 7200);
+    let (st, b) = h
+        .post(
+            "/session",
+            Some(&two_hours),
+            json!({"publicKey": pk, "proof": proof_for(&two_hours)}),
+        )
+        .await;
+    assert_eq!(
+        (st, b["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
+    );
 
     let fresh = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 0);
     let compressed =

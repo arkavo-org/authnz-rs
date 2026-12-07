@@ -2467,6 +2467,42 @@ pub(crate) mod test_helpers {
         )
     }
 
+    /// A registration CWT for `user` minted `age` seconds ago.
+    pub(crate) fn registration_cwt_aged(
+        app_state: &AppState,
+        user: uuid::Uuid,
+        age: i64,
+    ) -> String {
+        let mut claims = crate::cwt::ArkavoClaims::registration(
+            &app_state.issuer,
+            &user.to_string(),
+            crate::constants::REGISTRATION_TOKEN_WEEKS,
+        )
+        .with_idp("webauthn");
+        let lifetime = claims.exp - claims.iat;
+        claims.iat = chrono::Utc::now().timestamp() - age;
+        claims.exp = claims.iat + lifetime;
+        crate::cwt::encode_for_header(
+            &crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid).unwrap(),
+        )
+    }
+
+    /// A passkey-auth-shaped CWT for `user`, minted now, that lives `lifetime`
+    /// seconds.
+    pub(crate) fn auth_cwt_lasting(
+        app_state: &AppState,
+        user: uuid::Uuid,
+        lifetime: i64,
+    ) -> String {
+        let mut claims =
+            crate::cwt::ArkavoClaims::auth(&app_state.issuer, &user.to_string(), 1, None)
+                .with_idp("webauthn");
+        claims.exp = claims.iat + lifetime;
+        crate::cwt::encode_for_header(
+            &crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid).unwrap(),
+        )
+    }
+
     /// Build an AppState suitable for unit tests. Uses a fixed scalar
     /// so signatures are reproducible. Requires AWS env vars to be set
     /// (fake values are fine) before calling, as DynamoDBStore::new is async.
