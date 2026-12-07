@@ -489,6 +489,13 @@ pub const ACTIVITY_OWNER_CACHE_SECONDS: i64 = 3600;
 /// the platform decides.
 pub const PURCHASE_ATTRIBUTE: &str = "https://arkavo.net/attr/purchase/";
 
+/// The official attribute (#191): `<this>value/<account id>`. Content an
+/// operator's own account publishes for every signed-in person is sealed to
+/// it, and the OpenTDF platform grants it from its own fixed source (read to
+/// every person, publish to that account). Identity never emits, stores or
+/// delegates it: the platform decides.
+pub const OFFICIAL_ATTRIBUTE: &str = "https://arkavo.net/attr/official/";
+
 /// How long the buyer's own read (`GET /creator-access/purchases`, #189)
 /// keeps listing a creator whose subscription lapsed, so the app can offer to
 /// renew it.
@@ -590,11 +597,13 @@ fn fqn_starts_with(fqn: &str, prefix: &str) -> bool {
 }
 
 /// Whether `fqn` is a value of an attribute no account may store although
-/// it is not derived at mint ([`MARKET_ATTRIBUTE`], [`PURCHASE_ATTRIBUTE`]).
-/// ASCII case-insensitive and URL-normalization-aware, like
-/// [`is_derived_only`].
+/// it is not derived at mint ([`MARKET_ATTRIBUTE`], [`PURCHASE_ATTRIBUTE`],
+/// [`OFFICIAL_ATTRIBUTE`]). ASCII case-insensitive and
+/// URL-normalization-aware, like [`is_derived_only`].
 pub fn is_never_stored(fqn: &str) -> bool {
-    fqn_starts_with(fqn, MARKET_ATTRIBUTE) || fqn_starts_with(fqn, PURCHASE_ATTRIBUTE)
+    fqn_starts_with(fqn, MARKET_ATTRIBUTE)
+        || fqn_starts_with(fqn, PURCHASE_ATTRIBUTE)
+        || fqn_starts_with(fqn, OFFICIAL_ATTRIBUTE)
 }
 
 /// Whether `fqn` may only be derived at mint, never stored or delegated.

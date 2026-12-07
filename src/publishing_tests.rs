@@ -860,6 +860,12 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
     // Another account's creator value (#117): holding it would open that
     // creator's content.
     let others_creator = crate::constants::creator_entitlement(&Uuid::new_v4());
+    // The official value (#191): the platform grants it, never identity.
+    let official = format!(
+        "{}value/{}",
+        crate::constants::OFFICIAL_ATTRIBUTE,
+        f.user_id
+    );
     // A row written before validate_fqns refused the FQNs.
     f.store
         .put_user_entitlements(
@@ -869,6 +875,7 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
                 publish.clone(),
                 campaign.clone(),
                 others_creator.clone(),
+                official.clone(),
             ],
         )
         .await
@@ -915,26 +922,29 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
     // And it cannot be delegated.
     let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None).unwrap();
     let app = crate::agent_plane_tests::router(f.state.clone());
-    let a = fresh_agent();
-    let mut body = authorize_body(&a, "", false);
-    body["entitlements"] = json!([publish]);
-    let (st, _) = send(
-        &app,
-        Request::post("/agents/authorize")
-            .header("X-Auth-Token", &cwt)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert!(
-        f.store
-            .get_agent_delegation(&did_key(&a))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    for fqn in [publish, official] {
+        let a = fresh_agent();
+        let mut body = authorize_body(&a, "", false);
+        body["entitlements"] = json!([fqn]);
+        let (st, _) = send(
+            &app,
+            Request::post("/agents/authorize")
+                .header("X-Auth-Token", &cwt)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{fqn}");
+        assert!(
+            f.store
+                .get_agent_delegation(&did_key(&a))
+                .await
+                .unwrap()
+                .is_none(),
+            "{fqn}"
+        );
+    }
 }
 
 /// `GET /entities` shows a person as a fresh mint would: the same

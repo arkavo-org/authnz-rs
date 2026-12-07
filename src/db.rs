@@ -1543,6 +1543,10 @@ impl DynamoDBStore {
         // dropped on read — every token, delegation and /entities path
         // reads the list through here.
         let entitlements = strip_derived_only(entitlements, &user_id);
+        // Nor may a stored copy of a never-stored attribute (the official
+        // value, #191) reach a delegation: the authorize subset check and
+        // the agent mint read this list.
+        let entitlements = strip_never_stored(entitlements, &user_id);
         Ok(UserCredentials {
             user_id,
             username,
@@ -2855,6 +2859,21 @@ fn item_to_patreon_link(
         last_verified_at,
         owned_tiers,
     })
+}
+
+/// Remove never-stored entitlements ([`crate::constants::is_never_stored`])
+/// from an account's stored list, logging when the row actually held one.
+/// Only for the `credentials` row: a delegation row keeps the market
+/// entitlements every account holds.
+pub(crate) fn strip_never_stored(list: Vec<String>, owner: &dyn std::fmt::Display) -> Vec<String> {
+    use crate::constants::is_never_stored;
+    if !list.iter().any(|e| is_never_stored(e)) {
+        return list;
+    }
+    warn!(
+        "Stored entitlements for {owner} contain never-stored values; ignoring the stored copies"
+    );
+    list.into_iter().filter(|e| !is_never_stored(e)).collect()
 }
 
 /// Remove derived-only entitlements from a stored list, logging when a row
