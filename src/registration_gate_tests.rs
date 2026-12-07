@@ -244,7 +244,12 @@ use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredentia
 /// The whole registration surface, including `POST /register`, over a real
 /// store, plus the sign-in routes so a registered session can sign in.
 pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
-    let app_state = crate::test_helpers::build_test_app_state_with_store(store);
+    ceremony_router_with(crate::test_helpers::build_test_app_state_with_store(store))
+}
+
+/// [`ceremony_router`] over `app_state`, which the test keeps to reach the
+/// same ephemeral store.
+fn ceremony_router_with(app_state: crate::AppState) -> Router {
     // Patreon disabled: `materialize_for_user` returns before touching Redis,
     // so the unreachable client below is never dialled.
     let redis =
@@ -276,6 +281,8 @@ pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
 pub(super) struct Ceremony {
     app: Router,
     pub(super) store: Arc<DynamoDBStore>,
+    /// The router's state: its ephemeral store holds the ceremonies.
+    pub(super) state: crate::AppState,
     cookie: String,
     pub(super) username: String,
     key_id: String,
@@ -286,9 +293,11 @@ impl Ceremony {
     pub(super) async fn begin() -> Option<Self> {
         let store = Arc::new(crate::db::tests::local_store()?);
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
         let mut c = Ceremony {
-            app: ceremony_router(store.clone()),
+            app: ceremony_router_with(state.clone()),
             store,
+            state,
             cookie: String::new(),
             username: format!("gate-{}", &id[..12]),
             key_id: format!("gate-test-{id}"),
@@ -581,12 +590,20 @@ async fn a_lost_handle_race_gives_the_ticket_and_the_slot_back() {
         .await
         .unwrap();
 
-    let response = c.finish(&soft_authenticator_signs(options)).await;
+    let registration = soft_authenticator_signs(options);
+    let response = c.finish(&registration).await;
 
     let (status, _, text) = refusal_code(response).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(text, "Username is not available");
     assert_eq!(c.credential_count().await, 0);
+    // ArkavoKit#109: nothing was written, so a sign-in with the passkey is a 404 at
+    // once, not a 503 `registration_pending`.
+    assert_eq!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(None),
+        "a refused write removes the pending-registration marker"
+    );
     assert_eq!(
         c.registrations().await,
         Some(0),
@@ -597,12 +614,105 @@ async fn a_lost_handle_race_gives_the_ticket_and_the_slot_back() {
     let other = Ceremony {
         app: c.app.clone(),
         store: c.store.clone(),
+        state: c.state.clone(),
         cookie: c.cookie.clone(),
         username: format!("{}-b", c.username),
         key_id: c.key_id.clone(),
     };
     other.register().await;
     assert_eq!(other.registrations().await, Some(1));
+}
+
+/// ArkavoKit#109: a repeated delivery of the same `POST /register` (a client or
+/// transport retry) answers what the first did, never a bare `Corrupt
+/// Session` that hides it: 500 `registered` once the first wrote the account,
+/// 503 `registration_pending` while it may still write.
+#[tokio::test]
+async fn a_repeated_register_post_answers_what_the_first_did() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let registration = soft_authenticator_signs(c.options().await);
+    assert_eq!(c.finish(&registration).await.status(), StatusCode::OK);
+
+    let (status, code, text) = refusal_code(c.finish(&registration).await).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(code, "registered", "{text}");
+
+    // A second passkey on the same session, whose POST arrives where no
+    // ceremony is open (another delivery took it).
+    let other = Ceremony {
+        app: c.app.clone(),
+        store: c.store.clone(),
+        state: c.state.clone(),
+        cookie: c.cookie.clone(),
+        username: format!("{}-b", c.username),
+        key_id: c.key_id.clone(),
+    };
+    other.seed(300).await;
+    let second = soft_authenticator_signs(other.options().await);
+    let elsewhere = Ceremony {
+        cookie: String::new(),
+        ..other
+    };
+    let (status, _, text) = refusal_code(elsewhere.finish(&second).await).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        text, "Corrupt Session",
+        "no marker: nothing of it was written"
+    );
+
+    crate::authn::mark_registration_pending(&elsewhere.state, second.raw_id.as_ref())
+        .await
+        .unwrap();
+    let response = elsewhere.finish(&second).await;
+    assert!(response.headers().contains_key("retry-after"));
+    let (status, code, _) = refusal_code(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code, "registration_pending");
+}
+
+/// ArkavoKit#109: `add_credential_if_empty` is idempotent. An `UpdateItem` has no
+/// idempotency token, so an SDK retry of an applied write fails its condition
+/// on that write; that must not read as a refusal (401, ticket given back)
+/// while the passkey is stored. Another passkey is still refused.
+#[tokio::test]
+async fn an_initial_credential_written_twice_is_written_once() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let user = c
+        .store
+        .create_user(&c.username, "did:key:z6MkLegacyEmptyRow")
+        .await
+        .unwrap();
+    let passkey = || {
+        let (options, state) = c
+            .state
+            .webauthn
+            .start_passkey_registration(user.user_id, &c.username, &c.username, None)
+            .unwrap();
+        c.state
+            .webauthn
+            .finish_passkey_registration(&soft_authenticator_signs(options), &state)
+            .unwrap()
+    };
+    let first = passkey();
+    c.store
+        .add_credential_if_empty(user.user_id, first.clone())
+        .await
+        .unwrap();
+    c.store
+        .add_credential_if_empty(user.user_id, first)
+        .await
+        .expect("the same credential again is that write, not a refusal");
+    assert_eq!(c.credential_count().await, 1);
+    assert!(matches!(
+        c.store
+            .add_credential_if_empty(user.user_id, passkey())
+            .await,
+        Err(crate::db::DynamoDBError::ConditionalConflict)
+    ));
 }
 
 #[tokio::test]

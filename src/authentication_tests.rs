@@ -146,6 +146,70 @@ async fn finish(c: &Ceremony, assertion: &PublicKeyCredential) -> (StatusCode, S
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
+/// ArkavoKit#109, a lost `POST /register` reply: while the registration may still
+/// write the passkey, a name-free sign-in with it answers 503
+/// `registration_pending` with `Retry-After` and leaves the ceremony open;
+/// once the registration has written it, the same assertion signs in.
+#[tokio::test]
+async fn a_registration_still_writing_answers_503_then_the_same_assertion_signs_in() {
+    let Some(mut c) = Ceremony::begin().await else {
+        return;
+    };
+    c.username = unique_name();
+    let options = c.options().await;
+    let user_id = Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let registration = auth
+        .do_registration(Url::parse(ORIGIN).unwrap(), options)
+        .expect("the soft authenticator must produce a registration");
+
+    // The finish verified the passkey and put its marker; its write has not
+    // landed yet.
+    crate::authn::mark_registration_pending(&c.state, registration.raw_id.as_ref())
+        .await
+        .unwrap();
+    let sign_in = start(&c, None).await;
+    let assertion = answer_discoverable(&mut auth, sign_in, &registration.raw_id, Some(user_id));
+
+    let response = c
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/authenticate")
+                .header("content-type", "application/json"),
+            Body::from(serde_json::to_vec(&assertion).unwrap()),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after: i64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (1..=crate::authn::REGISTRATION_SETTLE_SECONDS).contains(&retry_after),
+        "Retry-After {retry_after}"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "registration_pending");
+
+    // The registration's write lands; the marker now says stored.
+    assert_eq!(c.finish(&registration).await.status(), StatusCode::OK);
+    assert_eq!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(Some(crate::authn::RegistrationMark::Stored))
+    );
+
+    // The same assertion, on the ceremony the 503 left open.
+    let (status, body) = finish(&c, &assertion).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["handle"], c.username.as_str());
+}
+
 /// The claims of an auth token the test server minted.
 fn verified_claims(c: &Ceremony, token: &str) -> crate::cwt::ArkavoClaims {
     // The test AppState signs with a fixed key, so a fresh one verifies.

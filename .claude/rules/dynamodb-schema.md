@@ -13,7 +13,14 @@ paths:
   putting the `credentials` row with the verified passkey and claiming the
   permanent `handles` row on `attribute_not_exists(handle)`). `start_register`
   never persists zero-credential rows. Legacy zero-credential rows use
-  `add_credential_if_empty` (conditional on `credentials` absent or empty list).
+  `add_credential_if_empty` (conditional on `credentials` absent or empty list;
+  with `ALL_OLD` on a condition failure, a row already holding exactly this
+  credential is the call's own write applied by an earlier SDK attempt and
+  returns success, ArkavoKit#109: `UpdateItem` carries no idempotency token).
+  `create_user_with_credential`'s `TransactWriteItems` does: the SDK fills
+  `ClientRequestToken` once before serialization and every retry resends
+  it, so a retry after a committed attempt succeeds, never a handle
+  conflict.
 - **Attributes**: username (String), handle (String, the permanent
   `<label>.arkavo.social` written by `create_user`; absent on rows from before
   0.27.1, which read it as `<username>.arkavo.social`), credentials (List of

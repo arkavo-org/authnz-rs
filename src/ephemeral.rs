@@ -255,6 +255,45 @@ impl EphemeralStore {
         Ok(None)
     }
 
+    /// Read `id` from the local fallback, then from Redis when connected.
+    /// [`Self::peek`] reads only the store in use now, so it misses an item
+    /// written to the other one before Redis connected or reconnected. For a
+    /// marker whose absence is acted on (`authn`'s pending registration).
+    pub async fn peek_either<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<Option<T>, String> {
+        let key = Self::key(namespace, id);
+        let now = Utc::now().timestamp();
+        let local = self
+            .lock_local()
+            .get(&key)
+            .filter(|entry| entry.expires_at >= now)
+            .map(|entry| entry.json.clone());
+        if let Some(json) = local {
+            let env: OwnedEnvelope<T> =
+                serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+            return Ok(Some(env.payload));
+        }
+        if !self.redis.is_connected() {
+            return Ok(None);
+        }
+        let val: Option<String> = self
+            .redis
+            .get(&key)
+            .await
+            .map_err(|e| format!("Redis GET failed: {e}"))?;
+        match val {
+            Some(json) => {
+                let env: OwnedEnvelope<T> =
+                    serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+                Ok((env.expires_at >= now).then_some(env.payload))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Atomically fetch and delete `id`. Exactly one concurrent caller wins.
     /// Returns `None` if absent or expired.
     pub async fn take<T: DeserializeOwned>(

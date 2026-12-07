@@ -1362,6 +1362,16 @@ impl DynamoDBStore {
             "{} AND attribute_not_exists(credentials)",
             account::LIVE_ROW
         );
+        // An `UpdateItem` carries no idempotency token: when the SDK retries
+        // one whose first attempt was applied, the retry's condition fails on
+        // the write it made. A row already holding exactly this credential is
+        // therefore this call's own write, not a refusal (ArkavoKit#109): a refusal
+        // here answers 401 and gives the ticket back.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.and_then(|item| item.get("credentials"))
+                .and_then(|list| list.as_l().ok())
+                .is_some_and(|list| list.contains(&serialized))
+        };
 
         match self
             .client
@@ -1370,6 +1380,9 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(absent_condition)
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .send()
             .await
@@ -1384,6 +1397,13 @@ impl DynamoDBStore {
             Err(SdkError::ServiceError(ref service_error))
                 if service_error.err().meta().code() == Some("ConditionalCheckFailedException") =>
             {
+                if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                    service_error.err()
+                    && wrote_it(refused.item())
+                {
+                    info!("Initial credential of {} was already written by this call", user_id);
+                    return Ok(());
+                }
                 // Fall through: `credentials` may exist as an empty list `[]`.
             }
             Err(e) => {
@@ -1404,7 +1424,10 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(empty_list_condition)
-            .expression_attribute_values(":new", AttributeValue::L(vec![serialized]))
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
+            .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .expression_attribute_values(":list_type", AttributeValue::S("L".to_string()))
             .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
             .send()
@@ -1421,6 +1444,13 @@ impl DynamoDBStore {
                 if let SdkError::ServiceError(ref service_error) = e
                     && service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                 {
+                    if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                        service_error.err()
+                        && wrote_it(refused.item())
+                    {
+                        info!("Initial credential of {} was already written by this call", user_id);
+                        return Ok(());
+                    }
                     warn!(
                         "add_credential_if_empty rejected for {}: row missing, deleted, or non-empty",
                         user_id

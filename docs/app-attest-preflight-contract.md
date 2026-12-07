@@ -165,9 +165,33 @@ The ticket lives in the session for **600 seconds** and is spent by exactly one 
   ticket is never taken), `attest_rate_limited`, a storage fault before the account write, and
   a lost race for the handle (409 `Username is not available`: choose another name). A 500 on
   the account write itself does not give it back, because the account may have been written.
-- **After `POST /register` with no reply or a 5xx, do not register again.** Sign in name-free
-  (`GET`/`POST /authenticate`) with the passkey just created. A 404 `Unknown Passkey` means the
-  account was not created; then run the preflight and register again.
+- **What a `POST /register` answer says about the account** (0.53.1, ArkavoKit#109). "No" means
+  nothing of this passkey was stored, so the client may report the credential as unknown:
+
+  | Answer | Stored |
+  |---|---|
+  | 200 with `X-Auth-Token` | Yes. |
+  | 500 `{"error":"registered","message":"Account created; sign in"}` | Yes, but no token came back. Sign in name-free. Also the answer to a repeated delivery of a request that stored it. |
+  | 400 `WebAuthn operation failed: …` or a JSON body rejection; 401 `CWT error: …` (the passkey's key cannot be bound into a token); 401 `Account exists; authenticate (X-Auth-Token) to add a passkey`; 403 ticket codes; 409 `Username is not available`; 429 `rate_limited`; 500 `Deserializing Session failed: …` or `Session operation failed: …` | No. |
+  | 500 `Corrupt Session` | No, with one exception: a repeat of the same request that arrives while the first is between taking the ceremony and marking it, a few milliseconds. Any later repeat, within 90 s of the first's write, answers 500 `registered` or 503 `registration_pending` instead. So never re-send `POST /register` yourself. |
+  | 503 `{"error":"registration_pending"}` with `Retry-After` | Unknown: a repeat of a request that may still write it. Recover as below. |
+  | 500 `Database operation failed: …` or `Service setup incomplete: …`; 503 `{"error":"timeout"}`; no reply; any other 5xx | Unknown: recover as below. |
+
+  Before 0.53.1, a 401 `CWT error`, a 500 `Missing token`, a 401 `Account exists…` (after a
+  retried write on a legacy row) and a 500 `Corrupt Session` (on a repeated delivery) could all
+  follow a stored passkey.
+- **Recovering an unknown outcome: do not register again.** Sign in name-free
+  (`GET`/`POST /authenticate`) with the passkey just created:
+  - **200:** the account exists.
+  - **503 `{"error":"registration_pending"}` with `Retry-After`** (at most 90 s): the
+    registration verified this passkey and may still write it. Wait, then post the **same
+    assertion** again (the sign-in ceremony stays open, so no second prompt) or sign in again.
+    Never remove the passkey on it.
+  - **404 `Unknown Passkey`:** the account was not created, with one exception. A registration
+    that identity had not yet verified (its body still arriving, or the server stalled before
+    the WebAuthn check) has no pending mark yet, and can still write until 90 s after the client
+    sent the `POST /register`. So a 404 is final only from 90 s after that POST; before then,
+    wait and sign in again. When it is final, run the preflight and register again.
 - **One ticket, one account.** An account written by `finish_register` consumes it, so a second
   registration needs a second attestation — and `attestKey` is once-per-key, so that means a fresh
   `key_id`.

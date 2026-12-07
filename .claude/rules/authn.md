@@ -45,6 +45,30 @@ paths:
   conditional on the count it set). Never after an ambiguous write error: the
   account may exist, and one ticket buys one account. A WebAuthn failure
   never takes it.
+- **Lost-reply recovery** (ArkavoKit#109, 0.53.1): once the WebAuthn check passes,
+  `finish_register` computes the token's `cnf` (a failure is a 401 with
+  nothing written or spent) and puts a pending-registration marker
+  (`EPH_NS_REG_PENDING`, keyed by the SHA-256 of the credential id,
+  `REGISTRATION_SETTLE_SECONDS` = 90, asserted against the router's 60 s
+  deadline), **before** the ticket take and the budget charge, which can
+  stall. It is removed on every exit that wrote nothing and after a
+  successful write; never after an ambiguous write error and never when the
+  handler is dropped, so it lapses after any write that could still land.
+  A failed put refuses the finish with nothing written. After the write,
+  no failure answers as a refusal: a token that cannot be minted or put in
+  the header is 500 `{"error":"registered"}`. The marker is put after the
+  WebAuthn check, so a finish stalled before it (body still arriving, a
+  stalled `GETDEL`) is not covered: the contract keeps a 90 s rule for that
+  window. Closing it would need the sign-in to leave its own key that the
+  finish checks, a new finish refusal (proposed, not built). Two concurrent
+  ceremonies cannot clobber each other's marker: the key is the credential.
+  After a successful write the marker is set to **stored** (90 s, best
+  effort). A `POST /register` that finds no open ceremony (no session key,
+  or the state already taken) answers from the marker of the credential id
+  in its body (unverified; it only picks the marker): stored ⇒ 500
+  `registered`, writing ⇒ 503 `registration_pending`, none ⇒ 500 `Corrupt
+  Session`, unreadable ⇒ 503 with `Retry-After` 5. So a repeated delivery
+  of the same request never hides what the first did.
 - Client requests `/register/:username?handle=...&did=...`
 - Validates DID format and handle consistency, after the ticket: a bad
   `did` or a `handle` not starting with the username is 400 (500 before
@@ -98,7 +122,8 @@ paths:
 - `POST /authenticate` outcomes, status and exact body:
   - 200 `{"token":"<CWT>","handle":"<username>"}`: verified; the CWT expires in 1 hour. It always carries `arkavo_apple_linked` (CBOR bool, `true` or `false`, never omitted; `UserCredentials::apple_linked`): Creator offers "Unlink Apple" from it on every Mac. `passkey_auth_claims` requires it, so a new passkey mint cannot leave it out. The registration token carries it too (its value at mint), unless the row could not be read
   - 400 `{"token":""}`: ceremony failure. The assertion did not verify (challenge, signature, origin, user verification, a credential the scoped start did not list); a name-free assertion's user handle is missing or not a 16-byte UUID; or a scoped assertion carries a user handle that is not the account's UUID (`finish_account_authentication` checks this itself: webauthn-rs's scoped finish ignores the user handle, which is not signed)
-  - 404 `Unknown Passkey`: name-free only. The user handle names no live account, or the account does not hold that credential id. Decided before the signature check, and it carries no account data. ArkavoKit removes the passkey from the device on it, so the body must not change
+  - 404 `Unknown Passkey`: name-free only. The user handle names no live account, or the account does not hold that credential id. Decided before the signature check, and it carries no account data. ArkavoKit removes the passkey from the device on it, so the body must not change. Since 0.53.1 it is decided only after the pending-registration check finds no marker and a second consistent read still lacks the passkey (a registration that wrote and removed its marker between the reads is seen)
+  - 503 `{"error":"registration_pending","message":…}` with `Retry-After` (1 to 90 s): name-free only (ArkavoKit#109, 0.53.1). The passkey is not stored, and a `POST /register` that verified it may still write it (its marker stands), or the marker could not be read (`Retry-After` 5). Decided before the ceremony is taken, so the same assertion may be posted again. Never a 404 while a write could land
   - 403 `Passkey belongs to another account`: name-free only, the X-Auth-Token mismatch above; also decided before the signature check
   - 500 `Corrupt Session`: the session holds no open ceremony (no start, a lost cookie, or a finished ceremony such as a replayed POST)
   - 500 `User Not Found`: account-scoped only; the account was deleted between start and finish. ArkavoKit maps this text to `.alreadyDeleted`, so it must not change
