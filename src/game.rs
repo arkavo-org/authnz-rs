@@ -9,8 +9,8 @@
 //! The mint reads the session and never writes it: it is not a renewal, it
 //! rotates nothing, and a 401 here never ends a session.
 //!
-//! **Game sessions.** A passkey session goes idle in about an hour and ends
-//! in a day, which would put a passkey prompt before most play. So a live
+//! **Game sessions.** A passkey session ends a day after the sign-in, which
+//! would put a passkey prompt before most play. So a live
 //! passkey session can open a *game session* (`POST /game/session`): the
 //! same account and device key, good for [`GAME_SESSION_SECONDS`] after the
 //! passkey assertion, with no idle limit, and accepted by nothing but this

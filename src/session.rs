@@ -10,8 +10,8 @@
 //! - `POST /session/signout`: the device key ends the session.
 //!
 //! A session lasts at most [`SESSION_MAX_SECONDS`] after its passkey
-//! assertion and ends after [`SESSION_IDLE_LIMIT_SECONDS`] without a renewal. A
-//! renewed token carries `auth_time` = that assertion, so it never passes
+//! assertion, with no idle limit ([`SESSION_IDLE_LIMIT_SECONDS`] equals it,
+//! #183). A renewed token carries `auth_time` = that assertion, so it never passes
 //! for a fresh sign-in ([`crate::cwt::passkey_assertion_time`]).
 //!
 //! Contract: [docs/session-renewal.md](../docs/session-renewal.md).

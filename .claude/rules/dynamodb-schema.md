@@ -233,7 +233,7 @@ paths:
   `POST /age-range` sets `age_range_tdf` and `ADD age_range_rev 1` on
   `attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND user_id =
   :uid`. Retiring removes both. Deleted on
-  sign-out and on a refused renewal that ends it (idle, expired, reused,
+  sign-out and on a refused renewal that ends it (expired, reused,
   account deleted). No `token_*` attribute and not `provider = passkey`, so
   the sweep's `delete_identity_links_of` removes it. Read consistently by
   `get_session`, never by sign-in.

@@ -5,9 +5,7 @@
 
 use crate::AppState;
 use crate::authentication_tests::{Registered, registered_account, unique_name};
-use crate::constants::{
-    PASSKEY_SESSION_TOKEN_SECONDS, SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS,
-};
+use crate::constants::{PASSKEY_SESSION_TOKEN_SECONDS, SESSION_MAX_SECONDS};
 use crate::db::Session;
 use crate::session::{
     Ended, SessionError, open_message, refresh_message, session_id_for, signout_message,
@@ -411,7 +409,8 @@ async fn a_session_renews_rotates_and_ends_on_reuse() {
         session_id_for(&claims_of(&h.state, &sign_in).cti).to_string()
     );
     assert_eq!(opened["sessionExpiresAt"], asserted + SESSION_MAX_SECONDS);
-    assert_eq!(opened["idleTimeoutSeconds"], SESSION_IDLE_LIMIT_SECONDS);
+    // No idle limit (#183): the idle limit stated is the whole session.
+    assert_eq!(opened["idleTimeoutSeconds"], SESSION_MAX_SECONDS);
     let first = opened["credential"].as_str().unwrap().to_string();
     assert!(first.starts_with("1."));
 
@@ -610,7 +609,7 @@ async fn a_bad_proof_or_credential_keeps_the_session() {
 }
 
 #[tokio::test]
-async fn idle_and_absolute_timeouts_end_the_session() {
+async fn only_the_absolute_timeout_ends_the_session() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
     };
@@ -631,13 +630,28 @@ async fn idle_and_absolute_timeouts_end_the_session() {
     let (st, b) = h.refresh(&device, &id, &credential).await;
     assert_eq!(st, StatusCode::OK, "{b}");
 
+    // No idle limit (#183): never renewed since a sign-in 2 h, 12 h or 23 h
+    // ago, the session still renews.
+    for age in [2 * 3600, 12 * 3600, 23 * 3600] {
+        let (id, credential) = h.stored(&r, &device, now - age, now - age).await;
+        let (st, b) = h.refresh(&device, &id, &credential).await;
+        assert_eq!(st, StatusCode::OK, "{age} s: {b}");
+    }
+
+    // Never renewed, at the deadline: `expired`, never `idle`.
     let (id, credential) = h
-        .stored(&r, &device, now - 7200, now - SESSION_IDLE_LIMIT_SECONDS)
+        .stored(
+            &r,
+            &device,
+            now - SESSION_MAX_SECONDS,
+            now - SESSION_MAX_SECONDS,
+        )
         .await;
     let (st, b) = h.refresh(&device, &id, &credential).await;
-    assert_eq!((st, reason(&b)), (StatusCode::UNAUTHORIZED, Some("idle")));
-    let (_, b) = h.refresh(&device, &id, &credential).await;
-    assert_eq!(reason(&b), Some("not_found"), "ended, not just refused");
+    assert_eq!(
+        (st, reason(&b)),
+        (StatusCode::UNAUTHORIZED, Some("expired"))
+    );
 
     let (id, credential) = h
         .stored(&r, &device, now - SESSION_MAX_SECONDS, now - 60)

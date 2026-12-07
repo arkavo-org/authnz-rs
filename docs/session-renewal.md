@@ -1,14 +1,16 @@
 # Passkey session renewal (#108)
 
 A **session** lets a client renew its passkey auth CWT without asking for
-the passkey again. It follows NIST SP 800-63B-4 at AAL2:
+the passkey again:
 
-- it lasts at most **24 h** after the passkey assertion that opened it;
-- it ends after **1 h** without a renewal, but never before its last token
-  has expired and a further 360 s (60 s verifier skew + 300 s grace) have
-  passed, so the renewal a 401 from an expired token prompts succeeds.
-  While the token lasts 1 h that is 66 min (`idleTimeoutSeconds` 3960); at
-  15 min it is 1 h.
+- it lasts at most **24 h** after the passkey assertion that opened it
+  (NIST SP 800-63B-4's AAL2 reauthentication limit);
+- it has **no idle limit** (owner decision 2026-12-06, #183): a person
+  signs in with the passkey once a day, however long the app goes unused,
+  and again only for an action that needs a fresh passkey (below).
+  `idleTimeoutSeconds` is 86400, so it never ends a session before
+  `sessionExpiresAt`. Before 0.51.0 a session ended after 66 min without a
+  renewal (`idleTimeoutSeconds` 3960).
 
 The renewal is bound to a non-exportable P-256 key the client holds in the
 Secure Enclave (the **device key**), and its credential rotates on every use
@@ -56,7 +58,7 @@ Call it right after `POST /authenticate`, with the token it returned.
 
   ```json
   {"sessionId": "<uuid>", "credential": "<generation>.<secret>",
-   "sessionExpiresAt": 1790086400, "idleTimeoutSeconds": 3960}
+   "sessionExpiresAt": 1790086400, "idleTimeoutSeconds": 86400}
   ```
 
   `sessionExpiresAt` is the assertion time + 86400. The client keeps
@@ -116,7 +118,7 @@ and the client signs in with the passkey:
 | `invalid_proof` | `signature` is not a valid signature by the session's device key. The session is kept. |
 | `invalid_credential` | The credential is not the session's current one and not an older one. The session is kept. |
 | `reused` | An already-spent credential: the session is ended (RFC 9700). |
-| `idle` | No renewal for `idleTimeoutSeconds` (3960 s while the token lasts 1 h). Ended. |
+| `idle` | No renewal for `idleTimeoutSeconds`. Not sent since 0.51.0: that is 86400 s, so a session reaches `expired` first. Treat it as ended. |
 | `expired` | 24 h since the assertion. Ended. |
 | `account_deleted` | The account was deleted. Ended. |
 
@@ -148,11 +150,11 @@ does not verify against the session's device key.
 
 ## When the client renews
 
-Only while the user is using the app: it is frontmost with user input in
-the last 15 min, or a recording, stream, publish or playback is running.
-Renew before `expiresAt`, and once on a 401 from a resource server. Never
-renew on a background timer: that keeps an idle session alive and defeats
-the idle timeout.
+When the app needs a token: before `expiresAt` while it is in use, when it
+returns to the foreground holding an expired token, and once on a 401 from
+a resource server. A session has no idle limit, so a renewal after hours
+away succeeds until `sessionExpiresAt`; renewing on a background timer
+gains nothing.
 
 ## What else the device key signs
 
