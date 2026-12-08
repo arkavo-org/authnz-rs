@@ -38,6 +38,11 @@ An account with several passkeys asks once per credential, whenever it
 likes. Each call signs a fresh attestation with a new `iat`; any of them is
 valid.
 
+**Ask again at every publish; never keep one across publishes.** An
+attestation carries what identity states at its `iat` (since 0.55.0 the
+handle, see [The handle](#the-handle-label-15)), so a copy kept from an
+earlier publish goes on publishing an older statement.
+
 ## The attestation
 
 **Envelope:** COSE_Sign1 with tag 18 (`0xD2`). Verifiers accept it tagged
@@ -50,8 +55,12 @@ or untagged. It is **never** tagged 61 (CWT). External AAD: empty.
 | 1 (`alg`) | -7 (ES256) |
 | 4 (`kid`) | the kid of a key in `/.well-known/cose-keys` (the CWT signing key current when it was minted) |
 | 3 (`content type`) | text `"application/arkavo-passkey-credential+cbor"` |
+| 15 (CWT Claims, RFC 9597) | since 0.55.0: a map with one text key, `arkavo_handle`, the account's permanent handle. See [The handle](#the-handle-label-15) |
 
-No `crit`. Nothing unprotected.
+No `crit`. Nothing unprotected. The header is encoded deterministically
+(RFC 8949 §4.2.1): labels in the order 1, 3, 4, 15, every item
+definite-length. The whole attestation is at most **4,096 bytes**; identity
+never mints a longer one, and verifiers refuse one.
 
 **Payload:** a CBOR map with text-string keys, exactly these seven, no others:
 
@@ -70,6 +79,51 @@ There is **no `exp`**. It states that the credential belonged to `sub` at
 verifies. Whether the credential is still good is the status route's
 question.
 
+### The handle (label 15)
+
+Since 0.55.0 the protected header carries the account's permanent handle,
+so a viewer can show who published a catalog from something identity
+signed, without asking anyone:
+
+```
+15: { "arkavo_handle": "alice.arkavo.social" }
+```
+
+- The value is the handle issued at registration and never changed:
+  `<username>.arkavo.social`, the username 1 to 63 lowercase ASCII letters,
+  digits and inner hyphens. Display the username (the part before
+  `.arkavo.social`).
+- It is in the protected header, never the payload: released verifiers
+  require exactly the seven payload keys and ignore unknown protected
+  labels, and the signature covers the protected header.
+- Absent on attestations minted before 0.55.0, and when the account's
+  handle does not have that shape. Absent means "no name", never an error.
+- Only what never changes rides here, because the attestation has no
+  expiry. A changeable display name will never be put in it.
+
+**Reading it** (what `credential_attestation::verify` does, and what
+ArkavoKit reads): label 15 is a map; the text key `arkavo_handle` appears in
+it exactly once; its value is text of the shape above. Anything else (not a
+map, the key missing or repeated, another type, another shape) is no handle,
+and the attestation still verifies. Other keys in the map are ignored, and
+so are other unknown protected labels.
+
+**Rules for anything added to the protected header later.** Released
+verifiers parse the whole protected header strictly and refuse the entire
+attestation, whatever is inside label 15 or any other label, when it has:
+
+- a label that appears twice, label 15 included;
+- an indefinite-length item;
+- nesting deeper than 16 levels below the header map;
+- text that is not valid UTF-8, or that starts with U+FEFF;
+- a one-byte simple value below 32;
+- a total attestation over 4,096 bytes.
+
+So a new claim goes into the label-15 map as another text key, encoded
+deterministically, with no tags, floats or indefinite forms, and is never
+listed in `crit`. A new payload key, or a new `typ`, would break every
+released verifier.
+
 **Never a token.** It has no `aud`, `exp` or `scope`. Every CWT verifier
 must refuse it; authnz-rs's own (`cwt::verify`) refuses three ways: no tag 61,
 a protected `content type` (no CWT here carries one), a `typ` claim (no CWT
@@ -85,6 +139,7 @@ too.
 3. Parse the payload strictly: exactly the seven keys, each once, with the
    types above; `typ` as given; `iss` = `https://identity.arkavo.net`;
    `rpId` = `identity.arkavo.net`; `publicKey` a valid P-256 point.
+   Read the handle from label 15 as described above, if present.
 4. Then the caller's own binding (catalog v2: `sub == pointer.owner`,
    `credentialId == assertion.credentialId`), and verify the WebAuthn
    assertion against `publicKey`.

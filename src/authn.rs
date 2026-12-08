@@ -4,7 +4,7 @@ use crate::authn::WebauthnError::{
 };
 use crate::constants::{
     ENROLLMENT_TOKEN_MAX_AGE_SECONDS, PASSKEY_SESSION_TOKEN_SECONDS, REGISTRATION_TOKEN_WEEKS,
-    RESERVED_USERNAME_PREFIXES,
+    RESERVED_USERNAME_PREFIXES, is_valid_username,
 };
 use crate::db::DynamoDBError;
 use axum::extract::{ConnectInfo, Query};
@@ -320,28 +320,6 @@ const IDP_WEBAUTHN: &str = "webauthn";
 pub struct RegisterParams {
     pub handle: String,
     pub did: String,
-}
-
-/// ATProto-handle-safe username validation. The username becomes the leftmost
-/// label of the `<username>.arkavo.social` handle and flows into the derived
-/// did:web id, the `at://` URI, and the prod-handles key — so it must be a valid
-/// ATProto handle label: 1–63 chars of **lowercase** ASCII alphanumerics and
-/// internal hyphens, no leading/trailing hyphen. Lowercase-only matches ATProto
-/// (handles are case-insensitive, normalized to lowercase) and removes the
-/// `Alice` vs `alice` case-folding collision on the shared handle key. Blocks
-/// `.`, `:`, `/`, `#`, whitespace, uppercase, control, and non-ASCII.
-fn is_valid_username(username: &str) -> bool {
-    let len = username.len();
-    if len == 0 || len > 63 {
-        return false;
-    }
-    let bytes = username.as_bytes();
-    if bytes[0] == b'-' || bytes[len - 1] == b'-' {
-        return false;
-    }
-    username
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// Is this username in the namespace reserved for IdP-provisioned rows?

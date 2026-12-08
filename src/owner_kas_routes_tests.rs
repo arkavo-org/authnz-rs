@@ -183,6 +183,7 @@ impl Owner {
                 y,
                 rp_id: WEBAUTHN_RP_ID.into(),
                 iat: Utc::now().timestamp(),
+                handle: None,
             },
             &state.cwt_signing_key,
             &state.cwt_kid,
