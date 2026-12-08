@@ -112,6 +112,15 @@ paths:
   `handle` is otherwise read back from the username
 - A passkey sign-in calls `webvh::refresh_handle_binding` before minting
   its token (non-fatal; `.claude/rules/webvh.md`)
+- **Operator-reserved names** (`reserved_names.rs`, owner decision
+  2026-12-08): `RESERVED_USERNAME_WORDS` (a whole name or a whole
+  hyphen-separated part) and `RESERVED_USERNAME_SUBSTRINGS` (anywhere,
+  hyphens removed), both after folding `0`→`o`, `1`/`i`→`l`, `rn`→`m`.
+  `name_status` answers `ReservedByOperator` (availability `reserved`; the
+  start 403 `Username is reserved`, before the ticket) for a free name, a
+  retired or issued handle's name, and a legacy row with no passkey (a new
+  claim); never for an account that holds a passkey, which keeps its name and
+  enrolls more under it. The lists are operator config, never committed
 - Rejects the `apple-` / `google-` username namespace (HTTP 403): those rows
   are IdP-provisioned with zero credentials, and the zero-credential
   exemption below would otherwise let anyone knowing the IdP `sub` enroll a
