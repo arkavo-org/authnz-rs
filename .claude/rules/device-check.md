@@ -42,7 +42,8 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
 - `register_challenge` / `register_attest` (**unauthenticated**, Task 5): the registration
   preflight. `GET /device-check/register-challenge` issues a challenge into the session;
   `POST /device-check/register-attest` verifies the attestation, checks the registration budget
-  (advisory — takes no slot) and puts a one-shot `RegistrationTicket` (300s) in the session.
+  (advisory — takes no slot) and puts a one-shot `RegistrationTicket` (`REG_TICKET_TTL_SECONDS`,
+  600 s since #193, at least the WebAuthn ceremony's, asserted at compile time) in the session.
   Errors on these two routes are **JSON with a stable `error` token**, unlike the rest of
   `DeviceCheckError`, so a client can tell a permanent refusal (`attest_registration_cap`) from a
   retryable one. See [docs/app-attest-preflight-contract.md](docs/app-attest-preflight-contract.md).
@@ -50,7 +51,10 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
   `finish_register` consumes it, so one attestation buys exactly one account.
 - `generate_challenge`: Issues random challenge for attestation (**requires a
   CWT bound to `:username`** — App Attest proves the device is genuine, never
-  which account it belongs to)
+  which account it belongs to). Both challenge routes read the account **by
+  the token's `sub`** with a consistent read, then require the path username
+  to be that account's (#193): the `username-index` GSI lags, so a seconds-old
+  account read by name answered 400 `User Not Found`
 - `verify_attestation(challenge, key_id, attestation_object_b64, client_data_hash_b64, &VerifyOptions)`:
   the shared verifier. Returns `AttestedKey { key_id, public_key, rp_id_hash_str, counter }`.
   `VerifyOptions.expected_app_ids` is a **set** (more than one app registers users);

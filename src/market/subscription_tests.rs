@@ -1074,6 +1074,7 @@ async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
                 grace_expires_at: None,
                 revoked_at: None,
                 last_signed_at: now,
+                will_renew: None,
             },
             GraceUpdate::Keep,
         )

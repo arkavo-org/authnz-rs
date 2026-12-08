@@ -13,7 +13,14 @@ paths:
   putting the `credentials` row with the verified passkey and claiming the
   permanent `handles` row on `attribute_not_exists(handle)`). `start_register`
   never persists zero-credential rows. Legacy zero-credential rows use
-  `add_credential_if_empty` (conditional on `credentials` absent or empty list).
+  `add_credential_if_empty` (conditional on `credentials` absent or empty list;
+  with `ALL_OLD` on a condition failure, a row already holding exactly this
+  credential is the call's own write applied by an earlier SDK attempt and
+  returns success, ArkavoKit#109: `UpdateItem` carries no idempotency token).
+  `create_user_with_credential`'s `TransactWriteItems` does: the SDK fills
+  `ClientRequestToken` once before serialization and every retry resends
+  it, so a retry after a committed attempt succeeds, never a handle
+  conflict.
 - **Attributes**: username (String), handle (String, the permanent
   `<label>.arkavo.social` written by `create_user`; absent on rows from before
   0.27.1, which read it as `<username>.arkavo.social`), credentials (List of
@@ -34,14 +41,22 @@ paths:
   expression attribute name). Each value: `product_id` (String),
   `environment` (`Production`|`Sandbox`), `expires_at` (Number),
   `grace_expires_at` (Number, optional), `revoked_at` (Number, optional),
-  `last_signed_at` (Number); all times unix seconds. Written by
+  `last_signed_at` (Number); all times unix seconds. `will_renew` (BOOL,
+  optional, 0.54.0): Apple's `autoRenewStatus` from the last notification
+  whose renewal info named it; only `SET`, never removed, so a write
+  without renewal info (the app's post) keeps it. A display hint for
+  `GET /creator-access/purchases`, never a grant: an unreadable one reads
+  as unknown, not as a malformed record. Written by
   `put_app_store_state` in two conditional `UpdateItem`s (DynamoDB rejects
   overlapping paths in one expression): `SET app_store = :empty` on `LIVE_ROW
   AND attribute_not_exists(app_store)`, then `SET app_store.#otid = :rec` on
   `LIVE_ROW AND (attribute_not_exists(app_store.#otid) OR
   app_store.#otid.last_signed_at <= :signed)`. Order is by `last_signed_at`
   (Apple's `signedDate`) per otid, never by JWS bytes (an ECDSA signature is
-  malleable); the JWS is not stored. Read with the suspension in one
+  malleable); the JWS is not stored. A step refused with
+  `TransactionConflictException` (a link bind's condition check on the same
+  row, e.g. parallel restore posts) makes the whole write run once more
+  after about 100 ms (`DynamoDBError::TransactionConflict`, 0.52.2). Read with the suspension in one
   `consistent_read(true)` `GetItem` (`get_publishing_state`). The entitlement
   derived from it is never stored. It also holds the account's creator
   subscriptions as a buyer (#189): records whose `product_id` is a creator

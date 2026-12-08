@@ -66,7 +66,8 @@ that its window has closed without a round trip.
 **One challenge, one attempt.** The challenge is consumed whether or not attestation succeeds. Any
 retry starts again at call 1.
 
-**Ticket lifetime: 300 seconds.** One-shot; spending it in `/register` consumes it.
+**Ticket lifetime: 600 seconds** (300 before 0.53.0; the WebAuthn ceremony's lifetime). One-shot;
+an account written by `/register` consumes it.
 
 ---
 
@@ -125,20 +126,80 @@ field, never on the status alone.
 
 ## What a 200 from `register-attest` now means
 
-The ticket lives in the session for **300 seconds** and is spent by exactly one `/register`
-ceremony. Consequences a client must handle:
+The ticket lives in the session for **600 seconds** and is spent by exactly one account written at
+`/register`. Consequences a client must handle:
 
-- **`GET /register/:username` answers 403** (`Device attestation required: …`) with no ticket, or
-  with an expired one. It is checked before any database lookup, so the refusal is identical for
-  a handle that exists and one that does not — do not read a 403 as "this handle is free".
-- **The ticket must outlive the ceremony.** `POST /register` re-checks it. A user who leaves the
-  passkey sheet open for more than 300s gets a 403 at the end; re-run the preflight and the
-  ceremony together, not the ceremony alone.
-- **One ticket, one account.** It is removed at `finish_register`, so a second registration needs
-  a second attestation — and `attestKey` is once-per-key, so that means a fresh `key_id`.
-- **A 403 at finish can also mean the budget was spent** by a concurrent registration between
-  attest and finish. The remedy is the same: attest again. The `registrationCapExceeded` path
-  already handles it.
+- **Check the name first, without attesting** (0.53.0, #193):
+  `GET /register/available/:username` needs no ticket, token or cookie and answers 200 with
+  `{"available": true}`, or `{"available": false, "reason": "taken" | "retired" | "invalid" |
+  "reserved"}`; 429 `{"error":"rate_limited"}` with `Retry-After` (its own per-peer bucket, so
+  checking names as the user types never spends the registration's); 503
+  `{"error":"unavailable"}` on a storage fault. Advisory: the start decides again.
+- **`GET /register/:username` decides the name before the ticket** (0.53.0; before, the ticket
+  came first so an unattested caller learned nothing, which a handle's public `did.json` already
+  told it). In order:
+  - 400 `Invalid username: …` (text) and 403 `Username is reserved for federated identities`
+    (text), as before;
+  - **409 `Username is not available`** (text) for a name a live account holds when no
+    `X-Auth-Token` is sent (401 before 0.53.0), and, as before, for a name whose handle was issued
+    to a deleted account, another account or a legacy seed. With a token it is still a claim to
+    be that account: 401 when the token is not that account's or not fresh;
+  - then the ticket: **403**, JSON, below.
+- **The ticket refusals** at `GET /register/:username` and `POST /register` are **403 with a JSON
+  body** (0.53.0; plain text before):
+
+  ```json
+  {"error": "ticket_missing", "message": "Device attestation required: call GET /device-check/register-challenge then POST /device-check/register-attest before registering"}
+  ```
+
+  | `error` | Meaning | Client should |
+  |---|---|---|
+  | `ticket_missing` | The session holds no ticket: no preflight, a lost cookie, or a server restart. | Run the preflight. |
+  | `ticket_expired` | The session's ticket lapsed (600 s) or was spent. | Run the preflight. |
+  | `attest_registration_cap` | At finish: this key reached its lifetime cap. No `Retry-After`. | **Permanent for this key**: a new key. |
+  | `attest_rate_limited` | At finish: this key's registrations for the window are used. `Retry-After` set. | Wait, or a new key. |
+
+  Branch on `error`; `message` may change. No body here contains the word "reserved".
+- **A finish that fails before the account is written keeps or gives back the ticket** (0.53.0),
+  so a retry within its 600 s needs no new attestation: a failed WebAuthn ceremony (400, the
+  ticket is never taken), `attest_rate_limited`, a storage fault before the account write, and
+  a lost race for the handle (409 `Username is not available`: choose another name). A 500 on
+  the account write itself does not give it back, because the account may have been written.
+- **What a `POST /register` answer says about the account** (0.53.1, ArkavoKit#109). "No" means
+  nothing of this passkey was stored, so the client may report the credential as unknown:
+
+  | Answer | Stored |
+  |---|---|
+  | 200 with `X-Auth-Token` | Yes. |
+  | 500 `{"error":"registered","message":"Account created; sign in"}` | Yes, but no token came back. Sign in name-free. Also the answer to a repeated delivery of a request that stored it. |
+  | 400 `WebAuthn operation failed: …` or a JSON body rejection; 401 `CWT error: …` (the passkey's key cannot be bound into a token); 401 `Account exists; authenticate (X-Auth-Token) to add a passkey`; 403 ticket codes; 409 `Username is not available`; 429 `rate_limited`; 500 `Deserializing Session failed: …` or `Session operation failed: …` | No. |
+  | 500 `Corrupt Session` | Unknown: recover as below. Usually nothing was stored (no ceremony open: a lost cookie, a restart, a lapsed ceremony), but a repeated delivery of the same request gets it too, and the client cannot know whether its network stack sent the request twice. Within 90 s of the first's write a repeat mostly answers 500 `registered` or 503 `registration_pending` instead, but not while the first is between taking the ceremony and marking it (two Redis commands, at worst the 60 s request deadline), nor after the mark lapses. Never re-send `POST /register` yourself. |
+  | 503 `{"error":"registration_pending"}` with `Retry-After` | Unknown: a repeat of a request that may still write it. Recover as below. |
+  | 500 `Database operation failed: …` or `Service setup incomplete: …`; 503 `{"error":"timeout"}`; no reply; any other 5xx | Unknown: recover as below. |
+
+  Before 0.53.1, a 401 `CWT error`, a 500 `Missing token`, a 401 `Account exists…` (after a
+  retried write on a legacy row) and a 500 `Corrupt Session` (on a repeated delivery) could all
+  follow a stored passkey. Since 0.53.1 only the rows marked "Unknown" can.
+- **Recovering an unknown outcome: do not register again.** Sign in name-free
+  (`GET`/`POST /authenticate`) with the passkey just created:
+  - **200:** the account exists.
+  - **503 `{"error":"registration_pending"}` with `Retry-After`**: a
+    registration that could still store this passkey is in progress. Wait, then post the
+    **same assertion** again (the sign-in ceremony stays open, so no second prompt) or sign in
+    again. Never remove the passkey on it. `Retry-After` is always present, in integer
+    seconds (never a date), from 5 to 90 (since 0.54.1; before, from 1): the time a write
+    that could still store the passkey may need, at most 90. Treat a later 404 as final only
+    once that time has passed; each further 503 gives a new one.
+  - **404 `Unknown Passkey`:** the account was not created. Since 0.54.1 this is final: from
+    `GET /register` until any write of a passkey that ceremony created can no longer land, a
+    sign-in with that passkey answers 503 instead. A new account's `POST /register` refused
+    with nothing written ends that at once, so the 404 follows the refusal without a wait. Run the preflight and register again.
+    Before 0.54.1, a registration identity had not yet verified (its body still arriving)
+    could still write for 90 s after the client sent the `POST /register`, so a 404 was final
+    only from then.
+- **One ticket, one account.** An account written by `finish_register` consumes it, so a second
+  registration needs a second attestation — and `attestKey` is once-per-key, so that means a fresh
+  `key_id`.
 
 `APP_ATTEST_APP_ID` is now **mandatory in production**: unset, `register-attest` answers
 `app_id_not_configured` (503) and nobody can register at all.

@@ -67,7 +67,7 @@ when unset.
 | `ENABLE_HTTP3` | QUIC listener on UDP/`PORT` (binary built with `--features http3`, TLS required). |
 | `DYNAMODB_*_TABLE` | `CREDENTIALS`, `HANDLES`, `DEVICE_BINDINGS`, `IDENTITY_LINKS`, `PATREON_TOKENS`, `AGENT_DELEGATIONS`, `DEVICE_ATTEST_KEYS`, `GUARDIANS`. Default to the unprefixed table names in the DynamoDB Schema section. |
 | `AWS_REGION`, `AWS_ENDPOINT_URL_DYNAMODB` | Standard AWS SDK settings (`load_defaults`); the endpoint override points at local DynamoDB. |
-| `REDIS_URL` | Patreon snapshots, OIDC codes and refresh tokens, and short-lived ceremony state; in-memory fallback when unset. |
+| `REDIS_URL` | Patreon snapshots, OIDC codes and refresh tokens, and short-lived ceremony state; in-memory fallback when unset. A set value that does not parse fails startup, and the value is never logged (it may hold a password). |
 | `OIDC_ISSUER` | Issuer URL in tokens and the discovery doc. Required to act as an OIDC IdP. |
 | `OIDC_CLIENT_<TAG>_ID`, `_REDIRECT_URIS`, `_SECRET` | One relying party per tag. `<TAG>` is operator-chosen and never appears in tokens. Omit `_SECRET` for public PKCE-S256 clients. A client_id of `arkavo` (the passkey CWT audience) fails startup. `_REDIRECT_URIS` is exact-match and required even for `client_credentials` service clients (use a dummy URI). Users sign in at `/oauth/authorize` with a passkey only (0.48.0). See `docs/pep-service-clients.md`. |
 | `OIDC_PLATFORM_AUDIENCE` | Extra `aud` appended to every OIDC access token so any RP's token passes the OpenTDF platform's single-audience check. Also the only `resource` value (besides the client id) accepted under RFC 8707. `arkavo` (the passkey CWT audience) fails startup. |
@@ -227,6 +227,8 @@ When modifying token lifetimes, update these in authn.rs:
 - Game session: `GAME_SESSION_SECONDS` (2592000, 30 days from the passkey
   assertion, no idle limit). Only the game-token mint may read it.
 - Session timeout: `Duration::seconds(600)` (10 minutes)
+- App Attest registration ticket: `REG_TICKET_TTL_SECONDS` (600 s, the
+  WebAuthn ceremony's lifetime), in `device_check.rs`.
 - Passkey enrollment freshness: `ENROLLMENT_TOKEN_MAX_AGE_SECONDS` (300s).
   Must stay below the auth token lifetime — asserted at compile time in
   authn.rs — otherwise "freshly minted" degrades into "not yet expired".

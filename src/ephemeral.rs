@@ -48,6 +48,22 @@ pub(crate) const DEVICE_CHECK_CHALLENGE_TTL_SECONDS: i64 = 300;
 /// Default TTL (seconds) for WebAuthn ceremony state (non-sliding).
 pub(crate) const WEBAUTHN_CEREMONY_TTL_SECONDS: i64 = 600;
 
+/// The Redis address used when `REDIS_URL` is unset.
+pub(crate) const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:6379";
+
+/// The Redis client configuration from `REDIS_URL` (`value`; `None` when
+/// unset). Unset is [`DEFAULT_REDIS_URL`]. A set value that does not parse,
+/// an empty one included, is an error, so startup fails rather than talking
+/// to some other Redis. The error never contains the value or the parser's
+/// detail: the URL may hold a password.
+pub(crate) fn redis_config_from_env(
+    value: Option<&str>,
+) -> Result<fred::types::RedisConfig, String> {
+    let url = value.unwrap_or(DEFAULT_REDIS_URL);
+    fred::types::RedisConfig::from_url(url)
+        .map_err(|_| "REDIS_URL is set but is not a valid Redis URL (value not shown)".to_string())
+}
+
 #[derive(Clone)]
 struct LocalEntry {
     json: String,
@@ -237,6 +253,45 @@ impl EphemeralStore {
             return Ok((env.expires_at >= now).then_some(env.payload));
         }
         Ok(None)
+    }
+
+    /// Read `id` from the local fallback, then from Redis when connected.
+    /// [`Self::peek`] reads only the store in use now, so it misses an item
+    /// written to the other one before Redis connected or reconnected. For a
+    /// marker whose absence is acted on (`authn`'s pending registration).
+    pub async fn peek_either<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        id: &str,
+    ) -> Result<Option<T>, String> {
+        let key = Self::key(namespace, id);
+        let now = Utc::now().timestamp();
+        let local = self
+            .lock_local()
+            .get(&key)
+            .filter(|entry| entry.expires_at >= now)
+            .map(|entry| entry.json.clone());
+        if let Some(json) = local {
+            let env: OwnedEnvelope<T> =
+                serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+            return Ok(Some(env.payload));
+        }
+        if !self.redis.is_connected() {
+            return Ok(None);
+        }
+        let val: Option<String> = self
+            .redis
+            .get(&key)
+            .await
+            .map_err(|e| format!("Redis GET failed: {e}"))?;
+        match val {
+            Some(json) => {
+                let env: OwnedEnvelope<T> =
+                    serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+                Ok((env.expires_at >= now).then_some(env.payload))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Atomically fetch and delete `id`. Exactly one concurrent caller wins.
@@ -495,6 +550,40 @@ impl SessionStore for BoundedSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redis_url_unset_is_the_local_default() {
+        let config = redis_config_from_env(None).unwrap();
+        let default = fred::types::RedisConfig::from_url(DEFAULT_REDIS_URL).unwrap();
+        assert_eq!(config.server, default.server);
+        assert!(config.password.is_none());
+    }
+
+    #[test]
+    fn redis_url_with_an_acl_user_parses() {
+        let config =
+            redis_config_from_env(Some("redis://authnz:Zq9xK2pL7vR4@127.0.0.1:6380")).unwrap();
+        assert_eq!(config.username.as_deref(), Some("authnz"));
+        assert_eq!(config.password.as_deref(), Some("Zq9xK2pL7vR4"));
+        let fred::types::ServerConfig::Centralized { server } = &config.server else {
+            panic!("expected one server");
+        };
+        assert_eq!(server.port, 6380);
+    }
+
+    #[test]
+    fn an_unparseable_redis_url_fails_without_showing_it() {
+        for bad in [
+            "",
+            "not a url",
+            "redis://user:Secret-Pw-123@127.0.0.1:notaport",
+            "redis://user:Secret-Pw-123@:x",
+        ] {
+            let err = redis_config_from_env(Some(bad)).expect_err(bad);
+            assert!(!err.contains("Secret-Pw-123"), "{err}");
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn take_is_strictly_single_use() {

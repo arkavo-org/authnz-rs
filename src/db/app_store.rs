@@ -23,7 +23,7 @@ use super::agent_state::{classify, n, s};
 use super::publishing::{self, PublishingSuspension};
 use super::{DynamoDBError, DynamoDBStore, account};
 use crate::app_store::Environment;
-use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{
@@ -57,6 +57,12 @@ pub struct AppStoreRecord {
     pub grace_expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub last_signed_at: i64,
+    /// Apple's `autoRenewStatus` from the last renewal info a notification
+    /// carried with this subscription's transaction: whether it renews at
+    /// `expires_at`. `None` until one has. Only renewal info speaks about
+    /// it, so a write with `None` (the app's post, a notification without
+    /// renewal info) leaves the stored value alone; it is never removed.
+    pub will_renew: Option<bool>,
 }
 
 /// Outcome of [`DynamoDBStore::bind_app_store_link`].
@@ -146,6 +152,9 @@ fn to_attr(rec: &AppStoreRecord) -> AttributeValue {
         m.insert("revoked_at".to_string(), n(r));
     }
     m.insert("last_signed_at".to_string(), n(rec.last_signed_at));
+    if let Some(w) = rec.will_renew {
+        m.insert("will_renew".to_string(), AttributeValue::Bool(w));
+    }
     AttributeValue::M(m)
 }
 
@@ -178,6 +187,9 @@ fn from_attr(otid: &str, v: &AttributeValue) -> Option<AppStoreRecord> {
         grace_expires_at: optional("grace_expires_at")?,
         revoked_at: optional("revoked_at")?,
         last_signed_at: num("last_signed_at")?,
+        // A display hint, never a grant: an unreadable one is unknown rather
+        // than a malformed record, which would grant nothing.
+        will_renew: m.get("will_renew").and_then(|v| v.as_bool().ok()).copied(),
     })
 }
 
@@ -284,6 +296,62 @@ fn is_different_period_on_row(
     };
     stored.environment == rec.environment
         && stored.transaction_id.as_deref().is_some_and(|s| s != tid)
+}
+
+/// The pause before the one retry of an App Store state write that met a
+/// transaction in flight on the buyer's row. A `TransactWriteItems` holds
+/// its items for tens of milliseconds.
+const STATE_WRITE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// DynamoDB's code for a write refused because the item is part of a
+/// transaction in flight.
+fn is_transaction_conflict_code(code: Option<&str>) -> bool {
+    code == Some("TransactionConflictException")
+}
+
+/// [`classify`] for the App Store entry writes, which tell a transaction in
+/// flight on the row apart ([`DynamoDBError::TransactionConflict`], not
+/// logged here: [`DynamoDBStore::put_app_store_state`] retries it, and its
+/// caller logs a second failure).
+fn classify_entry_write<E, R>(err: SdkError<E, R>, table: &str) -> DynamoDBError
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+    R: std::fmt::Debug,
+{
+    let code = err.as_service_error().and_then(|e| e.code());
+    if is_transaction_conflict_code(code) {
+        return DynamoDBError::TransactionConflict;
+    }
+    classify(err, table)
+}
+
+/// Run `attempt`, and once more after `delay` (plus up to 50 ms of jitter, so
+/// parallel posts do not meet again) if it reported a transaction in flight.
+async fn retry_once_on_transaction_conflict<T, F, Fut>(
+    delay: std::time::Duration,
+    mut attempt: F,
+) -> Result<T, DynamoDBError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, DynamoDBError>>,
+{
+    match attempt().await {
+        Err(DynamoDBError::TransactionConflict) => {
+            let jitter_ms = u64::from(chrono::Utc::now().timestamp_subsec_nanos() % 50);
+            let jitter = std::time::Duration::from_millis(jitter_ms);
+            tokio::time::sleep(
+                delay
+                    + if delay.is_zero() {
+                        std::time::Duration::ZERO
+                    } else {
+                        jitter
+                    },
+            )
+            .await;
+            attempt().await
+        }
+        other => other,
+    }
 }
 
 impl DynamoDBStore {
@@ -527,7 +595,26 @@ impl DynamoDBStore {
     /// checked against (returned with the refusal, so no second read): the
     /// account is gone, the snapshot is of another environment or of a past
     /// period, or it is stale.
+    ///
+    /// A write that meets a transaction in flight on the row is tried once
+    /// more after a short pause (#193's purchase-sync retry): binding a
+    /// subscription's link holds a condition check on the buyer's row for
+    /// one `TransactWriteItems`, so a parallel post for the same account can
+    /// meet it. Every step is conditional on `last_signed_at`, so running
+    /// the sequence again after a partial attempt applies the same snapshot.
     pub async fn put_app_store_state(
+        &self,
+        user_id: &Uuid,
+        rec: &AppStoreRecord,
+        grace: GraceUpdate,
+    ) -> Result<StateOutcome, DynamoDBError> {
+        retry_once_on_transaction_conflict(STATE_WRITE_RETRY_DELAY, || {
+            self.put_app_store_state_once(user_id, rec, grace)
+        })
+        .await
+    }
+
+    async fn put_app_store_state_once(
         &self,
         user_id: &Uuid,
         rec: &AppStoreRecord,
@@ -563,7 +650,12 @@ impl DynamoDBStore {
     ) -> Result<EntryUpdate, DynamoDBError> {
         if grace == GraceUpdate::Keep && rec.transaction_id.is_some() {
             match self
-                .update_app_store_entry_once(user_id, rec, GraceUpdate::Keep, PeriodMatch::SameOrLegacy)
+                .update_app_store_entry_once(
+                    user_id,
+                    rec,
+                    GraceUpdate::Keep,
+                    PeriodMatch::SameOrLegacy,
+                )
                 .await?
             {
                 Ok(outcome) => return Ok(EntryUpdate::Done(outcome)),
@@ -622,6 +714,10 @@ impl DynamoDBStore {
         match rec.revoked_at {
             Some(_) => sets.push(format!("{entry}.#rev = :rev")),
             None => removes.push(format!("{entry}.#rev")),
+        }
+        // Set only: `None` keeps what renewal info last said.
+        if rec.will_renew.is_some() {
+            sets.push(format!("{entry}.#wr = :wr"));
         }
         match grace {
             GraceUpdate::Keep => {}
@@ -733,6 +829,11 @@ impl DynamoDBStore {
             }
             GraceUpdate::Keep => {}
         }
+        if let Some(w) = rec.will_renew {
+            update = update
+                .expression_attribute_names("#wr", "will_renew")
+                .expression_attribute_values(":wr", AttributeValue::Bool(w));
+        }
         match update.send().await {
             Ok(_) => Ok(Ok(StateOutcome::Applied)),
             Err(e) => {
@@ -741,7 +842,7 @@ impl DynamoDBStore {
                 {
                     return Ok(Err(refused.item().cloned()));
                 }
-                Err(classify(e, table))
+                Err(classify_entry_write(e, table))
             }
         }
     }
@@ -773,7 +874,7 @@ impl DynamoDBStore {
             .await;
         if let Err(e) = ensure {
             // Already there (or no live row, which the insert reports).
-            match classify(e, table) {
+            match classify_entry_write(e, table) {
                 DynamoDBError::ConditionalConflict => {}
                 other => return Err(other),
             }
@@ -803,7 +904,7 @@ impl DynamoDBStore {
             .await;
         match set {
             Ok(_) => Ok(true),
-            Err(e) => match classify(e, table) {
+            Err(e) => match classify_entry_write(e, table) {
                 DynamoDBError::ConditionalConflict => Ok(false),
                 other => Err(other),
             },
@@ -940,6 +1041,77 @@ mod tests {
     use super::*;
     use crate::db::tests::local_store;
 
+    #[test]
+    fn only_dynamodb_s_transaction_conflict_code_is_a_transaction_conflict() {
+        assert!(is_transaction_conflict_code(Some(
+            "TransactionConflictException"
+        )));
+        for other in [
+            None,
+            Some("ConditionalCheckFailedException"),
+            Some("TransactionCanceledException"),
+            Some("ProvisionedThroughputExceededException"),
+            Some("TransactionConflict"),
+        ] {
+            assert!(!is_transaction_conflict_code(other), "{other:?}");
+        }
+    }
+
+    /// Runs `retry_once_on_transaction_conflict` over `outcomes`, one per
+    /// attempt, and reports the result and how many attempts it made.
+    async fn run_retry(
+        outcomes: Vec<Result<u8, DynamoDBError>>,
+    ) -> (Result<u8, DynamoDBError>, usize) {
+        let outcomes = std::sync::Mutex::new(outcomes.into_iter());
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = retry_once_on_transaction_conflict(std::time::Duration::ZERO, || {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = outcomes
+                .lock()
+                .unwrap()
+                .next()
+                .expect("an outcome per attempt");
+            async move { next }
+        })
+        .await;
+        (result, attempts.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_transaction_conflict_is_retried_once() {
+        let (result, attempts) =
+            run_retry(vec![Err(DynamoDBError::TransactionConflict), Ok(7)]).await;
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn a_second_transaction_conflict_is_reported() {
+        let (result, attempts) = run_retry(vec![
+            Err(DynamoDBError::TransactionConflict),
+            Err(DynamoDBError::TransactionConflict),
+        ])
+        .await;
+        assert!(matches!(result, Err(DynamoDBError::TransactionConflict)));
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn other_outcomes_are_not_retried() {
+        let (result, attempts) = run_retry(vec![Ok(1)]).await;
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(attempts, 1);
+        for err in [
+            DynamoDBError::ConditionalConflict,
+            DynamoDBError::AccountGone,
+            DynamoDBError::SdkError("service error".into()),
+        ] {
+            let (result, attempts) = run_retry(vec![Err(err)]).await;
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+    }
+
     fn otid() -> String {
         // Numeric, as Apple's are; unique per test run.
         Uuid::new_v4().as_u128().to_string()
@@ -957,6 +1129,7 @@ mod tests {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: signed,
+            will_renew: None,
         }
     }
 

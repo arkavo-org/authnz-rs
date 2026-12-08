@@ -146,6 +146,251 @@ async fn finish(c: &Ceremony, assertion: &PublicKeyCredential) -> (StatusCode, S
     (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
+/// ArkavoKit#109, a lost `POST /register` reply: while the registration may still
+/// write the passkey, a name-free sign-in with it answers 503
+/// `registration_pending` with `Retry-After` and leaves the ceremony open;
+/// once the registration has written it, the same assertion signs in.
+#[tokio::test]
+async fn a_registration_still_writing_answers_503_then_the_same_assertion_signs_in() {
+    let Some(mut c) = Ceremony::begin().await else {
+        return;
+    };
+    c.username = unique_name();
+    let options = c.options().await;
+    let user_id = Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let registration = auth
+        .do_registration(Url::parse(ORIGIN).unwrap(), options)
+        .expect("the soft authenticator must produce a registration");
+
+    // The finish verified the passkey and put its marker; its write has not
+    // landed yet.
+    crate::authn::mark_registration_pending(&c.state, registration.raw_id.as_ref())
+        .await
+        .unwrap();
+    let sign_in = start(&c, None).await;
+    let assertion = answer_discoverable(&mut auth, sign_in, &registration.raw_id, Some(user_id));
+
+    let response = c
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/authenticate")
+                .header("content-type", "application/json"),
+            Body::from(serde_json::to_vec(&assertion).unwrap()),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let retry_after: i64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (crate::authn::REGISTRATION_PENDING_MIN_RETRY_SECONDS
+            ..=crate::authn::REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+            .contains(&retry_after),
+        "Retry-After {retry_after}"
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "registration_pending");
+
+    // The registration's write lands; the marker now says stored.
+    assert_eq!(c.finish(&registration).await.status(), StatusCode::OK);
+    assert_eq!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(Some(crate::authn::RegistrationMark::Stored))
+    );
+
+    // The same assertion, on the ceremony the 503 left open.
+    let (status, body) = finish(&c, &assertion).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["handle"], c.username.as_str());
+}
+
+/// A sign-in with a new passkey whose `POST /register` has not reached
+/// identity yet (still in transit, or not sent) answers 503
+/// `registration_pending`, never 404 `Unknown Passkey`; once the registration
+/// lands, the same assertion signs in. The new account's write removes its
+/// open-registration mark.
+#[tokio::test]
+async fn a_sign_in_before_its_registration_arrives_answers_503_never_404() {
+    let Some(mut c) = Ceremony::begin().await else {
+        return;
+    };
+    c.username = unique_name();
+    let options = c.options().await;
+    let user_id = Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let registration = auth
+        .do_registration(Url::parse(ORIGIN).unwrap(), options)
+        .expect("the soft authenticator must produce a registration");
+
+    // The passkey exists; its POST /register has not arrived.
+    let sign_in = start(&c, None).await;
+    let assertion = answer_discoverable(&mut auth, sign_in, &registration.raw_id, Some(user_id));
+    let response = c
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/authenticate")
+                .header("content-type", "application/json"),
+            Body::from(serde_json::to_vec(&assertion).unwrap()),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The mark was just put: the time until it lapses is past the cap.
+    assert_eq!(
+        response.headers()["retry-after"],
+        crate::authn::REGISTRATION_PENDING_MAX_RETRY_SECONDS.to_string()
+    );
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "registration_pending");
+
+    assert_eq!(c.finish(&registration).await.status(), StatusCode::OK);
+    assert_eq!(
+        crate::authn::registration_open(&c.state, &user_id).await,
+        Ok(None)
+    );
+    let (status, body) = finish(&c, &assertion).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["handle"], c.username.as_str());
+}
+
+/// With no registration open for its user handle and none writing it, an
+/// unknown passkey still answers 404 `Unknown Passkey`, the body unchanged.
+#[tokio::test]
+async fn an_unknown_passkey_with_no_open_registration_answers_404() {
+    let Some(mut c) = Ceremony::begin().await else {
+        return;
+    };
+    c.username = unique_name();
+    let options = c.options().await;
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let registration = auth
+        .do_registration(Url::parse(ORIGIN).unwrap(), options)
+        .expect("the soft authenticator must produce a registration");
+
+    // A user handle no ceremony issued.
+    let stranger = Uuid::new_v4();
+    let sign_in = start(&c, None).await;
+    let assertion = answer_discoverable(&mut auth, sign_in, &registration.raw_id, Some(stranger));
+    let (status, body) = finish(&c, &assertion).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, "Unknown Passkey");
+}
+
+/// An origin the soft authenticator signs for (it is under the RP id) and
+/// the server refuses: a registration made for it fails the finish's
+/// WebAuthn check, and its passkey still signs in at [`ORIGIN`].
+const REFUSED_ORIGIN: &str = "https://elsewhere.identity.arkavo.net";
+
+/// A new account's `POST /register` refused outright, with nothing written,
+/// ends its ceremony's open-registration mark: no passkey of that ceremony
+/// can be stored any more, so a sign-in with one answers 404 `Unknown
+/// Passkey` at once instead of 503 until the mark lapses.
+#[tokio::test]
+async fn a_refused_registration_leaves_its_passkey_unknown_at_once() {
+    for refusal in ["webauthn", "ticket_expired"] {
+        let Some(mut c) = Ceremony::begin().await else {
+            return;
+        };
+        c.username = unique_name();
+        let options = c.options().await;
+        let user_id = Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+        let origin = if refusal == "webauthn" {
+            REFUSED_ORIGIN
+        } else {
+            ORIGIN
+        };
+        let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let registration = auth
+            .do_registration(Url::parse(origin).unwrap(), options)
+            .expect("the soft authenticator must produce a registration");
+        if refusal == "ticket_expired" {
+            // Refused after the WebAuthn check, once its marker was put.
+            c.seed(-1).await;
+        }
+
+        let response = c.finish(&registration).await;
+        assert!(
+            response.status().is_client_error(),
+            "{refusal}: {}",
+            response.status()
+        );
+        assert_eq!(
+            crate::authn::registration_open(&c.state, &user_id).await,
+            Ok(None),
+            "{refusal}"
+        );
+        assert_eq!(
+            crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+            Ok(None),
+            "{refusal}"
+        );
+        let sign_in = start(&c, None).await;
+        let assertion =
+            answer_discoverable(&mut auth, sign_in, &registration.raw_id, Some(user_id));
+        let (status, body) = finish(&c, &assertion).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{refusal}: {body}");
+        assert_eq!(body, "Unknown Passkey");
+    }
+}
+
+/// An enrollment's refused `POST /register` keeps the account's
+/// open-registration mark: another ceremony for the same user id is open,
+/// and a sign-in with its passkey, whose `POST /register` has not arrived,
+/// answers 503 `registration_pending`, never 404.
+#[tokio::test]
+async fn a_refused_enrollment_keeps_the_mark_of_another_open_ceremony() {
+    let Some(mut first) = Ceremony::begin().await else {
+        return;
+    };
+    first.username = unique_name();
+    // A legacy row with no passkey: each start enrolls into it, under its
+    // user id.
+    let row = first
+        .store
+        .create_user(&first.username, "did:key:z6MkLegacyEmptyRow")
+        .await
+        .unwrap();
+    let second = first.another_session().await;
+    let refused_options = first.options().await;
+    let open_options = second.options().await;
+    for options in [&refused_options, &open_options] {
+        assert_eq!(options.public_key.user.id.as_ref(), row.user_id.as_bytes());
+    }
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let refused = auth
+        .do_registration(Url::parse(REFUSED_ORIGIN).unwrap(), refused_options)
+        .expect("the soft authenticator must produce a registration");
+    let pending = auth
+        .do_registration(Url::parse(ORIGIN).unwrap(), open_options)
+        .expect("the soft authenticator must produce a registration");
+
+    assert_eq!(
+        first.finish(&refused).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(matches!(
+        crate::authn::registration_open(&first.state, &row.user_id).await,
+        Ok(Some(_))
+    ));
+    let sign_in = start(&second, None).await;
+    let assertion = answer_discoverable(&mut auth, sign_in, &pending.raw_id, Some(row.user_id));
+    let (status, body) = finish(&second, &assertion).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("registration_pending"), "{body}");
+}
+
 /// The claims of an auth token the test server minted.
 fn verified_claims(c: &Ceremony, token: &str) -> crate::cwt::ArkavoClaims {
     // The test AppState signs with a fixed key, so a fresh one verifies.

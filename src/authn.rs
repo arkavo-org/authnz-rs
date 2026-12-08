@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::authn::WebauthnError::{
-    CorruptSession, InvalidSessionState, MissingToken, Unknown, UserHasNoCredentials, UserNotFound,
+    CorruptSession, InvalidSessionState, Unknown, UserHasNoCredentials, UserNotFound,
 };
 use crate::constants::{
     ENROLLMENT_TOKEN_MAX_AGE_SECONDS, PASSKEY_SESSION_TOKEN_SECONDS, REGISTRATION_TOKEN_WEEKS,
@@ -33,6 +33,261 @@ const SESSION_AUTH_STATE_KEY: &str = "auth_state";
 
 const EPH_NS_REG_STATE: &str = "webauthn_reg";
 const EPH_NS_AUTH_STATE: &str = "webauthn_auth";
+
+/// Registration markers ([`RegistrationMarker`]), keyed by the hex SHA-256 of
+/// the credential id.
+const EPH_NS_REG_PENDING: &str = "webauthn_reg_pending";
+
+/// How long a pending-registration marker outlives its put: past the router's
+/// deadline for the `POST /register` that put it (the handler is dropped
+/// there), plus time for a DynamoDB write it already sent to land.
+pub(crate) const REGISTRATION_SETTLE_SECONDS: i64 = 90;
+const _: () = assert!(
+    REGISTRATION_SETTLE_SECONDS as u64 >= crate::edge::REQUEST_TIMEOUT.as_secs() + 30,
+    "a pending-registration marker must outlive the request that put it"
+);
+
+/// Bounds of the `Retry-After` of every 503 `registration_pending`, integer
+/// seconds. A client takes a later 404 `Unknown Passkey` as final only after
+/// it, so it covers the time a write that may land still needs, capped at the
+/// settle time; each further 503 renews it.
+pub(crate) const REGISTRATION_PENDING_MIN_RETRY_SECONDS: i64 = 5;
+pub(crate) const REGISTRATION_PENDING_MAX_RETRY_SECONDS: i64 = REGISTRATION_SETTLE_SECONDS;
+
+/// `Retry-After` of a 503 `registration_pending` when a mark could not be
+/// read: how long a write may still need is unknown, so the longest.
+const PENDING_UNREADABLE_RETRY_SECONDS: i64 = REGISTRATION_PENDING_MAX_RETRY_SECONDS;
+
+/// The `Retry-After` for a write that can land until `until` (unix seconds).
+fn retry_after_until(until: i64, now: i64) -> i64 {
+    until.saturating_sub(now).clamp(
+        REGISTRATION_PENDING_MIN_RETRY_SECONDS,
+        REGISTRATION_PENDING_MAX_RETRY_SECONDS,
+    )
+}
+
+/// Open registrations, keyed by the user id `GET /register` issued: the user
+/// handle every passkey created from that ceremony carries. Put before the
+/// options are returned, so before any such passkey exists.
+const EPH_NS_REG_OPEN: &str = "webauthn_reg_open";
+
+/// How long an open-registration mark lasts: the ceremony's lifetime, then
+/// the settle time of a `POST /register` that took it at the last moment
+/// (that finish puts its own marker before this one lapses).
+pub(crate) const REGISTRATION_OPEN_SECONDS: i64 =
+    crate::ephemeral::WEBAUTHN_CEREMONY_TTL_SECONDS + REGISTRATION_SETTLE_SECONDS;
+const _: () = assert!(
+    REGISTRATION_OPEN_SECONDS as u64
+        >= crate::ephemeral::WEBAUTHN_CEREMONY_TTL_SECONDS as u64
+            + crate::edge::REQUEST_TIMEOUT.as_secs()
+            + 30,
+    "an open-registration mark must outlive any finish of its ceremony"
+);
+
+/// An open-registration mark.
+#[derive(Serialize, Deserialize)]
+struct OpenRegistration {
+    /// When the mark lapses, unix seconds.
+    lapses_at: i64,
+}
+
+/// What a `POST /register` did with this passkey, for lost-reply recovery
+/// (ArkavoKit#109). While it says writing, a name-free sign-in with the passkey
+/// answers 503 `registration_pending`, never 404; a repeated delivery of the
+/// same `POST /register` answers from it instead of `Corrupt Session`.
+#[derive(Serialize, Deserialize)]
+struct RegistrationMarker {
+    /// Writing: when a write that registration sent can no longer land.
+    /// Stored: when the marker lapses. Unix seconds.
+    settles_at: i64,
+    /// The account write succeeded.
+    #[serde(default)]
+    stored: bool,
+}
+
+/// A registration marker, read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationMark {
+    /// The passkey may still be written, within `retry_after` seconds.
+    Writing { retry_after: i64 },
+    /// The passkey was written in the last [`REGISTRATION_SETTLE_SECONDS`].
+    Stored,
+}
+
+fn pending_registration_id(cred_id: &[u8]) -> String {
+    hex::encode(Sha256::digest(cred_id))
+}
+
+/// Put the marker. Called before anything that can stall, and removed only on
+/// exits that wrote nothing or once the write is known: a dropped handler
+/// leaves it to lapse after [`REGISTRATION_SETTLE_SECONDS`].
+pub(crate) async fn mark_registration_pending(
+    app_state: &AppState,
+    cred_id: &[u8],
+) -> Result<(), WebauthnError> {
+    let marker = RegistrationMarker {
+        settles_at: chrono::Utc::now().timestamp() + REGISTRATION_SETTLE_SECONDS,
+        stored: false,
+    };
+    app_state
+        .ephemeral_store
+        .put_keyed(
+            EPH_NS_REG_PENDING,
+            &pending_registration_id(cred_id),
+            &marker,
+            REGISTRATION_SETTLE_SECONDS,
+        )
+        .await
+        .map_err(WebauthnError::SessionError)
+}
+
+/// The finish ended without writing: the passkey is never stored.
+async fn clear_registration_pending(app_state: &AppState, cred_id: &[u8]) {
+    app_state
+        .ephemeral_store
+        .delete(EPH_NS_REG_PENDING, &pending_registration_id(cred_id))
+        .await;
+}
+
+/// The account write succeeded. Kept for [`REGISTRATION_SETTLE_SECONDS`] so a
+/// repeated delivery of the same `POST /register` answers `registered`. Best
+/// effort: if the put fails, the writing marker stands until it lapses, and
+/// a sign-in finds the passkey anyway.
+async fn mark_registration_stored(app_state: &AppState, cred_id: &[u8]) {
+    let marker = RegistrationMarker {
+        settles_at: chrono::Utc::now().timestamp() + REGISTRATION_SETTLE_SECONDS,
+        stored: true,
+    };
+    if let Err(e) = app_state
+        .ephemeral_store
+        .put_keyed(
+            EPH_NS_REG_PENDING,
+            &pending_registration_id(cred_id),
+            &marker,
+            REGISTRATION_SETTLE_SECONDS,
+        )
+        .await
+    {
+        warn!("Registration marker not set to stored: {}", e);
+    }
+}
+
+/// What the marker of `cred_id` says, or `None` when there is none.
+pub(crate) async fn registration_mark(
+    app_state: &AppState,
+    cred_id: &[u8],
+) -> Result<Option<RegistrationMark>, String> {
+    let marker: Option<RegistrationMarker> = app_state
+        .ephemeral_store
+        .peek_either(EPH_NS_REG_PENDING, &pending_registration_id(cred_id))
+        .await?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(marker.map(|m| {
+        if m.stored {
+            RegistrationMark::Stored
+        } else {
+            RegistrationMark::Writing {
+                retry_after: retry_after_until(m.settles_at, now),
+            }
+        }
+    }))
+}
+
+/// Mark a registration ceremony for `user_id` open, before its options go out.
+/// It lapses after [`REGISTRATION_OPEN_SECONDS`]. Only the finish that took a
+/// new account's ceremony removes it, once it wrote the account or was
+/// definitely refused ([`registration_refused`]): that user id was issued to
+/// its ceremony alone. Never after an ambiguous write. An enrollment's mark is
+/// never removed early: another ceremony may be open for the account.
+async fn mark_registration_open(app_state: &AppState, user_id: &Uuid) -> Result<(), WebauthnError> {
+    let mark = OpenRegistration {
+        lapses_at: chrono::Utc::now().timestamp() + REGISTRATION_OPEN_SECONDS,
+    };
+    app_state
+        .ephemeral_store
+        .put_keyed(
+            EPH_NS_REG_OPEN,
+            &user_id.simple().to_string(),
+            &mark,
+            REGISTRATION_OPEN_SECONDS,
+        )
+        .await
+        .map_err(WebauthnError::SessionError)
+}
+
+/// The new account `user_id` is written: no other ceremony holds its user id.
+async fn clear_registration_open(app_state: &AppState, user_id: &Uuid) {
+    app_state
+        .ephemeral_store
+        .delete(EPH_NS_REG_OPEN, &user_id.simple().to_string())
+        .await;
+}
+
+/// A finish that took a ceremony ends refused, with the account write never
+/// sent or refused outright, so nothing was written. A store fault before
+/// the write (the marker put, the budget charge) counts: the ceremony is
+/// taken and the write never sent. Moving the write earlier, or the take
+/// later, must revisit those. For a new account
+/// (`new_account`, the user id issued to that ceremony alone) no passkey of
+/// it can be stored any more, and a sign-in with one is a true 404: its
+/// open-registration mark goes. An enrollment's stays, since another
+/// ceremony may be open for the account. Never after an ambiguous write.
+async fn registration_refused(app_state: &AppState, new_account: Option<&Uuid>) {
+    if let Some(user_id) = new_account {
+        clear_registration_open(app_state, user_id).await;
+    }
+}
+
+/// [`registration_refused`], after the passkey's marker was put: it goes too.
+async fn nothing_written(app_state: &AppState, cred_id: &[u8], new_account: Option<&Uuid>) {
+    clear_registration_pending(app_state, cred_id).await;
+    registration_refused(app_state, new_account).await;
+}
+
+/// Whether a registration ceremony for `user_id` opened in the last
+/// [`REGISTRATION_OPEN_SECONDS`], so a passkey it created may still be
+/// written: `Some(retry_after)`, the time until the mark lapses within the
+/// `Retry-After` bounds, or `None`.
+pub(crate) async fn registration_open(
+    app_state: &AppState,
+    user_id: &Uuid,
+) -> Result<Option<i64>, String> {
+    let mark: Option<OpenRegistration> = app_state
+        .ephemeral_store
+        .peek_either(EPH_NS_REG_OPEN, &user_id.simple().to_string())
+        .await?;
+    let now = chrono::Utc::now().timestamp();
+    Ok(mark.map(|m| retry_after_until(m.lapses_at, now)))
+}
+
+/// `POST /register` found no open ceremony: none was started, it lapsed, or
+/// another delivery of the same request took it (ArkavoKit#109). The marker of the
+/// passkey in the body tells the last apart. The body's credential id is not
+/// verified here; it only selects which marker answers.
+async fn consumed_ceremony(app_state: &AppState, cred_id: &[u8]) -> WebauthnError {
+    match registration_mark(app_state, cred_id).await {
+        Ok(None) => CorruptSession,
+        Ok(Some(RegistrationMark::Stored)) => WebauthnError::Registered,
+        Ok(Some(RegistrationMark::Writing { retry_after })) => {
+            WebauthnError::RegistrationPending { retry_after }
+        }
+        Err(e) => {
+            error!("Registration marker unreadable: {}", e);
+            WebauthnError::RegistrationPending {
+                retry_after: PENDING_UNREADABLE_RETRY_SECONDS,
+            }
+        }
+    }
+}
+
+/// Whether `record` is a live account holding the credential `cred_id`.
+fn holds_passkey(record: Option<&crate::db::UserCredentials>, cred_id: &[u8]) -> bool {
+    record.is_some_and(|r| {
+        r.credentials
+            .iter()
+            .any(|c| c.cred_id().as_ref() == cred_id)
+    })
+}
 
 /// State carried across `GET /register/:username` → `POST /register`.
 #[derive(Serialize, Deserialize)]
@@ -126,21 +381,21 @@ pub(crate) async fn require_registration_ticket(
         .get(crate::device_check::SESSION_REG_TICKET_KEY)
         .await
         .map_err(WebauthnError::InvalidSessionState)?
-        .ok_or(WebauthnError::AttestationRequired)?;
+        .ok_or(WebauthnError::AttestationRequired(TicketRefusal::Missing))?;
 
     let ticket: crate::device_check::RegistrationTicket = app_state
         .ephemeral_store
         .peek(crate::device_check::EPH_NS_REG_TICKET, &ticket_id)
         .await
         .map_err(WebauthnError::SessionError)?
-        .ok_or(WebauthnError::AttestationRequired)?;
+        .ok_or(WebauthnError::AttestationRequired(TicketRefusal::Expired))?;
 
     if !crate::device_check::ticket_is_valid(&ticket, chrono::Utc::now().timestamp()) {
         warn!(
             "Registration ticket for key {} expired at {}",
             ticket.key_id, ticket.expires_at
         );
-        return Err(WebauthnError::AttestationRequired);
+        return Err(WebauthnError::AttestationRequired(TicketRefusal::Expired));
     }
     Ok(ticket)
 }
@@ -156,14 +411,14 @@ async fn take_registration_ticket(
         .get(crate::device_check::SESSION_REG_TICKET_KEY)
         .await
         .map_err(WebauthnError::InvalidSessionState)?
-        .ok_or(WebauthnError::AttestationRequired)?;
+        .ok_or(WebauthnError::AttestationRequired(TicketRefusal::Missing))?;
 
     let ticket: crate::device_check::RegistrationTicket = app_state
         .ephemeral_store
         .take(crate::device_check::EPH_NS_REG_TICKET, &ticket_id)
         .await
         .map_err(WebauthnError::SessionError)?
-        .ok_or(WebauthnError::AttestationRequired)?;
+        .ok_or(WebauthnError::AttestationRequired(TicketRefusal::Expired))?;
 
     let _ = session
         .remove_value(crate::device_check::SESSION_REG_TICKET_KEY)
@@ -174,75 +429,85 @@ async fn take_registration_ticket(
             "Registration ticket for key {} expired at {}",
             ticket.key_id, ticket.expires_at
         );
-        return Err(WebauthnError::AttestationRequired);
+        return Err(WebauthnError::AttestationRequired(TicketRefusal::Expired));
     }
     Ok(ticket)
 }
 
-pub async fn start_register(
-    Extension(app_state): Extension<AppState>,
-    session: Session,
-    Path(username): Path<String>,
-    Query(params): Query<RegisterParams>, // Add query params
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, WebauthnError> {
-    info!("Start register for user: {}", username);
-
-    // Hardening: constrain the username to an ATProto-handle-safe DNS label
-    // before it flows into the derived did:web id, `at://` handle, and the
-    // prod-handles key.
-    if !is_valid_username(&username) {
-        return Err(WebauthnError::InvalidUsername(
-            "must be 1-63 chars of [a-z0-9-] (lowercase) with no leading/trailing hyphen"
-                .to_string(),
-        ));
+/// Put a ticket `finish_register` took back in the session, when the
+/// registration failed before anything was written for the account (#193):
+/// the retry, within the ticket's own lifetime, needs no new attestation and
+/// so no new device key. Best effort: a failure costs the client a preflight.
+async fn give_back_ticket(
+    app_state: &AppState,
+    session: &Session,
+    ticket: &crate::device_check::RegistrationTicket,
+) {
+    if !crate::device_check::ticket_is_valid(ticket, chrono::Utc::now().timestamp()) {
+        return;
     }
-
-    // SECURITY: the `apple-` / `google-` namespace belongs to IdP-provisioned
-    // rows, which exist with zero WebAuthn credentials. Registering into it
-    // would hit the zero-credential exemption below and graft a passkey onto a
-    // federated account, so refuse before any lookup happens.
-    if is_reserved_username(&username) {
+    if let Err(e) = crate::device_check::store_registration_ticket(app_state, session, ticket).await
+    {
         warn!(
-            "Rejected registration for reserved IdP username namespace: {}",
-            username
+            "Could not give back the registration ticket for key {}: {e}",
+            ticket.key_id
         );
-        return Err(WebauthnError::ReservedUsername);
     }
+}
 
-    // ADMISSION CONTROL: registration requires a verified App Attest ticket.
-    //
-    // This is the change that closes open registration. A software WebAuthn
-    // authenticator (soft-webauthn, Chrome's virtual authenticator) produces a
-    // ceremony indistinguishable from a real one, so nothing downstream can
-    // tell it apart — the only thing that can is hardware attestation, which
-    // happened before this request.
-    //
-    // Checked before any DB lookup so an unattested caller learns nothing
-    // about which handles exist: the refusal must not depend on the username.
-    let ticket = require_registration_ticket(&app_state, &session).await?;
-    debug!(
-        "Registration admitted for attested key {} (ticket expires {})",
-        ticket.key_id, ticket.expires_at
-    );
-
-    // Validate DID format
-    if !params.did.starts_with("did:key:") {
-        return Err(WebauthnError::InvalidDID(
-            "DID must start with 'did:key:'".to_string(),
-        ));
+/// Give back the registration slot charged for `ticket`'s key and the
+/// ticket itself: the account was not written, so the retry charges again.
+async fn refund_registration(
+    app_state: &AppState,
+    session: &Session,
+    ticket: &crate::device_check::RegistrationTicket,
+    charged: &crate::db::AttestKeyRecord,
+) {
+    if let Err(e) = app_state
+        .db_store
+        .release_attest_registration(charged)
+        .await
+    {
+        warn!(
+            "Could not release the registration slot of key {}: {e}",
+            ticket.key_id
+        );
     }
-    // Validate username starts with handle
-    if !params.handle.starts_with(&username) {
-        return Err(WebauthnError::InvalidHandle);
-    }
+    give_back_ticket(app_state, session, ticket).await;
+}
 
-    // Add retry logic for the initial user query
+/// What a registration start does with a username, decided before the App
+/// Attest ticket (#193): `GET /register/available/:username` and
+/// [`start_register`] both read it, so the availability answer predicts the
+/// start's.
+pub(crate) enum NameStatus {
+    /// Not 1-63 of `[a-z0-9-]` with no edge hyphen (400).
+    Invalid,
+    /// The `apple-` / `google-` namespace (403).
+    Reserved,
+    /// A live account with a passkey holds it: adding a passkey needs that
+    /// account's fresh token; without one the start answers 409.
+    Held(Box<crate::db::UserCredentials>),
+    /// No live account, but its handle was issued before (#132): retired by
+    /// a deletion, or another account's or a legacy seed (409).
+    HandleIssued { retired: bool },
+    /// A legacy account row with no passkey: a start enrolls into it.
+    Empty(Box<crate::db::UserCredentials>),
+    /// Nothing holds it: a start creates an account.
+    Free,
+}
+
+/// Read the account a username names, retrying a failed read up to three
+/// times (500 ms apart, growing).
+async fn user_by_name_with_retry(
+    app_state: &AppState,
+    username: &str,
+) -> Result<Option<crate::db::UserCredentials>, WebauthnError> {
     let mut retry_count = 0;
     let max_retries = 3;
-    let existing_user = loop {
-        match app_state.db_store.get_user_by_name(&username).await {
-            Ok(found) => break found,
+    loop {
+        match app_state.db_store.get_user_by_name(username).await {
+            Ok(found) => return Ok(found),
             Err(err) => {
                 error!(
                     "Database error for {} (attempt {}): {:?}",
@@ -261,18 +526,141 @@ pub async fn start_register(
                 return Err(WebauthnError::DynamoDBOperationError(Box::new(err)));
             }
         }
-    };
+    }
+}
 
-    // Determine whether this is a brand-new account (deferred DB creation) or
-    // passkey enrollment onto an existing account.
+/// Decide [`NameStatus`] for `username`.
+pub(crate) async fn name_status(
+    app_state: &AppState,
+    username: &str,
+) -> Result<NameStatus, WebauthnError> {
+    if !is_valid_username(username) {
+        return Ok(NameStatus::Invalid);
+    }
+    if is_reserved_username(username) {
+        return Ok(NameStatus::Reserved);
+    }
+    if let Some(user) = user_by_name_with_retry(app_state, username).await? {
+        return Ok(if user.credentials.is_empty() {
+            NameStatus::Empty(Box::new(user))
+        } else {
+            NameStatus::Held(Box::new(user))
+        });
+    }
+    // A handle is issued once (#132). `finish_register` re-enforces it
+    // atomically via `TransactWriteItems` on `handles`.
+    let handle = crate::db::handle_for_new_account(username);
+    match app_state.db_store.handle_row_state(&handle).await {
+        Ok(crate::db::HandleRowState::Absent) => Ok(NameStatus::Free),
+        Ok(crate::db::HandleRowState::Retired) => Ok(NameStatus::HandleIssued { retired: true }),
+        Ok(crate::db::HandleRowState::Issued) => Ok(NameStatus::HandleIssued { retired: false }),
+        Err(err) => {
+            error!("Handle lookup for {} failed: {:?}", username, err);
+            Err(WebauthnError::DynamoDBOperationError(Box::new(err)))
+        }
+    }
+}
+
+/// `GET /register/available/:username` answer (#193).
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Availability {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+impl Availability {
+    fn of(status: &NameStatus) -> Self {
+        let reason = match status {
+            NameStatus::Free | NameStatus::Empty(_) => None,
+            NameStatus::Invalid => Some("invalid"),
+            NameStatus::Reserved => Some("reserved"),
+            NameStatus::Held(_) | NameStatus::HandleIssued { retired: false } => Some("taken"),
+            NameStatus::HandleIssued { retired: true } => Some("retired"),
+        };
+        Availability {
+            available: reason.is_none(),
+            reason,
+        }
+    }
+}
+
+/// `GET /register/available/:username`: whether a registration could take
+/// `username`, without a ticket, token or cookie (#193, owner decision
+/// 2026-12-07). It reverses the rule that an unattested caller learns nothing
+/// about which names exist: a handle's public `did.json` already answers
+/// that, and a taken name otherwise costs an attestation, which raises the
+/// device's attested-key count. Advisory: the start decides again.
+pub async fn username_availability(
+    Extension(app_state): Extension<AppState>,
+    Path(username): Path<String>,
+) -> Response {
+    match name_status(&app_state, &username).await {
+        Ok(status) => Json(Availability::of(&status)).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "unavailable" })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn start_register(
+    Extension(app_state): Extension<AppState>,
+    session: Session,
+    Path(username): Path<String>,
+    Query(params): Query<RegisterParams>, // Add query params
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, WebauthnError> {
+    // Hardening: constrain the username to an ATProto-handle-safe DNS label
+    // before it flows into the derived did:web id, `at://` handle, and the
+    // prod-handles key.
+    if !is_valid_username(&username) {
+        return Err(WebauthnError::InvalidUsername(
+            "must be 1-63 chars of [a-z0-9-] (lowercase) with no leading/trailing hyphen"
+                .to_string(),
+        ));
+    }
+    info!("Start register for user: {}", username);
+
+    // SECURITY: the `apple-` / `google-` namespace belongs to IdP-provisioned
+    // rows, which exist with zero WebAuthn credentials. Registering into it
+    // would hit the zero-credential exemption below and graft a passkey onto a
+    // federated account, so refuse before any lookup happens.
+    if is_reserved_username(&username) {
+        warn!(
+            "Rejected registration for reserved IdP username namespace: {}",
+            username
+        );
+        return Err(WebauthnError::ReservedUsername);
+    }
+
+    // The name is decided before the ticket (#193): a taken name must not
+    // cost an attestation. `GET /register/available/:username` reads the
+    // same decision.
     let (user_id, exclude_credentials, is_new_account, authenticated_enrollment) =
-        if let Some(user) = existing_user {
-            info!("Found existing user: {}", username);
-            let authenticated = if !user.credentials.is_empty() {
-                let token_str = headers
-                    .get("X-Auth-Token")
-                    .and_then(|h| h.to_str().ok())
-                    .ok_or(WebauthnError::AccountExistsAuthRequired)?;
+        match name_status(&app_state, &username).await? {
+            NameStatus::Invalid => {
+                return Err(WebauthnError::InvalidUsername(
+                    "must be 1-63 chars of [a-z0-9-] (lowercase) with no leading/trailing hyphen"
+                        .to_string(),
+                ));
+            }
+            NameStatus::Reserved => return Err(WebauthnError::ReservedUsername),
+            NameStatus::HandleIssued { .. } => {
+                warn!("Refused registration of {username}: its handle was issued");
+                return Err(WebauthnError::UsernameUnavailable);
+            }
+            NameStatus::Held(user) => {
+                info!("Found existing user: {}", username);
+                // No token: the name is simply someone's (409). A token is a
+                // claim to be this account, checked as before (401).
+                let Some(token_header) = headers.get("X-Auth-Token") else {
+                    return Err(WebauthnError::UsernameUnavailable);
+                };
+                let token_str = token_header
+                    .to_str()
+                    .map_err(|_| WebauthnError::AccountExistsAuthRequired)?;
                 let claims = verify_inbound_account_token(&app_state, token_str)?;
                 let tid = Uuid::parse_str(&claims.sub)
                     .map_err(|_| WebauthnError::AccountExistsAuthRequired)?;
@@ -288,41 +676,45 @@ pub async fn start_register(
                     );
                     return Err(WebauthnError::StaleAuthentication);
                 }
-                true
-            } else {
-                false
-            };
-            let exclude = if !user.credentials.is_empty() {
-                Some(
-                    user.credentials
-                        .iter()
-                        .map(|c| c.cred_id().clone())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            (user.user_id, exclude, false, authenticated)
-        } else {
-            // A handle is issued once (#132). Check before starting WebAuthn so
-            // a refused registrant fails fast; `finish_register` re-enforces
-            // uniqueness atomically via `TransactWriteItems` on `handles`.
-            let handle = crate::db::handle_for_new_account(&username);
-            match app_state.db_store.handle_has_row(&handle).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    warn!("Refused registration of {username}: handle {handle} was issued");
-                    return Err(WebauthnError::UsernameUnavailable);
-                }
-                Err(err) => {
-                    error!("Handle lookup for {} failed: {:?}", username, err);
-                    return Err(WebauthnError::DynamoDBOperationError(Box::new(err)));
-                }
+                let exclude = user
+                    .credentials
+                    .iter()
+                    .map(|c| c.cred_id().clone())
+                    .collect();
+                (user.user_id, Some(exclude), false, true)
+            }
+            NameStatus::Empty(user) => {
+                info!("Found existing user: {}", username);
+                (user.user_id, None, false, false)
             }
             // Defer credentials + handles writes to `finish_register`: no
             // zero-credential row is ever persisted before WebAuthn succeeds.
-            (Uuid::new_v4(), None, true, false)
+            NameStatus::Free => (Uuid::new_v4(), None, true, false),
         };
+
+    // ADMISSION CONTROL: registration requires a verified App Attest ticket.
+    //
+    // This is the change that closes open registration. A software WebAuthn
+    // authenticator (soft-webauthn, Chrome's virtual authenticator) produces a
+    // ceremony indistinguishable from a real one, so nothing downstream can
+    // tell it apart — the only thing that can is hardware attestation, which
+    // happened before this request.
+    let ticket = require_registration_ticket(&app_state, &session).await?;
+    debug!(
+        "Registration admitted for attested key {} (ticket expires {})",
+        ticket.key_id, ticket.expires_at
+    );
+
+    // Validate DID format
+    if !params.did.starts_with("did:key:") {
+        return Err(WebauthnError::InvalidDID(
+            "DID must start with 'did:key:'".to_string(),
+        ));
+    }
+    // Validate username starts with handle
+    if !params.handle.starts_with(&username) {
+        return Err(WebauthnError::InvalidHandle);
+    }
 
     // Clean up any prior pending registration in the ephemeral store.
     if let Ok(Some(old_id)) = session.get::<String>(SESSION_REG_STATE_KEY).await {
@@ -358,6 +750,9 @@ pub async fn start_register(
                     reg_state,
                 }
             };
+            // Before the ceremony exists, so no passkey it creates is ever
+            // without the mark.
+            mark_registration_open(&app_state, &user_id).await?;
             let state_id = app_state
                 .ephemeral_store
                 .insert(
@@ -387,23 +782,27 @@ pub async fn finish_register(
     session: Session,
     Json(registration_credential): Json<RegisterPublicKeyCredential>,
 ) -> Result<impl IntoResponse, WebauthnError> {
-    let state_id: String = session.get(SESSION_REG_STATE_KEY).await?.ok_or_else(|| {
+    let raw_id = registration_credential.raw_id.clone();
+    let Some(state_id) = session.get::<String>(SESSION_REG_STATE_KEY).await? else {
         error!("No registration state found in session");
-        CorruptSession
-    })?;
+        return Err(consumed_ceremony(&app_state, raw_id.as_ref()).await);
+    };
 
     // Clean up session key and atomically consume the pending ceremony from
     // `ephemeral_store` so concurrent requests or 5xx responses cannot replay it.
     let _ = session.remove_value(SESSION_REG_STATE_KEY).await;
-    let pending: PendingRegistration = app_state
+    let Some(pending) = app_state
         .ephemeral_store
-        .take(EPH_NS_REG_STATE, &state_id)
+        .take::<PendingRegistration>(EPH_NS_REG_STATE, &state_id)
         .await
         .map_err(WebauthnError::SessionError)?
-        .ok_or_else(|| {
-            error!("Registration state {} already consumed or expired", state_id);
-            CorruptSession
-        })?;
+    else {
+        error!(
+            "Registration state {} already consumed or expired",
+            state_id
+        );
+        return Err(consumed_ceremony(&app_state, raw_id.as_ref()).await);
+    };
 
     let (username, user_id, reg_state, new_account_did, authenticated_enrollment) = match pending {
         PendingRegistration::NewAccount {
@@ -419,6 +818,9 @@ pub async fn finish_register(
             reg_state,
         } => (username, user_id, reg_state, None, authenticated),
     };
+    // A new account's user id was issued to this ceremony alone, which this
+    // finish now holds: a definite refusal below ends every passkey of it.
+    let new_account = new_account_did.is_some().then_some(user_id);
 
     info!(
         "Finishing registration for user: {} ({})",
@@ -436,29 +838,76 @@ pub async fn finish_register(
                 username
             );
 
+            // What the token needs from the passkey is computed before
+            // anything is written or spent (ArkavoKit#109): a passkey whose key cannot
+            // be a `cnf` is refused with nothing stored and the ticket kept.
+            let cnf = match crate::cwt::cnf_from_passkey(&passkey) {
+                Ok(cnf) => cnf,
+                Err(e) => {
+                    registration_refused(&app_state, new_account.as_ref()).await;
+                    return Err(e.into());
+                }
+            };
+            let cred_id = passkey.cred_id().to_vec();
+
+            // Lost-reply recovery (ArkavoKit#109): until this finish's outcome is known,
+            // a name-free sign-in with this passkey answers 503
+            // `registration_pending`, never 404. Put before the ticket and the
+            // budget charge, which can stall. Removed below only on exits that
+            // wrote nothing and once the write succeeded; never after an
+            // ambiguous write error, and never when the handler is dropped.
+            if let Err(e) = mark_registration_pending(&app_state, &cred_id).await {
+                registration_refused(&app_state, new_account.as_ref()).await;
+                return Err(e);
+            }
+
             // Atomically consume and re-validate the registration ticket: one
             // ticket buys one account, and concurrent finish_register calls or
             // concurrent start_register session writes cannot resurrect it.
-            let ticket = take_registration_ticket(&app_state, &session).await?;
+            let ticket = match take_registration_ticket(&app_state, &session).await {
+                Ok(ticket) => ticket,
+                Err(refusal) => {
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
+                    return Err(refusal);
+                }
+            };
 
-            // Charge the registration budget here, not at attest time.
-            if let Err(e) = app_state
+            // Charge the registration budget here, not at attest time. A
+            // refusal or a failure here wrote nothing for the account, so the
+            // ticket goes back (#193), except past the key's lifetime cap.
+            let charged = match app_state
                 .db_store
                 .reserve_attest_registration(&ticket.key_id)
                 .await
             {
-                return Err(match e {
-                    DynamoDBError::RateLimited { .. }
-                    | DynamoDBError::AttestLifetimeCapExceeded => {
-                        warn!(
-                            "Registration budget exhausted for key {} between attest and finish",
-                            ticket.key_id
-                        );
-                        WebauthnError::AttestationRequired
-                    }
-                    other => WebauthnError::DynamoDBOperationError(Box::new(other)),
-                });
-            }
+                Ok(charged) => charged,
+                Err(DynamoDBError::AttestLifetimeCapExceeded) => {
+                    warn!(
+                        "Registration cap reached for key {} between attest and finish",
+                        ticket.key_id
+                    );
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
+                    return Err(WebauthnError::AttestationRequired(
+                        TicketRefusal::RegistrationCap,
+                    ));
+                }
+                Err(DynamoDBError::RateLimited { retry_after }) => {
+                    warn!(
+                        "Registration budget exhausted for key {} between attest and finish",
+                        ticket.key_id
+                    );
+                    give_back_ticket(&app_state, &session, &ticket).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
+                    return Err(WebauthnError::AttestationRequired(
+                        TicketRefusal::RateLimited { retry_after },
+                    ));
+                }
+                Err(other) => {
+                    give_back_ticket(&app_state, &session, &ticket).await;
+                    nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
+                    return Err(WebauthnError::DynamoDBOperationError(Box::new(other)));
+                }
+            };
 
             // Persist the account/credential atomically in DynamoDB.
             if let Some(did) = new_account_did {
@@ -472,12 +921,19 @@ pub async fn finish_register(
                             "Successfully created account and stored credential for user: {}",
                             username
                         );
+                        clear_registration_open(&app_state, &user_id).await;
                     }
                     Err(DynamoDBError::LinkConflict) => {
+                        // The handle's conditional write refused the whole
+                        // transaction: nothing was written.
                         warn!("Registration race lost for handle of {}", username);
+                        refund_registration(&app_state, &session, &ticket, &charged).await;
+                        nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                         return Err(WebauthnError::UsernameUnavailable);
                     }
                     Err(e) => {
+                        // Ambiguous: the write may still land. The marker
+                        // stays until it lapses.
                         error!("Failed to create account with credential: {}", e);
                         return Err(WebauthnError::DynamoDBOperationError(Box::new(e)));
                     }
@@ -492,6 +948,7 @@ pub async fn finish_register(
                         info!("Successfully stored credential for user: {}", username);
                     }
                     Err(e) => {
+                        // Ambiguous: the marker stays until it lapses.
                         error!("Failed to store credential: {}", e);
                         return Err(WebauthnError::DynamoDBOperationError(Box::new(e)));
                     }
@@ -515,20 +972,29 @@ pub async fn finish_register(
                             "Refused unauthenticated passkey append to non-empty account {}",
                             user_id
                         );
+                        refund_registration(&app_state, &session, &ticket, &charged).await;
+                        nothing_written(&app_state, &cred_id, new_account.as_ref()).await;
                         return Err(WebauthnError::AccountExistsAuthRequired);
                     }
                     Err(e) => {
+                        // Ambiguous: the marker stays until it lapses.
                         error!("Failed to store initial credential: {}", e);
                         return Err(WebauthnError::DynamoDBOperationError(Box::new(e)));
                     }
                 }
             }
 
+            // The passkey is stored. A name-free sign-in now finds it, and a
+            // repeated delivery of this request answers `registered`.
+            mark_registration_stored(&app_state, &cred_id).await;
+
+            // From here on the account exists, so no failure may answer as a
+            // refusal: it answers 500 `registered` and the client signs in.
+            //
             // Generate account token (CWT, ~99-year registration token)
             // SECURITY: Long-lived registration token (~99 years) is intentional.
             // Security relies on WebAuthn passkey validation, not token expiration.
             // The passkey ceremony provides replay protection and strong authentication.
-            let cnf = crate::cwt::cnf_from_passkey(&passkey)?;
 
             // Create envelope (signs over a minimal payload for legacy native clients)
             let credential_id = Base64UrlSafeData::from(passkey.cred_id().to_vec());
@@ -595,7 +1061,14 @@ pub async fn finish_register(
                 arkavo_user.as_ref(),
                 apple_linked,
                 cnf,
-            )?;
+            )
+            .map_err(|e| {
+                error!(
+                    "Registration token for {} not minted after the account write: {}",
+                    user_id, e
+                );
+                WebauthnError::Registered
+            })?;
 
             // did:webvh passport: build (and, with the `webvh` feature + a KMS
             // signer, sign + persist) the DID log for this passkey. Non-fatal —
@@ -612,12 +1085,13 @@ pub async fn finish_register(
                 }
                 Err(e) => {
                     error!("Failed to create header value from token: {}", e);
-                    Err(MissingToken)
+                    Err(WebauthnError::Registered)
                 }
             }
         }
         Err(error) => {
             error!("WebAuthn registration failed for {}: {:?}", username, error);
+            registration_refused(&app_state, new_account.as_ref()).await;
             Err(WebauthnError::WebAuthnError(error.to_string()))
         }
     }
@@ -902,6 +1376,60 @@ async fn finish_discoverable_authentication(
         .get_user_by_id(&user_id)
         .await
         .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
+
+    // Lost-reply recovery (ArkavoKit#109): a passkey not stored yet may be one a
+    // registration can still write. Then 503 with the ceremony left open, so
+    // the client may post the same assertion again. Otherwise the account is
+    // read again: a registration that wrote and removed its marker after the
+    // read above is seen now, so the 404 below is final.
+    let record = if holds_passkey(record.as_ref(), cred_id) {
+        record
+    } else {
+        match registration_mark(app_state, cred_id).await {
+            Ok(Some(RegistrationMark::Writing { retry_after })) => {
+                warn!(
+                    "Passkey of {} is not stored yet; its registration may still write it",
+                    user_id
+                );
+                return Err(WebauthnError::RegistrationPending { retry_after });
+            }
+            Err(e) => {
+                error!("Pending-registration check for {} failed: {}", user_id, e);
+                return Err(WebauthnError::RegistrationPending {
+                    retry_after: PENDING_UNREADABLE_RETRY_SECONDS,
+                });
+            }
+            Ok(Some(RegistrationMark::Stored) | None) => {
+                let record = app_state
+                    .db_store
+                    .get_user_by_id(&user_id)
+                    .await
+                    .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
+                // A finish that has not put its marker yet (its request still
+                // arriving, or not sent) is seen only through the ceremony
+                // that issued this user handle.
+                if !holds_passkey(record.as_ref(), cred_id) {
+                    match registration_open(app_state, &user_id).await {
+                        Ok(None) => {}
+                        Ok(Some(retry_after)) => {
+                            warn!(
+                                "Passkey of {} is not stored; a registration for it is open",
+                                user_id
+                            );
+                            return Err(WebauthnError::RegistrationPending { retry_after });
+                        }
+                        Err(e) => {
+                            error!("Open-registration check for {} failed: {}", user_id, e);
+                            return Err(WebauthnError::RegistrationPending {
+                                retry_after: PENDING_UNREADABLE_RETRY_SECONDS,
+                            });
+                        }
+                    }
+                }
+                record
+            }
+        }
+    };
 
     // Atomically consume the ceremony now that DB lookup succeeded; a
     // concurrent POST sharing the same session cookie will see CorruptSession.
@@ -1302,8 +1830,6 @@ pub enum WebauthnError {
     UserHasNoCredentials,
     #[error("Deserializing Session failed: {0}")]
     InvalidSessionState(#[from] tower_sessions::session::Error),
-    #[error("Missing token")]
-    MissingToken,
     #[error("Invalid token")]
     InvalidToken,
     #[error("DynamoDB operation failed: {0}")]
@@ -1335,14 +1861,11 @@ pub enum WebauthnError {
     UsernameUnavailable,
     #[error("authentication is too old; re-authenticate to add a passkey")]
     StaleAuthentication,
-    /// No valid App Attest registration ticket in the session.
-    ///
-    /// Covers both "never attested" and "attested too long ago", deliberately:
-    /// distinguishing them would tell an unattested caller something about
-    /// server state, and the client's remedy is identical either way — run the
-    /// preflight again.
+    /// No spendable App Attest registration ticket (403, JSON with a code;
+    /// #193). Its [`TicketRefusal`] tells the client whether to run the
+    /// preflight again, wait, or make a new key.
     #[error("device attestation required before registration")]
-    AttestationRequired,
+    AttestationRequired(TicketRefusal),
     /// A name-free sign-in's passkey names no live account (a deleted
     /// account's passkey stays on the device), or the account it names does
     /// not hold that credential.
@@ -1352,6 +1875,100 @@ pub enum WebauthnError {
     /// by a passkey of another account.
     #[error("Passkey belongs to another account")]
     PasskeyAccountMismatch,
+    /// A name-free sign-in's passkey is not stored, and a registration of it
+    /// may still write it (ArkavoKit#109): 503 JSON with `Retry-After`. The ceremony
+    /// stays open. Never a 404, on which clients remove the passkey.
+    #[error("a registration of this passkey may still complete")]
+    RegistrationPending { retry_after: i64 },
+    /// `POST /register` stored the passkey, then could not answer with the
+    /// account token (ArkavoKit#109): 500 JSON `registered`. The client signs in.
+    #[error("account created; sign in")]
+    Registered,
+}
+
+/// The `message` of a 503 `registration_pending`.
+const REGISTRATION_PENDING_MESSAGE: &str = "A registration of this passkey may still complete; \
+     post the same assertion again, or sign in again, after Retry-After seconds";
+
+/// 503: the outcome is not known yet, and will be within `retry_after`.
+/// Every such answer is built here, so each carries `Retry-After` as integer
+/// seconds within the bounds.
+fn registration_pending_response(retry_after: i64) -> Response {
+    let body = serde_json::json!({
+        "error": "registration_pending",
+        "message": REGISTRATION_PENDING_MESSAGE,
+    });
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    let retry_after = retry_after.clamp(
+        REGISTRATION_PENDING_MIN_RETRY_SECONDS,
+        REGISTRATION_PENDING_MAX_RETRY_SECONDS,
+    );
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from(retry_after),
+    );
+    response
+}
+
+/// 500, but the account exists: the only `POST /register` failure after the
+/// write that identity answers itself.
+fn registered_response() -> Response {
+    let body = serde_json::json!({
+        "error": "registered",
+        "message": "Account created; sign in",
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
+/// Why a registration found no spendable App Attest ticket (#193).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketRefusal {
+    /// The session names no ticket: no preflight, a lost cookie, or a
+    /// restart (the cookie session store is in memory).
+    Missing,
+    /// The session's ticket has lapsed or was spent.
+    Expired,
+    /// The attested key reached its lifetime registration cap. Permanent for
+    /// that key: no delay helps, so no `Retry-After`.
+    RegistrationCap,
+    /// The attested key's registrations for the window are used.
+    RateLimited { retry_after: i64 },
+}
+
+impl TicketRefusal {
+    /// The `error` code of the 403 body. None contains "reserved": clients
+    /// read a 403 naming it as a reserved username.
+    pub fn code(self) -> &'static str {
+        match self {
+            TicketRefusal::Missing => "ticket_missing",
+            TicketRefusal::Expired => "ticket_expired",
+            TicketRefusal::RegistrationCap => "attest_registration_cap",
+            TicketRefusal::RateLimited { .. } => "attest_rate_limited",
+        }
+    }
+}
+
+/// The text of every [`WebauthnError::AttestationRequired`] body's `message`.
+const ATTESTATION_REQUIRED_MESSAGE: &str = "Device attestation required: call GET \
+     /device-check/register-challenge then POST /device-check/register-attest before registering";
+
+/// 403, not 401: no credential the caller could present on this request
+/// would change the answer. The remedy is the preflight (or, past the cap, a
+/// new key), not a token.
+fn attestation_required_response(refusal: TicketRefusal) -> Response {
+    let body = serde_json::json!({
+        "error": refusal.code(),
+        "message": ATTESTATION_REQUIRED_MESSAGE,
+    });
+    let mut response = (StatusCode::FORBIDDEN, Json(body)).into_response();
+    if let TicketRefusal::RateLimited { retry_after } = refusal
+        && let Ok(value) = HeaderValue::from_str(&retry_after.max(1).to_string())
+    {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 impl IntoResponse for WebauthnError {
@@ -1377,10 +1994,6 @@ impl IntoResponse for WebauthnError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Deserializing Session failed".to_string(),
             ),
-            MissingToken => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Missing token".to_string(),
-            ),
             WebauthnError::InvalidToken => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Invalid token".to_string(),
@@ -1394,8 +2007,9 @@ impl IntoResponse for WebauthnError {
                     _ => format!("Database operation failed: {}", err),
                 },
             ),
+            // A client fault (#193): 400, the text unchanged.
             WebauthnError::InvalidHandle => (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 "Handle must start with the username".to_string(),
             ),
             WebauthnError::UserCreationFailed(reason) => (
@@ -1410,8 +2024,9 @@ impl IntoResponse for WebauthnError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Session operation failed: {}", err),
             ),
+            // A client fault (#193): 400, the text unchanged.
             WebauthnError::InvalidDID(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_REQUEST,
                 format!("Invalid DID format: {}", err),
             ),
             WebauthnError::Cwt(err) => (StatusCode::UNAUTHORIZED, format!("CWT error: {}", err)),
@@ -1438,15 +2053,13 @@ impl IntoResponse for WebauthnError {
                 "Authentication is too old; re-authenticate (POST /authenticate) to add a passkey"
                     .to_string(),
             ),
-            // 403, not 401: no credential the caller could present on this
-            // request would change the answer. The remedy is the preflight,
-            // not a token.
-            WebauthnError::AttestationRequired => (
-                StatusCode::FORBIDDEN,
-                "Device attestation required: call GET /device-check/register-challenge then \
-                 POST /device-check/register-attest before registering"
-                    .to_string(),
-            ),
+            WebauthnError::AttestationRequired(refusal) => {
+                return attestation_required_response(refusal);
+            }
+            WebauthnError::RegistrationPending { retry_after } => {
+                return registration_pending_response(retry_after);
+            }
+            WebauthnError::Registered => return registered_response(),
             // 404, distinct from a failed ceremony's 400, so the client can
             // tell the system to drop the passkey. It carries no account data.
             WebauthnError::UnknownPasskey => (StatusCode::NOT_FOUND, "Unknown Passkey".to_string()),
@@ -1607,16 +2220,135 @@ mod tests {
             WebauthnError::CorruptSession,
             WebauthnError::UserNotFound,
             WebauthnError::UserHasNoCredentials,
-            WebauthnError::MissingToken,
             WebauthnError::InvalidToken,
-            WebauthnError::InvalidHandle,
-            WebauthnError::InvalidDID("test".to_string()),
         ];
 
         for error in errors {
             let response = error.into_response();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
+        // Client faults (#193): 400, the text unchanged.
+        for error in [
+            WebauthnError::InvalidHandle,
+            WebauthnError::InvalidDID("test".to_string()),
+        ] {
+            assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    /// ArkavoKit#109: the lost-reply answers are JSON with a code, the 503 carries
+    /// `Retry-After`, and neither is the 404 on which clients remove a
+    /// passkey.
+    #[tokio::test]
+    async fn lost_reply_answers_are_json_with_a_code() {
+        let json = |response: Response| async move {
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let pending = WebauthnError::RegistrationPending { retry_after: 42 }.into_response();
+        assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(pending.headers()[axum::http::header::RETRY_AFTER], "42");
+        assert_eq!(json(pending).await["error"], "registration_pending");
+
+        let registered = WebauthnError::Registered.into_response();
+        assert_eq!(registered.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json(registered).await,
+            serde_json::json!({"error": "registered", "message": "Account created; sign in"})
+        );
+    }
+
+    /// Clients read `Retry-After` as integer seconds only (a date or a
+    /// missing header is a fixed default), and take a later 404 as final
+    /// after it: every 503 `registration_pending` carries one, 5 to 90.
+    #[test]
+    fn every_registration_pending_answer_carries_integer_seconds_in_bounds() {
+        for asked in [i64::MIN, -1, 0, 1, 4, 5, 42, 90, 91, 690, i64::MAX] {
+            let response =
+                WebauthnError::RegistrationPending { retry_after: asked }.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let header = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap_or_else(|| panic!("no Retry-After for {asked}"))
+                .to_str()
+                .unwrap();
+            assert!(header.bytes().all(|b| b.is_ascii_digit()), "{header}");
+            let seconds: i64 = header.parse().unwrap();
+            assert!(
+                (REGISTRATION_PENDING_MIN_RETRY_SECONDS..=REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+                    .contains(&seconds),
+                "{asked} gave {seconds}"
+            );
+        }
+    }
+
+    /// The time left until a write can no longer land, at least 5 s and at
+    /// most the settle time.
+    #[test]
+    fn retry_after_is_the_time_left_within_bounds() {
+        let now = 1_800_000_000;
+        assert_eq!(retry_after_until(now + REGISTRATION_OPEN_SECONDS, now), 90);
+        assert_eq!(retry_after_until(now + 90, now), 90);
+        assert_eq!(retry_after_until(now + 20, now), 20);
+        assert_eq!(retry_after_until(now + 2, now), 5);
+        assert_eq!(retry_after_until(now - 10, now), 5);
+    }
+
+    /// An open-registration mark answers the time until it lapses, capped at
+    /// the settle time, until the new account's write removes it.
+    #[tokio::test]
+    async fn an_open_registration_mark_answers_its_time_left() {
+        unsafe {
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
+        }
+        let app_state = crate::test_helpers::build_test_app_state().await;
+        let (user, other) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(registration_open(&app_state, &user).await, Ok(None));
+        mark_registration_open(&app_state, &user).await.unwrap();
+        assert_eq!(
+            registration_open(&app_state, &user).await,
+            Ok(Some(REGISTRATION_PENDING_MAX_RETRY_SECONDS))
+        );
+        assert_eq!(registration_open(&app_state, &other).await, Ok(None));
+        clear_registration_open(&app_state, &user).await;
+        assert_eq!(registration_open(&app_state, &user).await, Ok(None));
+    }
+
+    /// The marker answers until cleared, with a `Retry-After` within the
+    /// settle time; keyed by the credential, so another passkey has none.
+    #[tokio::test]
+    async fn a_pending_registration_marker_is_per_credential() {
+        unsafe {
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
+        }
+        let app_state = crate::test_helpers::build_test_app_state().await;
+        let (cred, other) = (b"credential-one".as_slice(), b"credential-two".as_slice());
+        assert_eq!(registration_mark(&app_state, cred).await, Ok(None));
+        mark_registration_pending(&app_state, cred).await.unwrap();
+        let Ok(Some(RegistrationMark::Writing { retry_after })) =
+            registration_mark(&app_state, cred).await
+        else {
+            panic!("marked as writing");
+        };
+        assert!(
+            (REGISTRATION_PENDING_MIN_RETRY_SECONDS..=REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+                .contains(&retry_after)
+        );
+        assert_eq!(registration_mark(&app_state, other).await, Ok(None));
+        mark_registration_stored(&app_state, cred).await;
+        assert_eq!(
+            registration_mark(&app_state, cred).await,
+            Ok(Some(RegistrationMark::Stored))
+        );
+        clear_registration_pending(&app_state, cred).await;
+        assert_eq!(registration_mark(&app_state, cred).await, Ok(None));
     }
 
     #[tokio::test]
@@ -1961,26 +2693,143 @@ mod tests {
         )
     }
 
-    #[test]
-    fn attestation_required_maps_to_forbidden() {
+    const ALL_TICKET_REFUSALS: [TicketRefusal; 4] = [
+        TicketRefusal::Missing,
+        TicketRefusal::Expired,
+        TicketRefusal::RegistrationCap,
+        TicketRefusal::RateLimited { retry_after: 42 },
+    ];
+
+    async fn body_text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn attestation_required_is_a_forbidden_json_body_with_a_code() {
         // 403, not 401: no token the caller could attach would change this.
-        // The client's remedy is the attest preflight, and the status is what
-        // tells it so.
-        let response = WebauthnError::AttestationRequired.into_response();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // The code says whether to run the preflight, wait, or make a key.
+        for (refusal, code) in ALL_TICKET_REFUSALS.into_iter().zip([
+            "ticket_missing",
+            "ticket_expired",
+            "attest_registration_cap",
+            "attest_rate_limited",
+        ]) {
+            let response = WebauthnError::AttestationRequired(refusal).into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let retry_after = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .cloned();
+            let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+            assert_eq!(body["error"], code);
+            assert_eq!(body["message"], ATTESTATION_REQUIRED_MESSAGE);
+            match refusal {
+                TicketRefusal::RateLimited { .. } => {
+                    assert_eq!(retry_after.unwrap(), "42");
+                }
+                // Past the cap no delay helps, so no Retry-After.
+                _ => assert!(retry_after.is_none(), "{code}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_reserved_username_answers_a_403_naming_reserved() {
+        // ArkavoKit reads a 403 whose body contains "reserved" as a reserved
+        // username, so no ticket refusal may contain the word.
+        let reserved = WebauthnError::ReservedUsername.into_response();
+        assert_eq!(reserved.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_text(reserved).await,
+            "Username is reserved for federated identities"
+        );
+        for refusal in ALL_TICKET_REFUSALS {
+            let body = body_text(WebauthnError::AttestationRequired(refusal).into_response()).await;
+            assert!(!body.to_lowercase().contains("reserved"), "{body}");
+        }
     }
 
     #[test]
-    fn attestation_required_is_not_confusable_with_the_other_refusals() {
-        // ReservedUsername is also 403, but it names a username. A client must
-        // not treat "this handle is reserved" as "attest again", so the bodies
-        // have to differ even though the statuses match.
-        let a = WebauthnError::AttestationRequired.into_response();
-        let b = WebauthnError::ReservedUsername.into_response();
-        assert_eq!(a.status(), b.status());
-        assert_ne!(
-            format!("{}", WebauthnError::AttestationRequired),
-            format!("{}", WebauthnError::ReservedUsername)
+    fn availability_predicts_the_start() {
+        // `name_status` decides Held (a passkey) from Empty (none); the
+        // answer depends only on the variant.
+        let user = || {
+            Box::new(crate::db::UserCredentials {
+                user_id: Uuid::new_v4(),
+                username: "someone".into(),
+                handle: "someone.arkavo.social".into(),
+                credentials: vec![],
+                did: "did:key:z6Mk".into(),
+                entitlements: vec![],
+                apple_linked: false,
+                moderator: false,
+            })
+        };
+        let held = NameStatus::Held(user());
+        let cases = [
+            (
+                NameStatus::Free,
+                Availability {
+                    available: true,
+                    reason: None,
+                },
+            ),
+            (
+                NameStatus::Empty(user()),
+                Availability {
+                    available: true,
+                    reason: None,
+                },
+            ),
+            (
+                held,
+                Availability {
+                    available: false,
+                    reason: Some("taken"),
+                },
+            ),
+            (
+                NameStatus::HandleIssued { retired: false },
+                Availability {
+                    available: false,
+                    reason: Some("taken"),
+                },
+            ),
+            (
+                NameStatus::HandleIssued { retired: true },
+                Availability {
+                    available: false,
+                    reason: Some("retired"),
+                },
+            ),
+            (
+                NameStatus::Invalid,
+                Availability {
+                    available: false,
+                    reason: Some("invalid"),
+                },
+            ),
+            (
+                NameStatus::Reserved,
+                Availability {
+                    available: false,
+                    reason: Some("reserved"),
+                },
+            ),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(Availability::of(&status), expected);
+        }
+        assert_eq!(
+            serde_json::to_value(Availability {
+                available: true,
+                reason: None
+            })
+            .unwrap(),
+            serde_json::json!({ "available": true })
         );
     }
 
@@ -2004,7 +2853,10 @@ mod tests {
         let err = require_registration_ticket(&app_state, &session)
             .await
             .unwrap_err();
-        assert!(matches!(err, WebauthnError::AttestationRequired));
+        assert!(matches!(
+            err,
+            WebauthnError::AttestationRequired(TicketRefusal::Missing)
+        ));
     }
 
     #[tokio::test]
@@ -2040,7 +2892,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, WebauthnError::AttestationRequired),
+            matches!(
+                err,
+                WebauthnError::AttestationRequired(TicketRefusal::Expired)
+            ),
             "a ceremony must not outlive its ticket"
         );
     }

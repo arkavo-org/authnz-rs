@@ -6,8 +6,9 @@
 //! the grounds that its passkey looked wrong — nothing downstream can tell a
 //! synthetic passkey from a real one.
 //!
-//! Two layers. The start-side tests below need no database: the gate is
-//! checked before any lookup. The ceremony tests at the bottom drive a real
+//! Two layers. The start-side tests check the refusals; since #193 the name
+//! is decided before the ticket, so they read a store too. The ceremony
+//! tests at the bottom drive a real
 //! software authenticator (`webauthn-authenticator-rs` `SoftPasskey`) through
 //! `GET /register/:username` and `POST /register` against DynamoDB Local, and
 //! cover what only the finish side does — the ticket re-check, the budget
@@ -100,141 +101,119 @@ fn register_uri(username: &str) -> String {
     format!("/register/{username}?handle={username}.arkavo.social&did=did:key:z6MkTest")
 }
 
-#[tokio::test]
-async fn registration_without_a_ticket_is_refused() {
-    let app = gate_router().await;
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(register_uri("softbot"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        response.status(),
-        StatusCode::FORBIDDEN,
-        "an unattested caller must be refused before the ceremony begins"
-    );
-}
-
-#[tokio::test]
-async fn no_webauthn_challenge_leaks_to_an_unattested_caller() {
-    let app = gate_router().await;
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(register_uri("doesnotexist"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
+/// The 403 body's `error` code, and the whole body.
+async fn refusal_code(response: axum::response::Response) -> (StatusCode, String, String) {
+    let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .unwrap();
-    let text = String::from_utf8_lossy(&body);
+    let text = String::from_utf8_lossy(&body).to_string();
+    let code = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    (status, code, text)
+}
 
-    // Not a substring search for "challenge": the refusal text names the
-    // preflight route, which contains that word. The property is that no
-    // WebAuthn credential-creation options come back — their presence is what
-    // would confirm the handle is registerable.
-    assert!(
-        serde_json::from_slice::<serde_json::Value>(&body).is_err(),
-        "the refusal must not be a WebAuthn options document: {text}"
+#[tokio::test]
+async fn registration_without_a_ticket_is_refused() {
+    let Some(store) = crate::db::tests::local_store() else {
+        return;
+    };
+    let app = ceremony_router(Arc::new(store));
+    let name = format!("gate-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(register_uri(&name))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (status, code, text) = refusal_code(response).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an unattested caller must be refused before the ceremony begins"
     );
+    assert_eq!(code, "ticket_missing");
+    // No WebAuthn credential-creation options come back.
     assert!(
-        !text.contains("publicKey") && !text.contains("\"challenge\""),
+        !text.contains("publicKey"),
         "no WebAuthn challenge may leak to an unattested caller: {text}"
     );
 }
 
+/// #193 reverses the ticket-first rule: a name a live account holds answers
+/// 409 before the ticket, so a taken name costs no attestation. Without a
+/// token only; a token is still a claim to be the account (401).
 #[tokio::test]
-async fn the_refusal_does_not_depend_on_whether_the_handle_exists() {
-    // The gate is checked before any DB lookup, so these two must be
-    // byte-identical. If they ever diverge, /register has become a handle
-    // oracle for callers who never attested.
-    let taken = gate_router().await;
-    let free = gate_router().await;
+async fn a_held_name_answers_409_before_the_ticket() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    c.register().await;
 
-    let a = taken
-        .oneshot(
-            Request::builder()
-                .uri(register_uri("alice"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let a_status = a.status();
-    let a_body = axum::body::to_bytes(a.into_body(), 64 * 1024)
-        .await
-        .unwrap();
+    // Another client: no cookie, so no ticket, and no token.
+    let response = c.app.clone().oneshot(
+        Request::builder()
+            .uri(register_uri(&c.username))
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let (status, _, text) = refusal_code(response.await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(text, "Username is not available");
 
-    let b = free
-        .oneshot(
-            Request::builder()
-                .uri(register_uri("zzzznobody"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let b_status = b.status();
-    let b_body = axum::body::to_bytes(b.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-
-    assert_eq!(a_status, StatusCode::FORBIDDEN);
-    assert_eq!(a_status, b_status);
+    let available = c.availability(&c.username).await;
     assert_eq!(
-        a_body, b_body,
-        "the refusal must not vary with the username"
+        available,
+        serde_json::json!({ "available": false, "reason": "taken" })
     );
 }
 
 #[tokio::test]
-async fn a_ticketed_session_is_not_refused_by_the_gate() {
-    // Keeps the gate honest in the other direction: "refuse everything" would
-    // pass every test above. The request still fails — there is no DynamoDB
-    // behind it — but it must not fail with 403, which is the only status
-    // this gate produces.
-    let app = gate_router().await;
-
-    let seeded = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/test-only/seed-ticket")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(seeded.status(), StatusCode::OK);
-    let cookie = session_cookie(&seeded);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(register_uri("softbot"))
-                .header("cookie", &cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_ne!(
-        response.status(),
-        StatusCode::FORBIDDEN,
-        "a ticketed session must reach the ceremony, not the gate"
+async fn availability_answers_without_a_ticket() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    assert_eq!(
+        c.availability(&c.username).await,
+        serde_json::json!({ "available": true })
     );
+    assert_eq!(
+        c.availability("Not-Valid").await,
+        serde_json::json!({ "available": false, "reason": "invalid" })
+    );
+    assert_eq!(
+        c.availability("apple-000123").await,
+        serde_json::json!({ "available": false, "reason": "reserved" })
+    );
+    let handle = crate::db::handle_for_new_account(&c.username);
+    let other = uuid::Uuid::new_v4();
+    c.store.claim_handle_row(&handle, &other).await.unwrap();
+    c.store
+        .retire_handle_if_owned(&handle, &other, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        c.availability(&c.username).await,
+        serde_json::json!({ "available": false, "reason": "retired" })
+    );
+}
+
+#[tokio::test]
+async fn a_lapsed_ticket_is_ticket_expired() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    c.seed(-1).await;
+    let (status, code, _) = refusal_code(c.get(&register_uri(&c.username)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code, "ticket_expired");
 }
 
 #[tokio::test]
@@ -265,7 +244,16 @@ use webauthn_rs::prelude::{CreationChallengeResponse, RegisterPublicKeyCredentia
 /// The whole registration surface, including `POST /register`, over a real
 /// store, plus the sign-in routes so a registered session can sign in.
 pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
-    let app_state = crate::test_helpers::build_test_app_state_with_store(store);
+    ceremony_router_with(
+        crate::test_helpers::build_test_app_state_with_store(store),
+        MemoryStore::default(),
+    )
+}
+
+/// [`ceremony_router`] over `app_state`, which the test keeps to reach the
+/// same ephemeral store, and `sessions`, so a second router can serve the
+/// same session.
+fn ceremony_router_with(app_state: crate::AppState, sessions: MemoryStore) -> Router {
     // Patreon disabled: `materialize_for_user` returns before touching Redis,
     // so the unreachable client below is never dialled.
     let redis =
@@ -275,13 +263,21 @@ pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
         .route("/register/:username", get(crate::authn::start_register))
         .route("/register", post(crate::authn::finish_register))
         .route(
+            "/register/available/:username",
+            get(crate::authn::username_availability),
+        )
+        .route(
+            "/device-check/challenge/:username",
+            get(crate::device_check::generate_challenge),
+        )
+        .route(
             "/authenticate",
             get(crate::authn::start_authentication).post(crate::authn::finish_authentication),
         )
         .route("/test-only/seed-ticket", get(seed_ticket))
         .layer(Extension(app_state))
         .layer(Extension(patreon))
-        .layer(SessionManagerLayer::new(MemoryStore::default()))
+        .layer(SessionManagerLayer::new(sessions))
 }
 
 /// One client session: a fresh username and a fresh attested `key_id`, so
@@ -289,6 +285,10 @@ pub(super) fn ceremony_router(store: Arc<DynamoDBStore>) -> Router {
 pub(super) struct Ceremony {
     app: Router,
     pub(super) store: Arc<DynamoDBStore>,
+    /// The router's state: its ephemeral store holds the ceremonies.
+    pub(super) state: crate::AppState,
+    /// The router's session store.
+    sessions: MemoryStore,
     cookie: String,
     pub(super) username: String,
     key_id: String,
@@ -299,9 +299,13 @@ impl Ceremony {
     pub(super) async fn begin() -> Option<Self> {
         let store = Arc::new(crate::db::tests::local_store()?);
         let id = uuid::Uuid::new_v4().simple().to_string();
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let sessions = MemoryStore::default();
         let mut c = Ceremony {
-            app: ceremony_router(store.clone()),
+            app: ceremony_router_with(state.clone(), sessions.clone()),
             store,
+            state,
+            sessions,
             cookie: String::new(),
             username: format!("gate-{}", &id[..12]),
             key_id: format!("gate-test-{id}"),
@@ -372,12 +376,83 @@ impl Ceremony {
         .await
     }
 
+    /// `POST /register` on this session, served over `state` instead of the
+    /// ceremony's own: the same sessions and ceremonies, another store.
+    pub(super) async fn finish_over(
+        &self,
+        state: crate::AppState,
+        credential: &RegisterPublicKeyCredential,
+    ) -> axum::response::Response {
+        ceremony_router_with(state, self.sessions.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/register")
+                    .header("content-type", "application/json")
+                    .header("cookie", &self.cookie)
+                    .body(Body::from(serde_json::to_vec(credential).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Another client session on the same server (router, state, sessions),
+    /// with a ticket of its own, for the same username.
+    pub(super) async fn another_session(&self) -> Ceremony {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut other = Ceremony {
+            app: self.app.clone(),
+            store: self.store.clone(),
+            state: self.state.clone(),
+            sessions: self.sessions.clone(),
+            cookie: String::new(),
+            username: self.username.clone(),
+            key_id: format!("gate-test-{id}"),
+        };
+        let seeded = other.seed(300).await;
+        other.cookie = session_cookie(&seeded);
+        other
+    }
+
     pub(super) async fn credential_count(&self) -> usize {
         self.store
             .get_user_by_name(&self.username)
             .await
             .unwrap()
             .map_or(0, |u| u.credentials.len())
+    }
+
+    /// The whole flow: options, a soft passkey, finish. The account token.
+    pub(super) async fn register(&self) -> String {
+        let response = self
+            .finish(&soft_authenticator_signs(self.options().await))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.headers()["x-auth-token"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// `GET /register/available/:username`, from no session.
+    pub(super) async fn availability(&self, username: &str) -> serde_json::Value {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/register/available/{username}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     /// Slots this key has spent; `None` if it was never charged.
@@ -488,7 +563,9 @@ async fn a_ticket_that_expires_mid_ceremony_is_refused_at_finish() {
 
     let response = c.finish(&soft_authenticator_signs(options)).await;
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let (status, code, _) = refusal_code(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code, "ticket_expired");
     assert_eq!(c.credential_count().await, 0, "no credential may be stored");
     assert_eq!(
         c.registrations().await,
@@ -529,11 +606,253 @@ async fn an_exhausted_budget_refuses_at_finish() {
 
     let response = c.finish(&soft_authenticator_signs(options)).await;
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let retry_after = response.headers().get("retry-after").cloned();
+    let (status, code, _) = refusal_code(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(code, "attest_rate_limited");
+    assert!(retry_after.is_some(), "a window refusal says when to retry");
     assert_eq!(c.credential_count().await, 0, "no credential may be stored");
     assert_eq!(
         c.registrations().await,
         Some(spent),
         "no slot beyond the budget"
     );
+    // Nothing was charged, so the ticket went back (#193): the session can
+    // start again without a new attestation.
+    c.options().await;
+}
+
+/// #193: a finish that fails before the account is written gives the ticket
+/// back, so the retry needs no new attestation (no new device key).
+#[tokio::test]
+async fn a_lost_handle_race_gives_the_ticket_and_the_slot_back() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let options = c.options().await;
+    // Another account takes the handle between start and finish.
+    let handle = crate::db::handle_for_new_account(&c.username);
+    c.store
+        .put_handle(&handle, "did:webvh:other", &uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+
+    let registration = soft_authenticator_signs(options);
+    let response = c.finish(&registration).await;
+
+    let (status, _, text) = refusal_code(response).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(text, "Username is not available");
+    assert_eq!(c.credential_count().await, 0);
+    // ArkavoKit#109: nothing was written, so a sign-in with the passkey is a 404 at
+    // once, not a 503 `registration_pending`.
+    assert_eq!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(None),
+        "a refused write removes the pending-registration marker"
+    );
+    assert_eq!(
+        c.registrations().await,
+        Some(0),
+        "the slot charged for the lost race is released"
+    );
+
+    // The same session registers another name with the same ticket.
+    let other = Ceremony {
+        app: c.app.clone(),
+        store: c.store.clone(),
+        state: c.state.clone(),
+        sessions: c.sessions.clone(),
+        cookie: c.cookie.clone(),
+        username: format!("{}-b", c.username),
+        key_id: c.key_id.clone(),
+    };
+    other.register().await;
+    assert_eq!(other.registrations().await, Some(1));
+}
+
+/// ArkavoKit#109: a repeated delivery of the same `POST /register` (a client or
+/// transport retry) answers what the first did, never a bare `Corrupt
+/// Session` that hides it: 500 `registered` once the first wrote the account,
+/// 503 `registration_pending` while it may still write.
+#[tokio::test]
+async fn a_repeated_register_post_answers_what_the_first_did() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let registration = soft_authenticator_signs(c.options().await);
+    assert_eq!(c.finish(&registration).await.status(), StatusCode::OK);
+
+    let (status, code, text) = refusal_code(c.finish(&registration).await).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(code, "registered", "{text}");
+
+    // A second passkey on the same session, whose POST arrives where no
+    // ceremony is open (another delivery took it).
+    let other = Ceremony {
+        app: c.app.clone(),
+        store: c.store.clone(),
+        state: c.state.clone(),
+        sessions: c.sessions.clone(),
+        cookie: c.cookie.clone(),
+        username: format!("{}-b", c.username),
+        key_id: c.key_id.clone(),
+    };
+    other.seed(300).await;
+    let second = soft_authenticator_signs(other.options().await);
+    let elsewhere = Ceremony {
+        cookie: String::new(),
+        ..other
+    };
+    let (status, _, text) = refusal_code(elsewhere.finish(&second).await).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        text, "Corrupt Session",
+        "no marker: nothing of it was written"
+    );
+
+    crate::authn::mark_registration_pending(&elsewhere.state, second.raw_id.as_ref())
+        .await
+        .unwrap();
+    let response = elsewhere.finish(&second).await;
+    let retry_after: i64 = response.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (crate::authn::REGISTRATION_PENDING_MIN_RETRY_SECONDS
+            ..=crate::authn::REGISTRATION_PENDING_MAX_RETRY_SECONDS)
+            .contains(&retry_after),
+        "Retry-After {retry_after}"
+    );
+    let (status, code, _) = refusal_code(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code, "registration_pending");
+}
+
+/// ArkavoKit#109: an account write that fails without saying whether it landed
+/// keeps the passkey's marker and the open-registration mark (a sign-in with
+/// it answers 503 until they lapse, never 404) and keeps the ticket spent:
+/// the account may exist.
+#[tokio::test]
+async fn an_ambiguous_account_write_keeps_the_marker_and_the_ticket_spent() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let faulty =
+        crate::db::tests::local_store_with_credentials_table("no-such-credentials-table").unwrap();
+    let options = c.options().await;
+    let user_id = uuid::Uuid::from_slice(options.public_key.user.id.as_ref()).unwrap();
+    let registration = soft_authenticator_signs(options);
+    let mut state = c.state.clone();
+    state.db_store = Arc::new(faulty);
+
+    let response = c.finish_over(state, &registration).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(matches!(
+        crate::authn::registration_mark(&c.state, registration.raw_id.as_ref()).await,
+        Ok(Some(crate::authn::RegistrationMark::Writing { .. }))
+    ));
+    assert!(
+        matches!(
+            crate::authn::registration_open(&c.state, &user_id).await,
+            Ok(Some(_))
+        ),
+        "an ambiguous write keeps the open-registration mark"
+    );
+    assert_eq!(c.registrations().await, Some(1), "the charge stands");
+    let (status, code, text) =
+        refusal_code(c.get(&register_uri(&format!("{}-b", c.username))).await).await;
+    // The session may still name the taken ticket (`ticket_expired`); either
+    // way it admits nothing.
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        code == "ticket_missing" || code == "ticket_expired",
+        "{text}"
+    );
+}
+
+/// ArkavoKit#109: `add_credential_if_empty` is idempotent. An `UpdateItem` has no
+/// idempotency token, so an SDK retry of an applied write fails its condition
+/// on that write; that must not read as a refusal (401, ticket given back)
+/// while the passkey is stored. Another passkey is still refused.
+#[tokio::test]
+async fn an_initial_credential_written_twice_is_written_once() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let user = c
+        .store
+        .create_user(&c.username, "did:key:z6MkLegacyEmptyRow")
+        .await
+        .unwrap();
+    let passkey = || {
+        let (options, state) = c
+            .state
+            .webauthn
+            .start_passkey_registration(user.user_id, &c.username, &c.username, None)
+            .unwrap();
+        c.state
+            .webauthn
+            .finish_passkey_registration(&soft_authenticator_signs(options), &state)
+            .unwrap()
+    };
+    let first = passkey();
+    c.store
+        .add_credential_if_empty(user.user_id, first.clone())
+        .await
+        .unwrap();
+    c.store
+        .add_credential_if_empty(user.user_id, first)
+        .await
+        .expect("the same credential again is that write, not a refusal");
+    assert_eq!(c.credential_count().await, 1);
+    assert!(matches!(
+        c.store
+            .add_credential_if_empty(user.user_id, passkey())
+            .await,
+        Err(crate::db::DynamoDBError::ConditionalConflict)
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_ceremony_keeps_the_ticket() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let first = c.options().await;
+    // A second start replaces the ceremony; an answer to the first fails.
+    let _second = c.options().await;
+    let response = c.finish(&soft_authenticator_signs(first)).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    assert_eq!(c.registrations().await, None);
+
+    c.register().await;
+    assert_eq!(c.registrations().await, Some(1));
+}
+
+/// #193: the DeviceCheck challenge reads the account by the token's `sub`
+/// (consistent), not by name through the lagging index, and the path must
+/// still name that account.
+#[tokio::test]
+async fn a_device_check_challenge_reads_the_account_by_the_token() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let token = c.register().await;
+    let challenge = |name: String| {
+        c.send(
+            Request::builder()
+                .uri(format!("/device-check/challenge/{name}"))
+                .header("x-auth-token", &token),
+            Body::empty(),
+        )
+    };
+
+    assert_eq!(challenge(c.username.clone()).await.status(), StatusCode::OK);
+    let other = challenge(format!("{}-x", c.username)).await;
+    assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"User Not Found");
 }

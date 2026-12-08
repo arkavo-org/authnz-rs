@@ -49,6 +49,17 @@ pub use session::{Session, SessionOpened};
 /// registration and reading a row from before the `handle` attribute; every
 /// other path reads [`UserCredentials::handle`], because the username is a
 /// changeable label and the handle is permanent (#132).
+/// What [`DynamoDBStore::handle_row_state`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleRowState {
+    /// No row: the handle was never issued.
+    Absent,
+    /// Retired by an account deletion: never issued again.
+    Retired,
+    /// An account's, or a legacy seed.
+    Issued,
+}
+
 pub fn handle_for_new_account(username: &str) -> String {
     format!("{}.arkavo.social", username.to_lowercase())
 }
@@ -232,6 +243,13 @@ pub enum DynamoDBError {
     /// the row is in a state the caller may not overwrite).
     #[error("conditional write rejected")]
     ConditionalConflict,
+
+    /// The item is part of a DynamoDB transaction still in flight
+    /// (`TransactionConflictException`), so nothing was written. Transient:
+    /// the write may be tried again once that transaction ends. Reported
+    /// only by the App Store state write, which retries it once.
+    #[error("item is part of an ongoing transaction")]
+    TransactionConflict,
 
     /// The attested key has exhausted its rolling-window registration
     /// budget ([`crate::constants::ATTEST_REG_PER_WINDOW`]). Transient: the
@@ -771,6 +789,27 @@ impl DynamoDBStore {
             .await
             .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
         Ok(result.item.is_some())
+    }
+
+    /// The kind of row `handle` has in the handles table (#193's name
+    /// check): none, one retired by a deletion, or another (an account's or
+    /// a legacy seed). Strongly consistent, like [`Self::handle_has_row`].
+    pub async fn handle_row_state(&self, handle: &str) -> Result<HandleRowState, DynamoDBError> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.handles_table)
+            .key("handle", AttributeValue::S(handle.to_lowercase()))
+            .projection_expression("handle, retired_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
+        Ok(match result.item {
+            None => HandleRowState::Absent,
+            Some(item) if item.contains_key("retired_at") => HandleRowState::Retired,
+            Some(_) => HandleRowState::Issued,
+        })
     }
 
     /// Point identity links at another table, to make their writes fail.
@@ -1323,6 +1362,16 @@ impl DynamoDBStore {
             "{} AND attribute_not_exists(credentials)",
             account::LIVE_ROW
         );
+        // An `UpdateItem` carries no idempotency token: when the SDK retries
+        // one whose first attempt was applied, the retry's condition fails on
+        // the write it made. A row already holding exactly this credential is
+        // therefore this call's own write, not a refusal (ArkavoKit#109): a refusal
+        // here answers 401 and gives the ticket back.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.and_then(|item| item.get("credentials"))
+                .and_then(|list| list.as_l().ok())
+                .is_some_and(|list| list.contains(&serialized))
+        };
 
         match self
             .client
@@ -1331,6 +1380,9 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(absent_condition)
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .send()
             .await
@@ -1345,6 +1397,13 @@ impl DynamoDBStore {
             Err(SdkError::ServiceError(ref service_error))
                 if service_error.err().meta().code() == Some("ConditionalCheckFailedException") =>
             {
+                if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                    service_error.err()
+                    && wrote_it(refused.item())
+                {
+                    info!("Initial credential of {} was already written by this call", user_id);
+                    return Ok(());
+                }
                 // Fall through: `credentials` may exist as an empty list `[]`.
             }
             Err(e) => {
@@ -1365,7 +1424,10 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(empty_list_condition)
-            .expression_attribute_values(":new", AttributeValue::L(vec![serialized]))
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
+            .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .expression_attribute_values(":list_type", AttributeValue::S("L".to_string()))
             .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
             .send()
@@ -1382,6 +1444,13 @@ impl DynamoDBStore {
                 if let SdkError::ServiceError(ref service_error) = e
                     && service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                 {
+                    if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                        service_error.err()
+                        && wrote_it(refused.item())
+                    {
+                        info!("Initial credential of {} was already written by this call", user_id);
+                        return Ok(());
+                    }
                     warn!(
                         "add_credential_if_empty rejected for {}: row missing, deleted, or non-empty",
                         user_id
@@ -2199,6 +2268,31 @@ impl DynamoDBStore {
         // retry_after is appropriate rather than the window-remainder value
         // used for a genuine policy refusal above.
         Err(DynamoDBError::RateLimited { retry_after: 1 })
+    }
+
+    /// Give back the slot [`Self::reserve_attest_registration`] took, when
+    /// the registration it was taken for wrote nothing and its ticket goes
+    /// back for a retry, which takes a slot again (#193). Conditional on the
+    /// count still being the one that reservation set, so a later
+    /// reservation is never undone: a lost race keeps the charge.
+    pub async fn release_attest_registration(
+        &self,
+        charged: &AttestKeyRecord,
+    ) -> Result<(), DynamoDBError> {
+        if charged.registrations == 0 {
+            return Ok(());
+        }
+        let previous = AttestKeyRecord {
+            registrations: charged.registrations - 1,
+            ..charged.clone()
+        };
+        match self
+            .update_attest_key_record(&previous, charged.registrations)
+            .await
+        {
+            Ok(()) | Err(DynamoDBError::ConditionalConflict) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3137,6 +3231,14 @@ pub(crate) mod tests {
     // `tests/agent_flow.rs`: absent endpoint => the test returns early rather
     // than failing, so `cargo test` stays green without Docker.
     pub(crate) fn local_store() -> Option<DynamoDBStore> {
+        local_store_with_credentials_table("credentials")
+    }
+
+    /// [`local_store`] whose credentials table is `credentials_table`: a
+    /// name with no table makes every write to it fail as a storage fault.
+    pub(crate) fn local_store_with_credentials_table(
+        credentials_table: &str,
+    ) -> Option<DynamoDBStore> {
         // Deliberately NOT `AWS_ENDPOINT_URL_DYNAMODB`: a test elsewhere in this
         // binary sets that to a dead `http://127.0.0.1:1` to exercise failure
         // handling, and the whole suite shares one process environment. This
@@ -3161,7 +3263,7 @@ pub(crate) mod tests {
             .build();
         Some(DynamoDBStore::with_client(
             Client::from_conf(conf),
-            "credentials".into(),
+            credentials_table.into(),
             "handles".into(),
             "device_bindings".into(),
             "identity_links".into(),
