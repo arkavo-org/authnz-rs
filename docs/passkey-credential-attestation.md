@@ -38,6 +38,11 @@ An account with several passkeys asks once per credential, whenever it
 likes. Each call signs a fresh attestation with a new `iat`; any of them is
 valid.
 
+**Ask again at every publish; never keep one across publishes.** An
+attestation carries what identity states at its `iat` (since 0.55.0 the
+handle, see [The handle](#the-handle-label-15)), so a copy kept from an
+earlier publish goes on publishing an older statement.
+
 ## The attestation
 
 **Envelope:** COSE_Sign1 with tag 18 (`0xD2`). Verifiers accept it tagged
