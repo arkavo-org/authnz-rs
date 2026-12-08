@@ -205,6 +205,55 @@ async fn availability_answers_without_a_ticket() {
     );
 }
 
+/// Names the operator reserves answer `reserved` from the name check and
+/// 403 "Username is reserved" from the start, before the ticket; an account
+/// that already holds such a name keeps it (owner decision 2026-12-08).
+#[tokio::test]
+async fn operator_reserved_names_are_refused_but_held_names_are_kept() {
+    // An account registered before the reservation.
+    let Some(before) = Ceremony::begin().await else {
+        return;
+    };
+    before.register().await;
+
+    let reserved =
+        crate::reserved_names::ReservedNames::parse(Some("gate,support"), Some("arkavo")).unwrap();
+    let Some(c) = Ceremony::begin_with(|s| s.reserved_names = Arc::new(reserved)).await else {
+        return;
+    };
+    let refused = json_reserved();
+    for name in ["support", "team-support", "arkav0-fan", c.username.as_str()] {
+        assert_eq!(c.availability(name).await, refused, "{name}");
+        let (status, _, text) = refusal_code(c.get(&register_uri(name)).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}");
+        assert_eq!(text, "Username is reserved", "{name}");
+    }
+    assert_eq!(
+        c.availability("supportive-sam").await,
+        serde_json::json!({ "available": true })
+    );
+
+    // `before.username` is `gate-…`, now reserved, but its account keeps it:
+    // taken, and a start without the account's token is the usual 409.
+    assert_eq!(
+        c.availability(&before.username).await,
+        serde_json::json!({ "available": false, "reason": "taken" })
+    );
+    let response = c.app.clone().oneshot(
+        Request::builder()
+            .uri(register_uri(&before.username))
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let (status, _, text) = refusal_code(response.await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(text, "Username is not available");
+}
+
+fn json_reserved() -> serde_json::Value {
+    serde_json::json!({ "available": false, "reason": "reserved" })
+}
+
 #[tokio::test]
 async fn a_lapsed_ticket_is_ticket_expired() {
     let Some(c) = Ceremony::begin().await else {
@@ -297,9 +346,15 @@ pub(super) struct Ceremony {
 impl Ceremony {
     /// A session holding a live ticket, or `None` without DynamoDB Local.
     pub(super) async fn begin() -> Option<Self> {
+        Self::begin_with(|_| {}).await
+    }
+
+    /// [`Ceremony::begin`] with the router's state changed by `configure`.
+    pub(super) async fn begin_with(configure: impl FnOnce(&mut crate::AppState)) -> Option<Self> {
         let store = Arc::new(crate::db::tests::local_store()?);
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let mut state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        configure(&mut state);
         let sessions = MemoryStore::default();
         let mut c = Ceremony {
             app: ceremony_router_with(state.clone(), sessions.clone()),

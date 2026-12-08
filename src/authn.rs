@@ -463,6 +463,10 @@ pub(crate) enum NameStatus {
     Invalid,
     /// The `apple-` / `google-` namespace (403).
     Reserved,
+    /// A name the operator reserves (`RESERVED_USERNAME_WORDS`,
+    /// `RESERVED_USERNAME_SUBSTRINGS`) that no account with a passkey holds
+    /// (403).
+    ReservedByOperator,
     /// A live account with a passkey holds it: adding a passkey needs that
     /// account's fresh token; without one the start answers 409.
     Held(Box<crate::db::UserCredentials>),
@@ -518,12 +522,20 @@ pub(crate) async fn name_status(
     if is_reserved_username(username) {
         return Ok(NameStatus::Reserved);
     }
+    // An account with a passkey keeps its name, reserved or not; a legacy
+    // row without one is a new claim, so the reservation applies to it.
+    let reserved = app_state.reserved_names.reserves(username);
     if let Some(user) = user_by_name_with_retry(app_state, username).await? {
-        return Ok(if user.credentials.is_empty() {
-            NameStatus::Empty(Box::new(user))
-        } else {
+        return Ok(if !user.credentials.is_empty() {
             NameStatus::Held(Box::new(user))
+        } else if reserved {
+            NameStatus::ReservedByOperator
+        } else {
+            NameStatus::Empty(Box::new(user))
         });
+    }
+    if reserved {
+        return Ok(NameStatus::ReservedByOperator);
     }
     // A handle is issued once (#132). `finish_register` re-enforces it
     // atomically via `TransactWriteItems` on `handles`.
@@ -552,7 +564,7 @@ impl Availability {
         let reason = match status {
             NameStatus::Free | NameStatus::Empty(_) => None,
             NameStatus::Invalid => Some("invalid"),
-            NameStatus::Reserved => Some("reserved"),
+            NameStatus::Reserved | NameStatus::ReservedByOperator => Some("reserved"),
             NameStatus::Held(_) | NameStatus::HandleIssued { retired: false } => Some("taken"),
             NameStatus::HandleIssued { retired: true } => Some("retired"),
         };
@@ -625,6 +637,10 @@ pub async fn start_register(
                 ));
             }
             NameStatus::Reserved => return Err(WebauthnError::ReservedUsername),
+            NameStatus::ReservedByOperator => {
+                warn!("Refused registration of {username}: the operator reserves the name");
+                return Err(WebauthnError::ReservedName);
+            }
             NameStatus::HandleIssued { .. } => {
                 warn!("Refused registration of {username}: its handle was issued");
                 return Err(WebauthnError::UsernameUnavailable);
@@ -1831,6 +1847,10 @@ pub enum WebauthnError {
     InvalidUsername(String),
     #[error("username is reserved for federated identities")]
     ReservedUsername,
+    /// The operator reserves the name (`reserved_names`): 403, a body
+    /// containing "reserved", which clients show as an unavailable name.
+    #[error("username is reserved")]
+    ReservedName,
     /// The username's handle was issued before (#132): to a deleted
     /// account, whose handle is retired, to another account, or as a legacy
     /// seed. A handle is never issued twice, and a new account's handle is
@@ -2020,6 +2040,9 @@ impl IntoResponse for WebauthnError {
                 StatusCode::FORBIDDEN,
                 "Username is reserved for federated identities".to_string(),
             ),
+            WebauthnError::ReservedName => {
+                (StatusCode::FORBIDDEN, "Username is reserved".to_string())
+            }
             // 409, not 403: the attestation 403s must stay distinguishable,
             // and nothing the caller presents changes this answer.
             WebauthnError::UsernameUnavailable => (
@@ -2724,6 +2747,10 @@ mod tests {
             body_text(reserved).await,
             "Username is reserved for federated identities"
         );
+        // A name the operator reserves gets the same reading.
+        let by_operator = WebauthnError::ReservedName.into_response();
+        assert_eq!(by_operator.status(), StatusCode::FORBIDDEN);
+        assert_eq!(body_text(by_operator).await, "Username is reserved");
         for refusal in ALL_TICKET_REFUSALS {
             let body = body_text(WebauthnError::AttestationRequired(refusal).into_response()).await;
             assert!(!body.to_lowercase().contains("reserved"), "{body}");
@@ -2788,6 +2815,13 @@ mod tests {
                 Availability {
                     available: false,
                     reason: Some("invalid"),
+                },
+            ),
+            (
+                NameStatus::ReservedByOperator,
+                Availability {
+                    available: false,
+                    reason: Some("reserved"),
                 },
             ),
             (

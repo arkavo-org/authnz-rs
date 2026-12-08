@@ -102,6 +102,7 @@ mod publishing;
 mod publishing_tests;
 #[cfg(test)]
 mod registration_gate_tests;
+mod reserved_names;
 mod session;
 #[cfg(test)]
 mod session_tests;
@@ -515,6 +516,10 @@ pub struct AppState {
     /// `opentdf-platform`'s KAS key. Required for `POST /age-range` and
     /// `GEOIP_MMDB_PATH`; unset fails closed (no plaintext facts).
     pub facts_sealer: Arc<Option<facts::FactsSealer>>,
+    /// Usernames the operator reserves (`RESERVED_USERNAME_WORDS`,
+    /// `RESERVED_USERNAME_SUBSTRINGS`), refused for a name no account with a
+    /// passkey holds. Empty ⇒ none.
+    pub reserved_names: Arc<reserved_names::ReservedNames>,
 }
 
 impl AppState {
@@ -807,6 +812,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let reserved_names = reserved_names::ReservedNames::parse(
+        env::var("RESERVED_USERNAME_WORDS").ok().as_deref(),
+        env::var("RESERVED_USERNAME_SUBSTRINGS").ok().as_deref(),
+    )?;
+    reserved_names.log_state();
+
     // Create the app state
     let app_state = AppState {
         webauthn,
@@ -843,6 +854,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ephemeral_store: ephemeral::EphemeralStore::new(redis_client.clone()),
         geo_ip: Arc::new(geo_ip),
         facts_sealer: Arc::new(facts_sealer),
+        reserved_names: Arc::new(reserved_names),
     };
 
     // OIDC provider configuration (issuer, JWKS, registered clients).
@@ -2619,6 +2631,7 @@ pub(crate) mod test_helpers {
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),
             geo_ip: Arc::new(None),
             facts_sealer: Arc::new(None),
+            reserved_names: Arc::new(Default::default()),
         }
     }
 }
