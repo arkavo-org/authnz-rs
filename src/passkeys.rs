@@ -167,7 +167,12 @@ pub async fn issue_credential_attestation(
         y,
         rp_id: authnz_rs::constants::WEBAUTHN_RP_ID.to_string(),
         iat: now,
+        // Permanent, so it may ride a statement with no expiry.
+        handle: credential_attestation::attestable_handle(&user.handle),
     };
+    if attestation.handle.is_none() {
+        warn!("passkey_attestation without a handle: user_id={user_id}");
+    }
     let bytes =
         credential_attestation::mint(&attestation, &app_state.cwt_signing_key, &app_state.cwt_kid)
             .map_err(|e| {

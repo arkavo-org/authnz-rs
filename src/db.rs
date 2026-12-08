@@ -61,7 +61,11 @@ pub enum HandleRowState {
 }
 
 pub fn handle_for_new_account(username: &str) -> String {
-    format!("{}.arkavo.social", username.to_lowercase())
+    format!(
+        "{}{}",
+        username.to_lowercase(),
+        crate::constants::HANDLE_SUFFIX
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
