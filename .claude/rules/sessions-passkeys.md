@@ -83,6 +83,17 @@ paths:
   with them.
 - `cwt::verify` refuses any protected `content type` and any `typ` claim, so
   an attestation never passes as a token. Keep both.
+- **The handle rides protected-header label 15** (RFC 9597 CWT Claims,
+  0.55.0): a map with the one text key `arkavo_handle`, the permanent handle
+  from the row the route reads, when `attestable_handle` accepts it
+  (`<valid username>.arkavo.social`), else omitted (warn). Never in the
+  payload: released ArkavoKit readers (0.26.0 on) require exactly the seven
+  payload keys and refuse the whole attestation on a duplicate label, an
+  indefinite-length item, nesting over 16, bad UTF-8 or a leading U+FEFF, a
+  simple value below 32, or over `MAX_ATTESTATION_BYTES` (4,096). Never put a
+  changeable value (a display name) here: the attestation has no `exp`.
+  `GOLDEN_ATTESTATION_WITH_HANDLE` is pinned by ArkavoKit, as
+  `GOLDEN_ATTESTATION` is by tdf-iroh-s3: changing either breaks them.
 - `GET /passkeys/credentials/:id/status` (public, `no-store`):
   `{sub, revoked, revokedAt?}`; 404 if never attested. Revoked = the index
   row's `revoked_at`, or the account is a tombstone (`revokedAt` =

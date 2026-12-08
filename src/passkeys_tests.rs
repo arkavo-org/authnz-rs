@@ -122,6 +122,11 @@ async fn an_account_gets_an_attestation_of_its_own_passkey() {
         .unwrap();
     let (x, y) = coordinates(&user.credentials[0]);
     assert_eq!((a.x.to_vec(), a.y.to_vec()), (x, y), "the stored key");
+    assert_eq!(
+        a.handle.as_deref(),
+        Some(user.handle.as_str()),
+        "the account's permanent handle, in protected-header label 15"
+    );
 
     let (st, cache, body) = h.status(&id).await;
     assert_eq!(st, StatusCode::OK);

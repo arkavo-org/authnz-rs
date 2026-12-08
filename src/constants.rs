@@ -349,6 +349,32 @@ pub const DEFAULT_USER_ENTITLEMENTS: &[&str] = &[
     "https://arkavo.ai/attr/action/value/delegate",
 ];
 
+/// ATProto-handle-safe username validation. The username becomes the leftmost
+/// label of the `<username>.arkavo.social` handle and flows into the derived
+/// did:web id, the `at://` URI, and the prod-handles key — so it must be a valid
+/// ATProto handle label: 1–63 chars of **lowercase** ASCII alphanumerics and
+/// internal hyphens, no leading/trailing hyphen. Lowercase-only matches ATProto
+/// (handles are case-insensitive, normalized to lowercase) and removes the
+/// `Alice` vs `alice` case-folding collision on the shared handle key. Blocks
+/// `.`, `:`, `/`, `#`, whitespace, uppercase, control, and non-ASCII.
+pub fn is_valid_username(username: &str) -> bool {
+    let len = username.len();
+    if len == 0 || len > 63 {
+        return false;
+    }
+    let bytes = username.as_bytes();
+    if bytes[0] == b'-' || bytes[len - 1] == b'-' {
+        return false;
+    }
+    username
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Every handle is `<username>` followed by this suffix
+/// (`db::handle_for_new_account`).
+pub const HANDLE_SUFFIX: &str = ".arkavo.social";
+
 /// Username prefixes reserved for IdP-provisioned account rows.
 ///
 /// SECURITY (load-bearing): before link-only sign-in, Apple and Google
