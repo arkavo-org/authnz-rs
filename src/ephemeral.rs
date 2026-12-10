@@ -729,6 +729,82 @@ mod tests {
         );
     }
 
+    /// The Redis-only calls against a real Redis: `AUTHNZ_TEST_REDIS_URL`,
+    /// a throwaway instance (never production's). Skipped when unset.
+    #[tokio::test]
+    async fn the_redis_only_calls_against_a_real_redis() {
+        let Ok(url) = std::env::var("AUTHNZ_TEST_REDIS_URL") else {
+            return;
+        };
+        let config = fred::types::RedisConfig::from_url(&url).unwrap();
+        let client = fred::clients::RedisClient::new(config, None, None, None);
+        let _connection = client.connect();
+        client.wait_for_connect().await.unwrap();
+        let store = EphemeralStore::new(client.clone());
+        let ns = "test_redis_only";
+
+        // SET NX EX: put once, refused while it exists, in Redis alone.
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            store
+                .put_new_redis_only(ns, &id, &"first", 60)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .put_new_redis_only(ns, &id, &"second", 60)
+                .await
+                .unwrap()
+        );
+        let key = EphemeralStore::key(ns, &id);
+        let ttl: i64 = client.ttl(&key).await.unwrap();
+        assert!((1..=60).contains(&ttl), "ttl {ttl}");
+        assert!(store.lock_local().get(&key).is_none());
+
+        // GETDEL: taken once.
+        let first: Option<String> = store.take_redis_only(ns, &id).await.unwrap();
+        assert_eq!(first.as_deref(), Some("first"));
+        assert_eq!(
+            store.take_redis_only::<String>(ns, &id).await.unwrap(),
+            None
+        );
+
+        // Concurrent takes: exactly one wins.
+        let raced = uuid::Uuid::new_v4().to_string();
+        assert!(
+            store
+                .put_new_redis_only(ns, &raced, &"once", 60)
+                .await
+                .unwrap()
+        );
+        let (a, b) = tokio::join!(
+            store.take_redis_only::<String>(ns, &raced),
+            store.take_redis_only::<String>(ns, &raced)
+        );
+        assert_eq!(
+            [a.unwrap(), b.unwrap()]
+                .iter()
+                .filter(|t| t.is_some())
+                .count(),
+            1
+        );
+
+        // Redis expires it.
+        let brief = uuid::Uuid::new_v4().to_string();
+        assert!(
+            store
+                .put_new_redis_only(ns, &brief, &"brief", 1)
+                .await
+                .unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        assert_eq!(
+            store.take_redis_only::<String>(ns, &brief).await.unwrap(),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn take_is_strictly_single_use() {
         let store = EphemeralStore::local_only();

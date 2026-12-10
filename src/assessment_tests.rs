@@ -512,3 +512,43 @@ async fn challenges_are_limited_per_account() {
     assert_eq!(body, json!({ "error": "rate_limited" }));
     assert!(headers.contains_key("retry-after"));
 }
+
+/// #195: the key a registration attested is bound to the new account by
+/// `POST /register` and signs a record at once, with no attest of its own.
+#[tokio::test]
+async fn the_key_a_registration_attested_signs_a_record_at_once() {
+    let key = AttestKey::new(BUNDLE);
+    let Some(mut c) =
+        crate::registration_gate_tests::Ceremony::begin_with(|state| configure(state, &key)).await
+    else {
+        return;
+    };
+    c.seed_key(&key.key_id, &key.public_key_der, &key.app_id)
+        .await;
+    let user_id = crate::registration_gate_tests::register(&c).await;
+
+    let app = router(c.state.clone());
+    let token = auth_cwt_aged(&c.state, user_id, 10);
+    let challenge = challenge_for(&app, &token, &key).await;
+    let (status, body) = post_json(
+        &app,
+        TOKEN_URI,
+        &token,
+        token_request(&key, &challenge, digest(3), digest(3), 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let minted = authnz_rs::cwt::decode_from_header(body["token"].as_str().unwrap()).unwrap();
+    let claims = assessment_token::verify(
+        &minted,
+        &c.state.cwt_keys,
+        &c.state.issuer,
+        AUD,
+        chrono::Utc::now().timestamp(),
+        60,
+    )
+    .unwrap();
+    assert_eq!(claims.sub, user_id.to_string());
+    assert_eq!(claims.device_id, key.key_id);
+    assert_eq!(claims.record, digest(3));
+}

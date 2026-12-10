@@ -412,21 +412,38 @@ pub struct TicketBinding {
     pub app_env: AppEnv,
 }
 
-impl RegistrationTicket {
-    /// The binding of the ticket's key to the account `user_id`, at `now`:
-    /// counter 0, as after any attestation.
-    pub fn device_binding(&self, user_id: Uuid, now: i64) -> Option<DeviceBinding> {
-        let key = self.binding.as_ref()?;
-        Some(DeviceBinding {
-            device_id: self.key_id.clone(),
+impl TicketBinding {
+    /// What `attested` binds.
+    pub fn of(attested: &AttestedKey) -> Self {
+        Self {
+            public_key: attested.public_key.clone(),
+            app_id: attested.rp_id_hash_str.clone(),
+            app_env: attested.app_env,
+        }
+    }
+
+    /// The binding of `key_id` to the account `user_id`, at `now`: counter 0,
+    /// as after any attestation. The one constructor of a new binding, for
+    /// `POST /device-check/attest` and registration alike.
+    pub fn device_binding(&self, key_id: &str, user_id: Uuid, now: i64) -> DeviceBinding {
+        DeviceBinding {
+            device_id: key_id.to_string(),
             user_id,
-            public_key: key.public_key.clone(),
+            public_key: self.public_key.clone(),
             counter: 0,
-            app_id: key.app_id.clone(),
-            app_env: Some(key.app_env),
+            app_id: self.app_id.clone(),
+            app_env: Some(self.app_env),
             created_at: now,
             updated_at: now,
-        })
+        }
+    }
+}
+
+impl RegistrationTicket {
+    /// The binding of the ticket's key to the new account `user_id`, at `now`.
+    pub fn device_binding(&self, user_id: Uuid, now: i64) -> Option<DeviceBinding> {
+        let key = self.binding.as_ref()?;
+        Some(key.device_binding(&self.key_id, user_id, now))
     }
 }
 
@@ -671,11 +688,7 @@ pub async fn register_attest(
         key_id: attested.key_id.clone(),
         issued_at: now,
         expires_at: now + REG_TICKET_TTL_SECONDS,
-        binding: Some(TicketBinding {
-            public_key: attested.public_key.clone(),
-            app_id: attested.rp_id_hash_str.to_ascii_lowercase(),
-            app_env: attested.app_env,
-        }),
+        binding: Some(TicketBinding::of(&attested)),
     };
     store_registration_ticket(&app_state, &session, &ticket).await?;
 
@@ -790,8 +803,6 @@ pub async fn finish_attestation(
         },
     )?;
 
-    let public_key = attested.public_key.clone();
-
     // The account may have been deleted since the challenge was issued (#88).
     if !app_state
         .db_store
@@ -805,16 +816,11 @@ pub async fn finish_attestation(
     info!("Binding device {} to user {}", request.key_id, username);
 
     // Create device binding
-    let binding = DeviceBinding {
-        device_id: request.key_id.clone(),
+    let binding = TicketBinding::of(&attested).device_binding(
+        &request.key_id,
         user_id,
-        public_key: public_key.clone(),
-        counter: 0,
-        app_id: attested.rp_id_hash_str.clone(),
-        app_env: Some(attested.app_env),
-        created_at: Utc::now().timestamp(),
-        updated_at: Utc::now().timestamp(),
-    };
+        Utc::now().timestamp(),
+    );
 
     // Store device binding in database. A key_id already bound, to any
     // account, is refused (409 `key_already_bound`, #195): never repointed,

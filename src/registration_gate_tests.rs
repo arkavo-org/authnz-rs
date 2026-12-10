@@ -65,6 +65,10 @@ struct SeedParams {
     /// Whether the ticket carries the attested key, as tickets do since #195.
     #[serde(default)]
     bound: bool,
+    /// The attested key's DER SPKI, hex, and app id, instead of the seeded
+    /// ones.
+    public_key: Option<String>,
+    app_id: Option<String>,
 }
 
 /// The app and key a bound seeded ticket names.
@@ -85,8 +89,11 @@ async fn seed_ticket(
         issued_at: now,
         expires_at: now + params.expires_in.unwrap_or(300),
         binding: params.bound.then(|| crate::device_check::TicketBinding {
-            public_key: SEEDED_PUBLIC_KEY.to_vec(),
-            app_id: SEEDED_APP_ID.into(),
+            public_key: params.public_key.map_or_else(
+                || SEEDED_PUBLIC_KEY.to_vec(),
+                |hex| hex::decode(hex).unwrap(),
+            ),
+            app_id: params.app_id.unwrap_or_else(|| SEEDED_APP_ID.into()),
             app_env: crate::device_check::AppEnv::Production,
         }),
     };
@@ -410,6 +417,20 @@ impl Ceremony {
             .get(&format!(
                 "/test-only/seed-ticket?key_id={}&bound=true",
                 self.key_id
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Make this session's ticket one for a real key: `key_id`, its DER SPKI
+    /// `public_key` and its `app_id`, as `register-attest` would.
+    pub(super) async fn seed_key(&mut self, key_id: &str, public_key: &[u8], app_id: &str) {
+        self.key_id = key_id.to_string();
+        let encoded: String = url::form_urlencoded::byte_serialize(key_id.as_bytes()).collect();
+        let response = self
+            .get(&format!(
+                "/test-only/seed-ticket?key_id={encoded}&bound=true&public_key={}&app_id={app_id}",
+                hex::encode(public_key)
             ))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -941,7 +962,7 @@ async fn a_device_check_challenge_reads_the_account_by_the_token() {
 // ---------------------------------------------------------------------------
 
 /// Register `c.username` with a soft passkey: the new account's id.
-async fn register(c: &Ceremony) -> uuid::Uuid {
+pub(super) async fn register(c: &Ceremony) -> uuid::Uuid {
     let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
     let registration = auth
         .do_registration(

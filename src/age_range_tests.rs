@@ -37,7 +37,7 @@ use uuid::Uuid;
 pub(crate) struct AttestKey {
     pub(crate) key_id: String,
     signing_key: SigningKey,
-    public_key_der: Vec<u8>,
+    pub(crate) public_key_der: Vec<u8>,
     pub(crate) app_id: String,
 }
 
