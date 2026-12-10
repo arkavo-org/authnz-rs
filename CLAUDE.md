@@ -62,6 +62,7 @@ when unset.
 | `RESERVED_USERNAME_WORDS`, `RESERVED_USERNAME_SUBSTRINGS` | Usernames the operator reserves (`reserved_names.rs`, owner decision 2026-12-08), comma-separated, each 1 to 63 lowercase ASCII letters and digits (anything else fails startup). A word is refused as a whole username or a whole hyphen-separated part of one; a substring anywhere, hyphens removed. Both compare after folding look-alikes (`0`→`o`, `1`/`i`→`l`, then `rn`→`m`). Refused only for a name no account with a passkey holds: an existing account keeps its name. Answer: `reserved` from `GET /register/available/:username`, 403 `Username is reserved` from the start, before the ticket. The lists are operator config, never committed (no branding). Unset ⇒ none. |
 | `USER_DEFAULT_ENTITLEMENTS` | Override the default entitlement FQNs written to new user rows. May not contain the creator-publishing FQN (derived only). |
 | `ACTIVITY_TOKEN_AUDIENCES` | Comma-separated `aud` values `POST /activity/tokens` may mint for (#172): `activity:service` for the activity service, `activity:kas` for the KAS that opens log entries. Unset ⇒ 503. Needs `PATREON_KMS_KEY_ID`, else 503. Checked at startup like `GAME_TOKEN_AUDIENCES`, and against it. |
+| `ASSESSMENT_TOKEN_AUDIENCE` | The one `aud` of assessment-record tokens from `POST /device-check/assessment-token` (#195): production `arks:assessment-records`, the value arks checks. Checked at startup like `GAME_TOKEN_AUDIENCES`, and against it and `ACTIVITY_TOKEN_AUDIENCES`; more than one value fails startup. Unset ⇒ off (startup log line) and both assessment routes answer 503. Needs Redis at request time: the challenges have no in-memory fallback, so a Redis outage answers 503 on these routes alone. Also needs `APP_ATTEST_APP_ID`, else 503. |
 | `PORT`, `BIND_ADDRESS` | Defaults `8080`, `0.0.0.0`. |
 | `LISTEN_FDS` | Set by `authnz-launch`, not by hand: `2` means the TCP and UDP sockets for `BIND_ADDRESS:PORT` are already open on descriptors 3 and 4 (`listeners.rs`). Any mismatch fails startup. Lets the server run as its own user on a port below 1024. |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH` | PEM chain + key. Setting either enables HTTPS. |
@@ -95,10 +96,11 @@ contract changes only with the teams that build against it.
 | Patreon link and snapshot | `patreon.rs` | `patreon.md` | |
 | Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md` |
+| Assessment-record token (App Attest over one record, for arks) | `assessment.rs`, `assessment_token.rs` | `device-check.md` | `docs/assessment-record-token.md` |
 | Creator subscriptions (a viewer subscribes to a creator) | `creator_access.rs`, `app_store.rs` | `entitlements.md` | `docs/creator-access-purchase.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |
 | Moderator role | `moderator.rs`, `db/moderator.rs` | `entitlements.md` | `docs/moderator-role.md` |
-| Purpose-token core (owner-KAS, game, activity) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
+| Purpose-token core (owner-KAS, game, activity, assessment record) | `mint.rs`, `purpose_token.rs` | `purpose-tokens.md` | |
 | Owner KAS token and routes | `owner_kas*.rs` | `owner-kas.md` | `docs/owner-kas-token.md`, `docs/owner-kas-routes.md` |
 | Activity-log pseudonyms and tokens | `activity.rs`, `activity_token.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
 | Game-server token and game sessions | `game.rs`, `game_token.rs` | `game.md` | `docs/game-token.md` |
@@ -129,7 +131,7 @@ holds only what applies across modules.
   (`auth_time`, else `iat`), never `iat` alone: a renewed token must not
   pass for a fresh sign-in.
 - **`cwt::verify` refuses any protected content type and any `typ` claim.**
-  Every purpose token (owner-KAS, game, activity, credential attestation) is typed so
+  Every purpose token (owner-KAS, game, activity, assessment record, credential attestation) is typed so
   it can never pass as a sign-in token. Keep any new verifier refusing
   typed CWTs, and make any new purpose token a `purpose_token::Profile`,
   with an audience no untyped token carries.
