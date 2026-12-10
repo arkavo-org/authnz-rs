@@ -1967,6 +1967,21 @@ mod tests {
         assert!(nb <= at && at <= na, "verify_at {at} outside [{nb}, {na}]");
     }
 
+    /// A ticket the previous binary stored has no `binding` key at all (not
+    /// `null`); it must still read, as one without a key, during a deploy.
+    #[test]
+    fn a_ticket_from_before_the_binding_still_reads() {
+        let stored = r#"{"key_id":"k","issued_at":1800000000,"expires_at":1800000600}"#;
+        let ticket: RegistrationTicket = serde_json::from_str(stored).unwrap();
+        assert_eq!(ticket.key_id, "k");
+        assert!(ticket.binding.is_none());
+        assert!(
+            ticket
+                .device_binding(Uuid::new_v4(), 1_800_000_001)
+                .is_none()
+        );
+    }
+
     #[test]
     fn ticket_expiry_is_enforced() {
         let now = 1_800_000_000i64;

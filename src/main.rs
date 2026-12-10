@@ -734,7 +734,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &taken,
     )
     .map_err(|e| format!("assessment token config: {e}"))?;
-    assessment.log_state();
 
     let admin_client_ids = parse_id_list(env::var("ADMIN_CLIENT_IDS").ok());
     if admin_client_ids.is_empty() {
@@ -887,6 +886,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .assessment
         .refuse_client_ids(client_ids)
         .map_err(|e| format!("assessment token config: {e}"))?;
+    // After APP_ATTEST_APP_ID is read: without it both routes answer 503.
+    app_state
+        .assessment
+        .log_state(!app_state.app_attest_app_id.is_empty());
     let oidc_code_store = AuthorizationCodeStore::new(redis_client.clone());
     let oidc_refresh_store = RefreshTokenStore::new(redis_client.clone());
     let apple_jwks_cache = Arc::new(AppleJwksCache::new());

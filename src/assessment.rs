@@ -95,11 +95,18 @@ impl AssessmentTokens {
         self.audience.as_slice()
     }
 
-    /// Log, once, which state the feature is in.
-    pub fn log_state(&self) {
-        match &self.audience {
-            None => info!("Assessment-record tokens DISABLED: {SETTING} unset"),
-            Some(aud) => info!("Assessment-record tokens ENABLED: aud={aud}"),
+    /// Log, once, which state the feature is in. `apps` is whether
+    /// `APP_ATTEST_APP_ID` names any app: without one, both routes answer
+    /// 503 ([`configured`]).
+    pub fn log_state(&self, apps: bool) {
+        match (&self.audience, apps) {
+            (None, _) => info!("Assessment-record tokens DISABLED: {SETTING} unset"),
+            (Some(_), false) => {
+                warn!(
+                    "Assessment-record tokens DISABLED: {SETTING} set but APP_ATTEST_APP_ID unset"
+                )
+            }
+            (Some(aud), true) => info!("Assessment-record tokens ENABLED: aud={aud}"),
         }
     }
 }
