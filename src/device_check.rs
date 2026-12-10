@@ -778,8 +778,9 @@ pub async fn finish_attestation(
         updated_at: Utc::now().timestamp(),
     };
 
-    // Store device binding in database. A key_id already bound to a different
-    // account is refused rather than silently repointed.
+    // Store device binding in database. A key_id already bound, to any
+    // account, is refused (409 `key_already_bound`, #195): never repointed,
+    // and never re-attested, which would reset its counter.
     app_state
         .db_store
         .create_device_binding(&binding)
@@ -1603,7 +1604,7 @@ pub enum DeviceCheckError {
     #[error("App Attest app id is not configured")]
     AppIdNotConfigured,
 
-    #[error("Device is already bound to a different account")]
+    #[error("App Attest key is already bound")]
     DeviceBindingConflict,
 }
 
@@ -1655,10 +1656,19 @@ impl IntoResponse for DeviceCheckError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "App Attest is not configured on this server".to_string(),
             ),
-            DeviceCheckError::DeviceBindingConflict => (
-                StatusCode::CONFLICT,
-                "Device is already bound to a different account".to_string(),
-            ),
+            // JSON with a stable token (#195): the key is bound, to this
+            // account or another, and Apple attests a key once. The client
+            // keeps using a key it bound, or generates a new one.
+            DeviceCheckError::DeviceBindingConflict => {
+                return (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "error": "key_already_bound",
+                        "message": "App Attest key is already bound",
+                    })),
+                )
+                    .into_response();
+            }
             DeviceCheckError::InvalidSessionState(_) => (
                 StatusCode::BAD_REQUEST,
                 "Deserializing Session failed".to_string(),
@@ -2242,12 +2252,13 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
 
-        // A key_id already bound elsewhere is a conflict, not a bad request.
+        // A key_id already bound is a conflict, not a bad request, with a
+        // stable token.
+        let conflict = DeviceCheckError::DeviceBindingConflict.into_response();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
         assert_eq!(
-            DeviceCheckError::DeviceBindingConflict
-                .into_response()
-                .status(),
-            StatusCode::CONFLICT
+            conflict.headers()[axum::http::header::CONTENT_TYPE],
+            "application/json"
         );
 
         // UNAUTHORIZED errors — token-related failures

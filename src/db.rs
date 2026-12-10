@@ -235,7 +235,8 @@ pub enum DynamoDBError {
 
     #[error("Identity already linked to a different user")]
     LinkConflict,
-    #[error("Device is already bound to a different user")]
+    /// The App Attest key already has a binding, to any account (#195).
+    #[error("App Attest key is already bound")]
     DeviceBindingConflict,
 
     /// The account has no live `credentials` row (unknown or deleted). The
@@ -1714,15 +1715,30 @@ impl DynamoDBStore {
         if let Some(env) = binding.app_env {
             put = put.item("app_env", AttributeValue::S(env.as_str().to_string()));
         }
+        // A key is bound once, to one account, and never re-attested (#195,
+        // owner decision 2026-12-07): Apple attests a key once, and a re-attest
+        // used to reset `counter` to 0, which made assertions captured before
+        // it acceptable again. A condition failure returns the stored item, so
+        // an SDK retry after this call's own put landed is not a conflict.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.is_some_and(|item| {
+                item.get("user_id").and_then(|v| v.as_s().ok())
+                    == Some(&binding.user_id.to_string())
+                    && item
+                        .get("public_key")
+                        .and_then(|v| v.as_b().ok())
+                        .map(|b| b.as_ref())
+                        == Some(binding.public_key.as_slice())
+                    && item.get("app_id").and_then(|v| v.as_s().ok()) == Some(&binding.app_id)
+                    && item.get("created_at").and_then(|v| v.as_n().ok())
+                        == Some(&binding.created_at.to_string())
+            })
+        };
         match put
-            // Re-attesting the SAME device under the same account is allowed
-            // (it resets `counter` to 0, which is what a fresh attestation
-            // means); repointing an existing key_id at a different account is
-            // not. Note the allowed case reopens a replay window: assertions
-            // captured before the re-attest carry counters above 0 and become
-            // acceptable again.
-            .condition_expression("attribute_not_exists(device_id) OR user_id = :uid")
-            .expression_attribute_values(":uid", AttributeValue::S(binding.user_id.to_string()))
+            .condition_expression("attribute_not_exists(device_id)")
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .send()
             .await
         {
@@ -1741,8 +1757,18 @@ impl DynamoDBStore {
                     }
                     if service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                     {
+                        if let aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(refused) =
+                            service_error.err()
+                            && wrote_it(refused.item())
+                        {
+                            info!(
+                                "Device binding {} was already written by this call",
+                                binding.device_id
+                            );
+                            return Ok(());
+                        }
                         warn!(
-                            "create_device_binding: {} is bound to another user — write refused",
+                            "create_device_binding: {} is already bound — write refused",
                             binding.device_id
                         );
                         return Err(DynamoDBError::DeviceBindingConflict);
