@@ -62,7 +62,15 @@ struct SeedParams {
     key_id: Option<String>,
     /// Seconds from now; negative seeds an already-expired ticket.
     expires_in: Option<i64>,
+    /// Whether the ticket carries the attested key, as tickets do since #195.
+    #[serde(default)]
+    bound: bool,
 }
+
+/// The app and key a bound seeded ticket names.
+pub(super) const SEEDED_APP_ID: &str =
+    "5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed5eed";
+pub(super) const SEEDED_PUBLIC_KEY: &[u8] = b"seeded-public-key";
 
 /// Writes a [`RegistrationTicket`] into the caller's session — live and for
 /// `attested-key` unless the query says otherwise.
@@ -76,6 +84,11 @@ async fn seed_ticket(
         key_id: params.key_id.unwrap_or_else(|| "attested-key".into()),
         issued_at: now,
         expires_at: now + params.expires_in.unwrap_or(300),
+        binding: params.bound.then(|| crate::device_check::TicketBinding {
+            public_key: SEEDED_PUBLIC_KEY.to_vec(),
+            app_id: SEEDED_APP_ID.into(),
+            app_env: crate::device_check::AppEnv::Production,
+        }),
     };
     store_registration_ticket(&app_state, &session, &ticket)
         .await
@@ -389,6 +402,17 @@ impl Ceremony {
 
     pub(super) async fn get(&self, uri: &str) -> axum::response::Response {
         self.send(Request::builder().uri(uri), Body::empty()).await
+    }
+
+    /// (Re)write this session's ticket as one carrying its attested key.
+    pub(super) async fn seed_bound(&self) {
+        let response = self
+            .get(&format!(
+                "/test-only/seed-ticket?key_id={}&bound=true",
+                self.key_id
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     /// (Re)write this session's ticket, `expires_in` seconds from now.
@@ -910,4 +934,101 @@ async fn a_device_check_challenge_reads_the_account_by_the_token() {
     assert_eq!(other.status(), StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"User Not Found");
+}
+
+// ---------------------------------------------------------------------------
+// The registration key is bound to the new account (#195)
+// ---------------------------------------------------------------------------
+
+/// Register `c.username` with a soft passkey: the new account's id.
+async fn register(c: &Ceremony) -> uuid::Uuid {
+    let mut auth = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let registration = auth
+        .do_registration(
+            url::Url::parse(crate::authentication_tests::ORIGIN).unwrap(),
+            c.options().await,
+        )
+        .expect("the soft authenticator must produce a registration");
+    let response = c.finish(&registration).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "registration must succeed"
+    );
+    c.store
+        .get_user_by_name(&c.username)
+        .await
+        .unwrap()
+        .expect("the registered account exists")
+        .user_id
+}
+
+#[tokio::test]
+async fn a_registration_binds_its_attested_key_to_the_new_account() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    c.seed_bound().await;
+    let user_id = register(&c).await;
+    let binding = c
+        .store
+        .get_device_binding(&c.key_id)
+        .await
+        .unwrap()
+        .expect("the registration key is bound");
+    assert_eq!(binding.user_id, user_id);
+    assert_eq!(binding.counter, 0);
+    assert_eq!(binding.public_key, SEEDED_PUBLIC_KEY);
+    assert_eq!(binding.app_id, SEEDED_APP_ID);
+    assert_eq!(
+        binding.app_env,
+        Some(crate::device_check::AppEnv::Production)
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_from_before_the_binding_creates_an_unbound_account() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    register(&c).await;
+    assert!(
+        c.store
+            .get_device_binding(&c.key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_registration_key_bound_already_never_refuses_the_registration() {
+    let Some(c) = Ceremony::begin().await else {
+        return;
+    };
+    let holder = uuid::Uuid::new_v4();
+    let now = chrono::Utc::now().timestamp();
+    c.store
+        .create_device_binding(&crate::device_check::DeviceBinding {
+            device_id: c.key_id.clone(),
+            user_id: holder,
+            public_key: b"another-key".to_vec(),
+            counter: 7,
+            app_id: SEEDED_APP_ID.into(),
+            app_env: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    c.seed_bound().await;
+    let user_id = register(&c).await;
+    assert_ne!(user_id, holder);
+    let binding = c
+        .store
+        .get_device_binding(&c.key_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((binding.user_id, binding.counter), (holder, 7));
 }

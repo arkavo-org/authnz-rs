@@ -395,6 +395,39 @@ pub struct RegistrationTicket {
     pub key_id: String,
     pub issued_at: i64,
     pub expires_at: i64,
+    /// The attested key, which `finish_register` binds to the new account in
+    /// the transaction that creates it (#195). `None` on a ticket issued
+    /// before it was kept: that account is created unbound.
+    #[serde(default)]
+    pub binding: Option<TicketBinding>,
+}
+
+/// What a [`DeviceBinding`] needs from the registration attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketBinding {
+    /// The credCert's DER SubjectPublicKeyInfo.
+    pub public_key: Vec<u8>,
+    /// The attested `rpIdHash`, lowercase hex.
+    pub app_id: String,
+    pub app_env: AppEnv,
+}
+
+impl RegistrationTicket {
+    /// The binding of the ticket's key to the account `user_id`, at `now`:
+    /// counter 0, as after any attestation.
+    pub fn device_binding(&self, user_id: Uuid, now: i64) -> Option<DeviceBinding> {
+        let key = self.binding.as_ref()?;
+        Some(DeviceBinding {
+            device_id: self.key_id.clone(),
+            user_id,
+            public_key: key.public_key.clone(),
+            counter: 0,
+            app_id: key.app_id.clone(),
+            app_env: Some(key.app_env),
+            created_at: now,
+            updated_at: now,
+        })
+    }
 }
 
 /// Spent by `authn::require_registration_ticket`, which is what makes
@@ -638,6 +671,11 @@ pub async fn register_attest(
         key_id: attested.key_id.clone(),
         issued_at: now,
         expires_at: now + REG_TICKET_TTL_SECONDS,
+        binding: Some(TicketBinding {
+            public_key: attested.public_key.clone(),
+            app_id: attested.rp_id_hash_str.to_ascii_lowercase(),
+            app_env: attested.app_env,
+        }),
     };
     store_registration_ticket(&app_state, &session, &ticket).await?;
 
@@ -1930,6 +1968,7 @@ mod tests {
             key_id: "k".into(),
             issued_at: now,
             expires_at: now + REG_TICKET_TTL_SECONDS,
+            binding: None,
         };
         assert!(ticket_is_valid(&fresh, now));
         assert!(ticket_is_valid(&fresh, now + REG_TICKET_TTL_SECONDS));
