@@ -22,6 +22,12 @@ pub const HANDLE_CLAIM: &str = "arkavo_handle";
 /// The payload key of the entitlement list, as in every other token.
 pub const ENTITLEMENTS_CLAIM: &str = "arkavo_entitlements";
 
+/// The payload key of the 32-byte digest of the one record a token names.
+pub const RECORD_CLAIM: &str = "arkavo_record";
+
+/// The payload key of the App Attest key and app a token was minted for.
+pub const DEVICE_CLAIM: &str = "arkavo_device";
+
 /// What one kind of purpose token is.
 #[derive(Debug)]
 pub struct Profile {
@@ -38,13 +44,18 @@ pub struct Profile {
     /// Which entitlements it may carry, each only while the account holds it.
     /// `None`: no entitlement.
     pub may_entitle: Option<fn(&str) -> bool>,
+    /// Whether it names one record by its digest (`arkavo_record`).
+    pub record: bool,
+    /// Whether it names the App Attest key and app (`arkavo_device`).
+    pub device: bool,
 }
 
 /// Every profile.
-pub const PROFILES: [&Profile; 3] = [
+pub const PROFILES: [&Profile; 4] = [
     &crate::owner_kas_token::PROFILE,
     &crate::game_token::PROFILE,
     &crate::activity_token::PROFILE,
+    &crate::assessment_token::PROFILE,
 ];
 
 /// An entitlement may ride only in a token that expires within an hour.
@@ -87,6 +98,21 @@ pub struct Claims {
     pub handle: Option<String>,
     /// Empty: the claim is absent.
     pub entitlements: Vec<String>,
+    /// The digest of the one record the token names.
+    pub record: Option<[u8; 32]>,
+    /// The App Attest key and app the token was minted for.
+    pub device: Option<Device>,
+}
+
+/// `arkavo_device`: a map of three text values with text keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// The App Attest key id, as the client sends it (standard base64).
+    pub device_id: String,
+    /// The app's `rpIdHash`, lowercase hex.
+    pub app_id_hash: String,
+    /// `production` or `development`.
+    pub app_env: String,
 }
 
 impl Profile {
@@ -95,6 +121,8 @@ impl Profile {
         let listed = &claims.entitlements;
         claims.cnf.is_some() == self.bound
             && claims.handle.is_some() == self.handle
+            && claims.record.is_some() == self.record
+            && claims.device.is_some() == self.device
             && listed.iter().enumerate().all(|(i, e)| {
                 self.may_entitle.is_some_and(|may| may(e)) && !listed[..i].contains(e)
             })
@@ -138,7 +166,9 @@ pub fn mint(
     }
     let text = |s: &str| Value::Text(s.into());
     // Deterministic order: integer keys ascending, then text keys by encoded
-    // length (`arkavo_handle` is shorter than `arkavo_entitlements`).
+    // length, then bytewise. `arkavo_device`, `arkavo_handle` and
+    // `arkavo_record` have one length, so they go in that order; all three
+    // are shorter than `arkavo_entitlements`.
     let mut entries = vec![
         (int(1), text(&claims.iss)),
         (int(2), text(&claims.sub)),
@@ -150,8 +180,14 @@ pub fn mint(
     if let Some((x, y)) = &claims.cnf {
         entries.push((int(8), cnf_cbor(x, y)));
     }
+    if let Some(device) = &claims.device {
+        entries.push((text(DEVICE_CLAIM), device_cbor(device)));
+    }
     if let Some(handle) = &claims.handle {
         entries.push((text(HANDLE_CLAIM), text(handle)));
+    }
+    if let Some(record) = &claims.record {
+        entries.push((text(RECORD_CLAIM), Value::Bytes(record.to_vec())));
     }
     if !claims.entitlements.is_empty() {
         let list = claims.entitlements.iter().map(|e| text(e)).collect();
@@ -260,16 +296,61 @@ fn parse_payload(bytes: &[u8]) -> Result<Claims, CwtError> {
             .map(text)
             .transpose()?,
         entitlements,
+        record: find(Value::Text(RECORD_CLAIM.into()))
+            .map(|v| {
+                v.as_bytes()
+                    .and_then(|b| b.as_slice().try_into().ok())
+                    .ok_or(CwtError::Malformed)
+            })
+            .transpose()?,
+        device: find(Value::Text(DEVICE_CLAIM.into()))
+            .map(parse_device)
+            .transpose()?,
     };
     // Every claim was found, so any other count means an extra or repeated one.
     let found = 6
         + usize::from(claims.cnf.is_some())
         + usize::from(claims.handle.is_some())
-        + usize::from(!claims.entitlements.is_empty());
+        + usize::from(!claims.entitlements.is_empty())
+        + usize::from(claims.record.is_some())
+        + usize::from(claims.device.is_some());
     if entries.len() != found {
         return Err(CwtError::Malformed);
     }
     Ok(claims)
+}
+
+/// The keys of `arkavo_device`, in deterministic order: by encoded length.
+const DEVICE_APP_ENV: &str = "app_env";
+const DEVICE_ID: &str = "device_id";
+const DEVICE_APP_ID_HASH: &str = "app_id_hash";
+
+fn device_cbor(device: &Device) -> Value {
+    let text = |s: &str| Value::Text(s.into());
+    Value::Map(vec![
+        (text(DEVICE_APP_ENV), text(&device.app_env)),
+        (text(DEVICE_ID), text(&device.device_id)),
+        (text(DEVICE_APP_ID_HASH), text(&device.app_id_hash)),
+    ])
+}
+
+fn parse_device(v: &Value) -> Result<Device, CwtError> {
+    let Some(entries) = v.as_map().filter(|m| m.len() == 3) else {
+        return Err(CwtError::Malformed);
+    };
+    let field = |key: &str| {
+        entries
+            .iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .and_then(|(_, v)| v.as_text())
+            .map(str::to_string)
+            .ok_or(CwtError::Malformed)
+    };
+    Ok(Device {
+        device_id: field(DEVICE_ID)?,
+        app_id_hash: field(DEVICE_APP_ID_HASH)?,
+        app_env: field(DEVICE_APP_ENV)?,
+    })
 }
 
 fn cnf_cbor(x: &[u8; 32], y: &[u8; 32]) -> Value {
@@ -352,6 +433,12 @@ mod tests {
             }),
             handle: profile.handle.then(|| "alice.arkavo.social".into()),
             entitlements: Vec::new(),
+            record: profile.record.then_some([7; 32]),
+            device: profile.device.then(|| Device {
+                device_id: "a2V5".into(),
+                app_id_hash: "ab".repeat(32),
+                app_env: "production".into(),
+            }),
         }
     }
 
@@ -382,6 +469,8 @@ mod tests {
             bound: false,
             handle: false,
             may_entitle: Some(|e| e == HELD),
+            record: false,
+            device: false,
         };
         let key = SigningKey::generate();
         let keys = crate::keys::KeySet::new(*key.verifying_key(), KID.to_vec());
@@ -400,6 +489,14 @@ mod tests {
             changed(&|c| c.handle = Some("alice.arkavo.social".into())),
             changed(&|c| c.entitlements = vec!["https://example.com/attr/a/value/c".into()]),
             changed(&|c| c.entitlements = vec![HELD.into(), HELD.into()]),
+            changed(&|c| c.record = Some([1; 32])),
+            changed(&|c| {
+                c.device = Some(Device {
+                    device_id: "a2V5".into(),
+                    app_id_hash: "ab".repeat(32),
+                    app_env: "production".into(),
+                })
+            }),
         ] {
             assert!(
                 matches!(mint(&BARE, &bad, &key, KID), Err(CwtError::Malformed)),

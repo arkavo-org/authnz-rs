@@ -51,7 +51,8 @@ pub const PROFILE: Profile = Profile {
     max_lifetime_seconds: LIFETIME_SECONDS,
     bound: true,
     handle: true,
-    may_entitle: None,
+    may_entitle: None,    record: false,
+    device: false,
 };
 
 /// Crockford base-32 in canonical (uppercase) form: no I, L, O or U.
@@ -112,6 +113,8 @@ impl OwnerKasToken {
             cnf: Some((self.x, self.y)),
             handle: Some(self.handle.clone()),
             entitlements: Vec::new(),
+            record: None,
+            device: None,
         }
     }
 }
