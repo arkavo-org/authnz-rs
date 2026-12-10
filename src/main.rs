@@ -57,6 +57,7 @@ mod account;
 mod account_tests;
 mod activity;
 mod age_range;
+mod assessment;
 #[cfg(test)]
 mod age_range_tests;
 mod agent;
@@ -481,6 +482,9 @@ pub struct AppState {
     /// Activity tokens (`POST /activity/tokens`, #172): the audiences and the
     /// per-account count.
     pub activity: Arc<activity::ActivityTokens>,
+    /// Assessment-record tokens (`POST /device-check/assessment-token`,
+    /// #195): the audience and the per-account counts.
+    pub assessment: Arc<assessment::AssessmentTokens>,
     /// `POST /owner-kas/token` mints per account in the current minute (#146).
     pub owner_kas_mints: Arc<owner_kas::MintLimiter>,
     /// `DELETE /oauth/apple/link` per account per minute (each one scans).
@@ -724,6 +728,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Activity token audiences (none: off): {}",
         activity.audiences.join(",")
     );
+    taken.extend(activity.audiences.iter().map(String::as_str));
+    let assessment = assessment::AssessmentTokens::parse(
+        env::var("ASSESSMENT_TOKEN_AUDIENCE").ok().as_deref(),
+        &taken,
+    )
+    .map_err(|e| format!("assessment token config: {e}"))?;
+    assessment.log_state();
 
     let admin_client_ids = parse_id_list(env::var("ADMIN_CLIENT_IDS").ok());
     if admin_client_ids.is_empty() {
@@ -843,6 +854,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         market: Arc::new(market),
         game: Arc::new(game),
         activity: Arc::new(activity),
+        assessment: Arc::new(assessment),
         owner_kas_mints: Arc::default(),
         apple_unlinks: Arc::default(),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
@@ -869,8 +881,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("game token config: {e}"))?;
     app_state
         .activity
-        .refuse_client_ids(client_ids)
+        .refuse_client_ids(client_ids.clone())
         .map_err(|e| format!("activity token config: {e}"))?;
+    app_state
+        .assessment
+        .refuse_client_ids(client_ids)
+        .map_err(|e| format!("assessment token config: {e}"))?;
     let oidc_code_store = AuthorizationCodeStore::new(redis_client.clone());
     let oidc_refresh_store = RefreshTokenStore::new(redis_client.clone());
     let apple_jwks_cache = Arc::new(AppleJwksCache::new());
@@ -1152,6 +1168,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(generate_assertion_challenge).layer(ceremony_limit.clone()),
         )
         .route("/device-check/assert", post(finish_assertion))
+        // Assessment-record tokens (#195): a challenge per record, then a
+        // 5-minute token for arks naming the record an App Attest key signed.
+        .route(
+            "/device-check/assessment-challenge",
+            post(assessment::challenge_handler).layer(mint_limit.clone()),
+        )
+        .route(
+            "/device-check/assessment-token",
+            post(assessment::token_handler).layer(mint_limit.clone()),
+        )
         // App Attest–bound Declared Age Range assertions: sealed as ML-KEM-1024
         // TDF-CBOR on the device session row, referenced by `arkavo_facts_id`.
         .route(
@@ -2622,6 +2648,7 @@ pub(crate) mod test_helpers {
             market: Arc::new(None),
             game: Arc::default(),
             activity: Arc::default(),
+            assessment: Arc::default(),
             owner_kas_mints: Arc::default(),
             apple_unlinks: Arc::default(),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),

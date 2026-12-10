@@ -238,6 +238,12 @@ pub const APPLE_UNLINKS_PER_MINUTE: u32 = 5;
 /// a purchase, every 20 s for a minute and a half, on each of its devices.
 pub const GAME_TOKEN_MINTS_PER_MINUTE: u32 = 30;
 
+/// `POST /device-check/assessment-challenge` and
+/// `POST /device-check/assessment-token` (#195): each, per account per minute
+/// (429 beyond it, in process). One challenge and one token per record.
+pub const ASSESSMENT_CHALLENGES_PER_MINUTE: u32 = 30;
+pub const ASSESSMENT_TOKENS_PER_MINUTE: u32 = 30;
+
 /// How far `issuedAt` in a `POST /game/token` request may be from identity's
 /// clock. The same window a game server gives a request proof's `t`, so a
 /// device that can mint can also call the server.

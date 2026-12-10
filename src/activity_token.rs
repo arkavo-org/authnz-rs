@@ -23,7 +23,8 @@ pub const PROFILE: Profile = Profile {
     bound: false,
     handle: false,
     // Never another value of the attribute, such as an auditor's.
-    may_entitle: Some(|e| owner_of(e).is_some()),    record: false,
+    may_entitle: Some(|e| owner_of(e).is_some()),
+    record: false,
     device: false,
 };
 

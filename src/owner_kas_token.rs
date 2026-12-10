@@ -51,7 +51,8 @@ pub const PROFILE: Profile = Profile {
     max_lifetime_seconds: LIFETIME_SECONDS,
     bound: true,
     handle: true,
-    may_entitle: None,    record: false,
+    may_entitle: None,
+    record: false,
     device: false,
 };
 

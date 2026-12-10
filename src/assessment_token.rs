@@ -258,17 +258,17 @@ mod tests {
     #[test]
     fn only_values_identity_mints_are_signed_or_accepted() {
         let (key, keys) = signer();
-        let cases: Vec<Box<dyn Fn(&mut AssessmentToken)>> = vec![
-            Box::new(|t| t.sub = "not-a-uuid".into()),
-            Box::new(|t| t.sub = SUB.to_uppercase()),
-            Box::new(|t| t.device_id = String::new()),
-            Box::new(|t| t.app_id_hash = "EA".repeat(32)),
-            Box::new(|t| t.app_id_hash = "ea".repeat(31)),
-            Box::new(|t| t.app_env = "sandbox".into()),
-            Box::new(|t| t.exp = t.iat),
-            Box::new(|t| t.exp = t.iat + LIFETIME_SECONDS + 1),
+        let cases: [fn(&mut AssessmentToken); 8] = [
+            |t| t.sub = "not-a-uuid".into(),
+            |t| t.sub = SUB.to_uppercase(),
+            |t| t.device_id = String::new(),
+            |t| t.app_id_hash = "EA".repeat(32),
+            |t| t.app_id_hash = "ea".repeat(31),
+            |t| t.app_env = "sandbox".into(),
+            |t| t.exp = t.iat,
+            |t| t.exp = t.iat + LIFETIME_SECONDS + 1,
         ];
-        for edit in &cases {
+        for edit in cases {
             let mut t = sample();
             edit(&mut t);
             assert!(
@@ -277,10 +277,7 @@ mod tests {
             );
             // Signed past `mint`'s checks, the verifier refuses it too.
             if let Ok(bytes) = purpose_token::mint(&PROFILE, &t.claims(), &key, KID) {
-                assert!(
-                    verify(&bytes, &keys, ISS, AUD, NOW, 60).is_err(),
-                    "{t:?}"
-                );
+                assert!(verify(&bytes, &keys, ISS, AUD, NOW, 60).is_err(), "{t:?}");
             }
         }
     }

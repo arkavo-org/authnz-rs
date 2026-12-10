@@ -53,7 +53,8 @@ pub const PROFILE: Profile = Profile {
     max_lifetime_seconds: MAX_LIFETIME_SECONDS,
     bound: true,
     handle: true,
-    may_entitle: Some(|e| e == ENTITLEMENT_ONLINE_PLAY),    record: false,
+    may_entitle: Some(|e| e == ENTITLEMENT_ONLINE_PLAY),
+    record: false,
     device: false,
 };
 

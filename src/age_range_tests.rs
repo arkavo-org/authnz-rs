@@ -34,15 +34,15 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 /// Software stand-in for an Apple App Attest Secure Enclave key.
-struct AttestKey {
-    key_id: String,
+pub(crate) struct AttestKey {
+    pub(crate) key_id: String,
     signing_key: SigningKey,
     public_key_der: Vec<u8>,
-    app_id: String,
+    pub(crate) app_id: String,
 }
 
 impl AttestKey {
-    fn new(bundle_id: &str) -> Self {
+    pub(crate) fn new(bundle_id: &str) -> Self {
         let signing_key = SigningKey::generate();
         let vk = *signing_key.verifying_key();
         let public_key_der = vk.to_public_key_der().unwrap().as_bytes().to_vec();
@@ -57,7 +57,7 @@ impl AttestKey {
         }
     }
 
-    fn binding(&self, user_id: Uuid, counter: u32) -> DeviceBinding {
+    pub(crate) fn binding(&self, user_id: Uuid, counter: u32) -> DeviceBinding {
         let now = Utc::now().timestamp();
         DeviceBinding {
             device_id: self.key_id.clone(),
@@ -72,7 +72,7 @@ impl AttestKey {
     }
 
     /// Produce a valid App Attest CBOR assertion over `client_data_hash` with `counter`.
-    fn assert_over(&self, client_data_hash: &[u8], counter: u32) -> String {
+    pub(crate) fn assert_over(&self, client_data_hash: &[u8], counter: u32) -> String {
         let mut auth_data = Vec::with_capacity(37);
         auth_data.extend_from_slice(&hex::decode(&self.app_id).unwrap());
         auth_data.push(0x01); // UP flag
