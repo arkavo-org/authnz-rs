@@ -451,6 +451,24 @@ the underlying per-item actions on each referenced table:
 | `DYNAMODB_IDENTITY_LINKS_TABLE` | existing `UpdateItem`, `GetItem`, `DeleteItem`, `Scan`, `BatchGetItem`, `PutItem` |
 | `PATREON_KMS_KEY_ID` | existing `kms:Encrypt` and `kms:Decrypt`; new writes pass per-user `EncryptionContext` (`purpose=patreon_tokens, user_id=<uuid>` or `purpose=apple_tokens, user_id=<uuid>`) while `Decrypt` falls back to empty context (still pinning `key_id`) for pre-0.42.1 rows — ensure no key policy or IAM condition restricts `kms:EncryptionContext:*` |
 
+#### Assessment-record tokens (0.57.0)
+
+No new table or index. Two changes to `DYNAMODB_DEVICE_BINDINGS_TABLE`:
+
+- Passkey account creation's `TransactWriteItems` now puts the
+  registration key's binding too, so it needs `dynamodb:PutItem` on that
+  table, which `POST /device-check/attest` already uses.
+- A binding is written only where none exists, and a refused write asks
+  for the stored item (`ReturnValuesOnConditionCheckFailure`), so an SDK
+  retry of the same write succeeds.
+
+`ASSESSMENT_TOKEN_AUDIENCE` (one value; production
+`arks:assessment-records`) turns on `POST /device-check/assessment-challenge`
+and `/assessment-token`; unset, both answer 503. They need `REDIS_URL` and
+`APP_ATTEST_APP_ID` at request time: their challenges have no in-memory
+fallback, so a Redis outage answers 503 on these two routes alone. See
+[assessment-record-token.md](assessment-record-token.md).
+
 ### Systemd Service Setup
 
 > **Not the live deployment.** `identity.arkavo.net` runs on macOS, where there

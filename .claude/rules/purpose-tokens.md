@@ -5,6 +5,7 @@ paths:
   - "src/owner_kas_token.rs"
   - "src/game_token.rs"
   - "src/activity_token.rs"
+  - "src/assessment_token.rs"
 ---
 
 # Purpose-token core (#156)
@@ -19,9 +20,14 @@ paths:
 - `mint.rs` owns the steps: rate limit, live account, signature, audit line
   (the account and the audience, never the token) and `no-store`. A route
   keeps its own request, authentication, error codes and answer.
-- `owner_kas_token`, `game_token` and `activity_token` are typed views of
-  their profiles. Other teams verify those tokens: their bytes and their
-  routes' answers do not change here.
+- `owner_kas_token`, `game_token`, `activity_token` and `assessment_token`
+  are typed views of their profiles. Other teams verify those tokens: their
+  bytes and their routes' answers do not change here. A profile flag a
+  token does not use adds nothing to its bytes.
+- Claim kinds a profile may allow: `cnf` (`bound`), `arkavo_handle`,
+  entitlements (`may_entitle`), `arkavo_record` (a 32-byte digest) and
+  `arkavo_device` (a map of `app_env`, `device_id`, `app_id_hash`, in that
+  order) (#195).
 - **A configured audience goes through `mint::parse_audiences`**, with every
   other token's audiences as `taken`, then `mint::refuse_client_ids`. In
   `main.rs` each list joins `taken` for the next. Only purpose audiences are

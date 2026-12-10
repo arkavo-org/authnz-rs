@@ -2,6 +2,9 @@
 paths:
   - "src/device_check.rs"
   - "src/registration_gate_tests.rs"
+  - "src/assessment.rs"
+  - "src/assessment_tests.rs"
+  - "src/assessment_token.rs"
 ---
 
 ## Apple DeviceCheck Implementation Details
@@ -24,10 +27,12 @@ paths:
 - Not available in iOS Simulator
 
 ### Known Limitations
-- Re-attesting an existing `key_id` under the same account resets `counter` to
-  0, which reopens a replay window for assertions captured before the
-  re-attest (bindings can no longer be repointed to a *different* account —
-  `create_device_binding` writes conditionally)
+- **A key is bound once** (#195, 0.57.0): `create_device_binding` writes on
+  `attribute_not_exists(device_id)`, so a re-attest by any account is 409
+  JSON `key_already_bound`. It used to reset `counter` to 0 for the same
+  account, reopening replay of assertions captured before it. With
+  `ALL_OLD`, an SDK retry of the call's own put (same account, key, app and
+  `created_at`) succeeds.
 - The per-`key_id` registration budget bounds a **key, not a device** — see the
   `device_attest_keys` schema note. Admission control is the attestation itself.
 
@@ -49,6 +54,9 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
   retryable one. See [docs/app-attest-preflight-contract.md](docs/app-attest-preflight-contract.md).
   **The ticket gates registration** (Task 6): `start_register` refuses without one and
   `finish_register` consumes it, so one attestation buys exactly one account.
+  **The ticket carries the attested key** (`TicketBinding`, #195, `serde(default)` so tickets
+  from an older binary still read): `finish_register` binds it to a new account in the account's
+  transaction. Never to an existing account (passkey enrollment binds nothing).
 - `generate_challenge`: Issues random challenge for attestation (**requires a
   CWT bound to `:username`** — App Attest proves the device is genuine, never
   which account it belongs to). Both challenge routes read the account **by
@@ -134,3 +142,24 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
     A binding from before #114 has no `app_env` and mints none until the
     device attests a new key. `GET /entities/device:<key_id>` carries the
     same two fields (`device_check::device_app_claims`).
+
+## assessment.rs: assessment-record tokens (#195)
+
+Contract: [docs/assessment-record-token.md](docs/assessment-record-token.md).
+
+- `POST /device-check/assessment-challenge` and `/assessment-token` take a
+  passkey auth CWT (`agent::verify_passkey_auth_claims`), never a
+  DeviceCheck token. The challenge is in Redis alone
+  (`EphemeralStore::put_new_redis_only` / `take_redis_only`): **no
+  in-memory fallback**, so a Redis outage is 503 on these routes and
+  nothing else. Owner decision 2026-12-07; do not add a fallback.
+- Every stateless check (body, rate limit, live account) comes **before**
+  the challenge is taken; anything after spends it.
+- The App Attest key signs `assessment_token::client_data_hash` (its own
+  context line). The counter is still checked and advanced by
+  compare-and-set: assessment and sign-in assertions share it.
+- A key is usable only when bound to the caller, with an `app_env`, for an
+  accepted app; otherwise 403 `device_not_bound`, refused at the challenge
+  so no assertion is spent.
+- Error bodies are `mint::refuse` JSON; the token is the
+  `assessment_token` purpose-token profile.

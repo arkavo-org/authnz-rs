@@ -144,6 +144,13 @@ paths:
 
 ### device_bindings table
 - **Primary Key**: device_id (String) - Key ID from App Attest
+- **Written once per key** (#195): by `POST /device-check/attest`
+  (`create_device_binding`, `attribute_not_exists(device_id)`, `ALL_OLD` for
+  an SDK retry) and, since 0.57.0, by `create_user_with_credential` as the
+  transaction's **third** item (after the handle and the credentials row,
+  whose cancellation reasons stay at 0 and 1). A condition failure at index
+  2 retries the transaction without the binding: a bound key never refuses
+  a registration. Never rewritten; only the counter is updated.
 - **Attributes**:
   - user_id (String/UUID) - Links to UserCredentials
   - public_key (Binary) - Attested public key from certificate
