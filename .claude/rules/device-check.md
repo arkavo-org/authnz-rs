@@ -72,6 +72,15 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
 - `finish_attestation`: Calls `verify_attestation`, stores device binding
 - `generate_assertion_challenge`: Issues challenge for existing devices (requires CWT)
 - `finish_assertion`: Verifies assertion, enforces counter increment, issues CWT
+  - **Its 400 `Device Not Found` (plain text) is a wire contract.** Shipped
+    Creator builds (1.1-beta.18 through 2.0-rc.3) match that body byte for
+    byte, and it is the only server answer that makes them drop their key and
+    attest a new one. Answered for a key with no binding or another account's
+    binding. Changed (to JSON, say), those builds keep a dead key and never
+    recover until reinstalled. Change it only with the Creator team. A 409
+    `counter_stale` there is a plain failure to them (no rebind).
+  - Creator's `POST /device-check/attest` always attests a fresh key and
+    treats any non-2xx as non-fatal, so its body is not parsed.
 - CBOR attestation object parsing ("apple-appattest" format). Apple sends **camelCase** keys
   (`attStmt`, `authData`), so the deserialization structs carry
   `#[serde(rename_all = "camelCase")]` — without it every genuine attestation fails at CBOR
