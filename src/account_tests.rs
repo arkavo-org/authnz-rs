@@ -592,6 +592,36 @@ async fn sweep_frees_the_subscription_for_another_account() {
     assert_eq!(p.store.app_store_link_owner(&otid).await.unwrap(), Some(b));
 }
 
+/// #195: a key is bound once. Neither the same account (a re-attest, which
+/// used to reset the counter) nor another account may bind it again, but an
+/// SDK retry of the same put is not refused.
+#[tokio::test]
+async fn a_bound_key_is_never_bound_again() {
+    let Some(p) = Plane::new().await else { return };
+    let (uid, _) = p.user(&[]).await;
+    let (other, _) = p.user(&[]).await;
+    let key = format!("dev-once-{}", Uuid::new_v4().simple());
+    let first = binding(&key, uid);
+    p.store.create_device_binding(&first).await.unwrap();
+    // The same item again: what a retry after a landed put sends.
+    p.store.create_device_binding(&first).await.unwrap();
+    p.store.update_device_counter(&key, 3, 0).await.unwrap();
+
+    let mut reattest = binding(&key, uid);
+    reattest.created_at = first.created_at + 1;
+    reattest.updated_at = reattest.created_at;
+    let mut elsewhere = binding(&key, other);
+    elsewhere.created_at = first.created_at;
+    for refused in [reattest, elsewhere] {
+        assert!(matches!(
+            p.store.create_device_binding(&refused).await,
+            Err(crate::db::DynamoDBError::DeviceBindingConflict)
+        ));
+    }
+    let stored = p.store.get_device_binding(&key).await.unwrap().unwrap();
+    assert_eq!((stored.user_id, stored.counter), (uid, 3));
+}
+
 /// #114: a binding stores its App Attest environment, and one written
 /// before it was stored (no `app_env` attribute) still reads, as `None`.
 #[tokio::test]

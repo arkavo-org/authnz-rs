@@ -45,6 +45,11 @@ paths:
   conditional on the count it set). Never after an ambiguous write error: the
   account may exist, and one ticket buys one account. A WebAuthn failure
   never takes it.
+- **A new account's registration key is bound in its transaction** (#195,
+  0.57.0): `RegistrationTicket::device_binding` goes to
+  `create_user_with_credential`. A ticket without the key (an older binary)
+  or a key already bound creates the account unbound, never a refusal: a
+  registration answer is a wire contract (docs/app-attest-preflight-contract.md).
 - **Lost-reply recovery** (ArkavoKit#109, 0.53.1): once the WebAuthn check passes,
   `finish_register` computes the token's `cnf` (a failure is a 401 with
   nothing written or spent) and puts a pending-registration marker

@@ -903,11 +903,19 @@ pub async fn finish_register(
                 }
             };
 
-            // Persist the account/credential atomically in DynamoDB.
+            // Persist the account/credential atomically in DynamoDB, with the
+            // ticket's App Attest key bound to the new account (#195).
             if let Some(did) = new_account_did {
+                let binding = ticket.device_binding(user_id, chrono::Utc::now().timestamp());
                 match app_state
                     .db_store
-                    .create_user_with_credential(user_id, &username, &did, passkey.clone())
+                    .create_user_with_credential(
+                        user_id,
+                        &username,
+                        &did,
+                        passkey.clone(),
+                        binding.as_ref(),
+                    )
                     .await
                 {
                     Ok(_) => {
@@ -2853,6 +2861,7 @@ mod tests {
             key_id: "k".into(),
             issued_at: now - 600,
             expires_at: now - 300,
+            binding: None,
         };
         assert!(!ticket_is_valid(&stale, now));
     }
@@ -2890,6 +2899,7 @@ mod tests {
                     key_id: "spent".into(),
                     issued_at: now - 3600,
                     expires_at: now - 1,
+                    binding: None,
                 },
                 60,
             )
@@ -2931,6 +2941,7 @@ mod tests {
                     key_id: "live".into(),
                     issued_at: now,
                     expires_at: now + 300,
+                    binding: None,
                 },
                 300,
             )

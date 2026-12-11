@@ -54,6 +54,8 @@ pub const PROFILE: Profile = Profile {
     bound: true,
     handle: true,
     may_entitle: Some(|e| e == ENTITLEMENT_ONLINE_PLAY),
+    record: false,
+    device: false,
 };
 
 /// First line of the message the device key signs to get a token.
@@ -219,6 +221,8 @@ impl GameToken {
             } else {
                 Vec::new()
             },
+            record: None,
+            device: None,
         }
     }
 }

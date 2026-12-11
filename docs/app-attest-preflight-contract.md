@@ -200,6 +200,14 @@ The ticket lives in the session for **600 seconds** and is spent by exactly one 
 - **One ticket, one account.** An account written by `finish_register` consumes it, so a second
   registration needs a second attestation — and `attestKey` is once-per-key, so that means a fresh
   `key_id`.
+- **The ticket's key is bound to the new account** (0.57.0, #195): `POST /register` writes its
+  `device_bindings` row (counter 0) in the transaction that creates the account, so the key serves
+  DeviceCheck sign-in assertions and assessment records (`docs/assessment-record-token.md`) at
+  once. Do not attest it again: `POST /device-check/attest` for a key that already has a binding,
+  for any account, is **409** `{"error":"key_already_bound"}` (before 0.57.0 the same account could
+  re-attest, which reset the counter, and the 409 was plain text for another account only). A ticket
+  from before 0.57.0, or a key bound already, creates the account unbound; it binds a new key on its
+  first `POST /device-check/attest`.
 
 `APP_ATTEST_APP_ID` is now **mandatory in production**: unset, `register-attest` answers
 `app_id_not_configured` (503) and nobody can register at all.

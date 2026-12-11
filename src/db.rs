@@ -60,6 +60,52 @@ pub enum HandleRowState {
     Issued,
 }
 
+/// A `device_bindings` item: every attribute of `binding`, `app_env` only
+/// when known.
+fn device_binding_item(
+    binding: &crate::device_check::DeviceBinding,
+) -> std::collections::HashMap<String, AttributeValue> {
+    let mut item = std::collections::HashMap::from([
+        (
+            "device_id".to_string(),
+            AttributeValue::S(binding.device_id.clone()),
+        ),
+        (
+            "user_id".to_string(),
+            AttributeValue::S(binding.user_id.to_string()),
+        ),
+        (
+            "public_key".to_string(),
+            AttributeValue::B(aws_sdk_dynamodb::primitives::Blob::new(
+                binding.public_key.clone(),
+            )),
+        ),
+        (
+            "counter".to_string(),
+            AttributeValue::N(binding.counter.to_string()),
+        ),
+        (
+            "app_id".to_string(),
+            AttributeValue::S(binding.app_id.clone()),
+        ),
+        (
+            "created_at".to_string(),
+            AttributeValue::N(binding.created_at.to_string()),
+        ),
+        (
+            "updated_at".to_string(),
+            AttributeValue::N(binding.updated_at.to_string()),
+        ),
+    ]);
+    if let Some(env) = binding.app_env {
+        item.insert(
+            "app_env".to_string(),
+            AttributeValue::S(env.as_str().to_string()),
+        );
+    }
+    item
+}
+
 pub fn handle_for_new_account(username: &str) -> String {
     format!(
         "{}{}",
@@ -235,7 +281,8 @@ pub enum DynamoDBError {
 
     #[error("Identity already linked to a different user")]
     LinkConflict,
-    #[error("Device is already bound to a different user")]
+    /// The App Attest key already has a binding, to any account (#195).
+    #[error("App Attest key is already bound")]
     DeviceBindingConflict,
 
     /// The account has no live `credentials` row (unknown or deleted). The
@@ -1075,6 +1122,12 @@ impl DynamoDBStore {
     /// 2. The duplicate handle TOCTOU race (`attribute_not_exists(handle)` in
     ///    `handles` guarantees at most one account ever receives `<handle>`).
     ///
+    /// `binding`, the App Attest key the registration ticket attested, goes
+    /// into the same transaction (#195), conditional on its key having none.
+    /// A key already bound is never a refusal of the registration: the
+    /// account is created without it (a warning), since Apple attests a key
+    /// once and a registration ticket's key is bound nowhere else.
+    ///
     /// Returns [`DynamoDBError::LinkConflict`] when the handle already exists
     /// in `handles`.
     pub async fn create_user_with_credential(
@@ -1083,6 +1136,7 @@ impl DynamoDBStore {
         username: &str,
         did: &str,
         credential: Passkey,
+        binding: Option<&crate::device_check::DeviceBinding>,
     ) -> Result<UserCredentials, DynamoDBError> {
         use aws_sdk_dynamodb::types::{Put, TransactWriteItem};
 
@@ -1129,8 +1183,22 @@ impl DynamoDBStore {
             .build()
             .map_err(|e| DynamoDBError::Internal(format!("build credentials Put failed: {e}")))?;
 
-        for attempt in 0..3 {
-            let result = self
+        let mut put_binding = binding
+            .map(|binding| {
+                Put::builder()
+                    .table_name(&self.device_bindings_table)
+                    .set_item(Some(device_binding_item(binding)))
+                    .condition_expression("attribute_not_exists(device_id)")
+                    .build()
+                    .map_err(|e| DynamoDBError::Internal(format!("build binding Put failed: {e}")))
+            })
+            .transpose()?;
+
+        let mut attempt = 0;
+        loop {
+            // The binding goes last, so the reasons at 0 and 1 stay the
+            // handle's and the credentials row's.
+            let mut transaction = self
                 .client
                 .transact_write_items()
                 .transact_items(TransactWriteItem::builder().put(put_handle.clone()).build())
@@ -1138,9 +1206,12 @@ impl DynamoDBStore {
                     TransactWriteItem::builder()
                         .put(put_credentials.clone())
                         .build(),
-                )
-                .send()
-                .await;
+                );
+            if let Some(put) = &put_binding {
+                transaction = transaction
+                    .transact_items(TransactWriteItem::builder().put(put.clone()).build());
+            }
+            let result = transaction.send().await;
 
             match result {
                 Ok(_) => {
@@ -1179,11 +1250,25 @@ impl DynamoDBStore {
                             {
                                 return Err(DynamoDBError::ConditionalConflict);
                             }
+                            // Nothing was written: the key is bound already.
+                            // The account is created without it.
+                            if put_binding.is_some()
+                                && reasons.get(2).and_then(|r| r.code())
+                                    == Some("ConditionalCheckFailed")
+                            {
+                                warn!(
+                                    "create_user_with_credential: the registration key of {} is already bound; creating the account without it",
+                                    user_id
+                                );
+                                put_binding = None;
+                                continue;
+                            }
                             if reasons
                                 .iter()
                                 .any(|r| r.code() == Some("TransactionConflict"))
                                 && attempt < 2
                             {
+                                attempt += 1;
                                 continue;
                             }
                         }
@@ -1199,7 +1284,6 @@ impl DynamoDBStore {
                 }
             }
         }
-        Err(DynamoDBError::LinkConflict)
     }
 
     pub async fn get_user_by_name(
@@ -1680,6 +1764,7 @@ impl DynamoDBStore {
     }
 
     // Device binding methods for App Attest
+    /// Write `binding`, only if its key has none (409 upstream otherwise).
     pub async fn create_device_binding(
         &self,
         binding: &crate::device_check::DeviceBinding,
@@ -1689,40 +1774,35 @@ impl DynamoDBStore {
             self.device_bindings_table, binding.device_id
         );
 
-        let mut put = self
+        let put = self
             .client
             .put_item()
             .table_name(&self.device_bindings_table)
-            .item("device_id", AttributeValue::S(binding.device_id.clone()))
-            .item("user_id", AttributeValue::S(binding.user_id.to_string()))
-            .item(
-                "public_key",
-                AttributeValue::B(aws_sdk_dynamodb::primitives::Blob::new(
-                    binding.public_key.clone(),
-                )),
-            )
-            .item("counter", AttributeValue::N(binding.counter.to_string()))
-            .item("app_id", AttributeValue::S(binding.app_id.clone()))
-            .item(
-                "created_at",
-                AttributeValue::N(binding.created_at.to_string()),
-            )
-            .item(
-                "updated_at",
-                AttributeValue::N(binding.updated_at.to_string()),
-            );
-        if let Some(env) = binding.app_env {
-            put = put.item("app_env", AttributeValue::S(env.as_str().to_string()));
-        }
+            .set_item(Some(device_binding_item(binding)));
+        // A key is bound once, to one account, and never re-attested (#195,
+        // owner decision 2026-12-07): Apple attests a key once, and a re-attest
+        // used to reset `counter` to 0, which made assertions captured before
+        // it acceptable again. A condition failure returns the stored item, so
+        // an SDK retry after this call's own put landed is not a conflict.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.is_some_and(|item| {
+                item.get("user_id").and_then(|v| v.as_s().ok())
+                    == Some(&binding.user_id.to_string())
+                    && item
+                        .get("public_key")
+                        .and_then(|v| v.as_b().ok())
+                        .map(|b| b.as_ref())
+                        == Some(binding.public_key.as_slice())
+                    && item.get("app_id").and_then(|v| v.as_s().ok()) == Some(&binding.app_id)
+                    && item.get("created_at").and_then(|v| v.as_n().ok())
+                        == Some(&binding.created_at.to_string())
+            })
+        };
         match put
-            // Re-attesting the SAME device under the same account is allowed
-            // (it resets `counter` to 0, which is what a fresh attestation
-            // means); repointing an existing key_id at a different account is
-            // not. Note the allowed case reopens a replay window: assertions
-            // captured before the re-attest carry counters above 0 and become
-            // acceptable again.
-            .condition_expression("attribute_not_exists(device_id) OR user_id = :uid")
-            .expression_attribute_values(":uid", AttributeValue::S(binding.user_id.to_string()))
+            .condition_expression("attribute_not_exists(device_id)")
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .send()
             .await
         {
@@ -1741,8 +1821,18 @@ impl DynamoDBStore {
                     }
                     if service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                     {
+                        if let aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(refused) =
+                            service_error.err()
+                            && wrote_it(refused.item())
+                        {
+                            info!(
+                                "Device binding {} was already written by this call",
+                                binding.device_id
+                            );
+                            return Ok(());
+                        }
                         warn!(
-                            "create_device_binding: {} is bound to another user — write refused",
+                            "create_device_binding: {} is already bound — write refused",
                             binding.device_id
                         );
                         return Err(DynamoDBError::DeviceBindingConflict);

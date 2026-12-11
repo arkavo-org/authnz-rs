@@ -24,6 +24,8 @@ pub const PROFILE: Profile = Profile {
     handle: false,
     // Never another value of the attribute, such as an auditor's.
     may_entitle: Some(|e| owner_of(e).is_some()),
+    record: false,
+    device: false,
 };
 
 /// An activity token's payload.
@@ -67,6 +69,8 @@ impl ActivityToken {
             cnf: None,
             handle: None,
             entitlements: vec![entitlement(&self.owner)],
+            record: None,
+            device: None,
         }
     }
 }

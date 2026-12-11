@@ -395,6 +395,56 @@ pub struct RegistrationTicket {
     pub key_id: String,
     pub issued_at: i64,
     pub expires_at: i64,
+    /// The attested key, which `finish_register` binds to the new account in
+    /// the transaction that creates it (#195). `None` on a ticket issued
+    /// before it was kept: that account is created unbound.
+    #[serde(default)]
+    pub binding: Option<TicketBinding>,
+}
+
+/// What a [`DeviceBinding`] needs from the registration attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketBinding {
+    /// The credCert's DER SubjectPublicKeyInfo.
+    pub public_key: Vec<u8>,
+    /// The attested `rpIdHash`, lowercase hex.
+    pub app_id: String,
+    pub app_env: AppEnv,
+}
+
+impl TicketBinding {
+    /// What `attested` binds.
+    pub fn of(attested: &AttestedKey) -> Self {
+        Self {
+            public_key: attested.public_key.clone(),
+            app_id: attested.rp_id_hash_str.clone(),
+            app_env: attested.app_env,
+        }
+    }
+
+    /// The binding of `key_id` to the account `user_id`, at `now`: counter 0,
+    /// as after any attestation. The one constructor of a new binding, for
+    /// `POST /device-check/attest` and registration alike.
+    pub fn device_binding(&self, key_id: &str, user_id: Uuid, now: i64) -> DeviceBinding {
+        DeviceBinding {
+            device_id: key_id.to_string(),
+            user_id,
+            public_key: self.public_key.clone(),
+            counter: 0,
+            app_id: self.app_id.clone(),
+            app_env: Some(self.app_env),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+impl RegistrationTicket {
+    /// The binding of the ticket's key to the new account `user_id`, at `now`.
+    pub fn device_binding(&self, user_id: Uuid, now: i64) -> Option<DeviceBinding> {
+        let key = self.binding.as_ref()?;
+        Some(key.device_binding(&self.key_id, user_id, now))
+    }
 }
 
 /// Spent by `authn::require_registration_ticket`, which is what makes
@@ -638,6 +688,7 @@ pub async fn register_attest(
         key_id: attested.key_id.clone(),
         issued_at: now,
         expires_at: now + REG_TICKET_TTL_SECONDS,
+        binding: Some(TicketBinding::of(&attested)),
     };
     store_registration_ticket(&app_state, &session, &ticket).await?;
 
@@ -752,8 +803,6 @@ pub async fn finish_attestation(
         },
     )?;
 
-    let public_key = attested.public_key.clone();
-
     // The account may have been deleted since the challenge was issued (#88).
     if !app_state
         .db_store
@@ -767,19 +816,15 @@ pub async fn finish_attestation(
     info!("Binding device {} to user {}", request.key_id, username);
 
     // Create device binding
-    let binding = DeviceBinding {
-        device_id: request.key_id.clone(),
+    let binding = TicketBinding::of(&attested).device_binding(
+        &request.key_id,
         user_id,
-        public_key: public_key.clone(),
-        counter: 0,
-        app_id: attested.rp_id_hash_str.clone(),
-        app_env: Some(attested.app_env),
-        created_at: Utc::now().timestamp(),
-        updated_at: Utc::now().timestamp(),
-    };
+        Utc::now().timestamp(),
+    );
 
-    // Store device binding in database. A key_id already bound to a different
-    // account is refused rather than silently repointed.
+    // Store device binding in database. A key_id already bound, to any
+    // account, is refused (409 `key_already_bound`, #195): never repointed,
+    // and never re-attested, which would reset its counter.
     app_state
         .db_store
         .create_device_binding(&binding)
@@ -1603,7 +1648,7 @@ pub enum DeviceCheckError {
     #[error("App Attest app id is not configured")]
     AppIdNotConfigured,
 
-    #[error("Device is already bound to a different account")]
+    #[error("App Attest key is already bound")]
     DeviceBindingConflict,
 }
 
@@ -1655,10 +1700,19 @@ impl IntoResponse for DeviceCheckError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "App Attest is not configured on this server".to_string(),
             ),
-            DeviceCheckError::DeviceBindingConflict => (
-                StatusCode::CONFLICT,
-                "Device is already bound to a different account".to_string(),
-            ),
+            // JSON with a stable token (#195): the key is bound, to this
+            // account or another, and Apple attests a key once. The client
+            // keeps using a key it bound, or generates a new one.
+            DeviceCheckError::DeviceBindingConflict => {
+                return (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({
+                        "error": "key_already_bound",
+                        "message": "App Attest key is already bound",
+                    })),
+                )
+                    .into_response();
+            }
             DeviceCheckError::InvalidSessionState(_) => (
                 StatusCode::BAD_REQUEST,
                 "Deserializing Session failed".to_string(),
@@ -1913,6 +1967,21 @@ mod tests {
         assert!(nb <= at && at <= na, "verify_at {at} outside [{nb}, {na}]");
     }
 
+    /// A ticket the previous binary stored has no `binding` key at all (not
+    /// `null`); it must still read, as one without a key, during a deploy.
+    #[test]
+    fn a_ticket_from_before_the_binding_still_reads() {
+        let stored = r#"{"key_id":"k","issued_at":1800000000,"expires_at":1800000600}"#;
+        let ticket: RegistrationTicket = serde_json::from_str(stored).unwrap();
+        assert_eq!(ticket.key_id, "k");
+        assert!(ticket.binding.is_none());
+        assert!(
+            ticket
+                .device_binding(Uuid::new_v4(), 1_800_000_001)
+                .is_none()
+        );
+    }
+
     #[test]
     fn ticket_expiry_is_enforced() {
         let now = 1_800_000_000i64;
@@ -1920,6 +1989,7 @@ mod tests {
             key_id: "k".into(),
             issued_at: now,
             expires_at: now + REG_TICKET_TTL_SECONDS,
+            binding: None,
         };
         assert!(ticket_is_valid(&fresh, now));
         assert!(ticket_is_valid(&fresh, now + REG_TICKET_TTL_SECONDS));
@@ -2242,12 +2312,13 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
 
-        // A key_id already bound elsewhere is a conflict, not a bad request.
+        // A key_id already bound is a conflict, not a bad request, with a
+        // stable token.
+        let conflict = DeviceCheckError::DeviceBindingConflict.into_response();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
         assert_eq!(
-            DeviceCheckError::DeviceBindingConflict
-                .into_response()
-                .status(),
-            StatusCode::CONFLICT
+            conflict.headers()[axum::http::header::CONTENT_TYPE],
+            "application/json"
         );
 
         // UNAUTHORIZED errors — token-related failures
