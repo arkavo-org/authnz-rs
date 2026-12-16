@@ -832,6 +832,21 @@ pub async fn finish_register(
                 username
             );
 
+            // The algorithms registration stores are one explicit list
+            // (`credential_key::REGISTRATION_ACCEPTS`), never whatever the
+            // `cnf` below happens to encode. Refused as an unbindable key
+            // always was: nothing stored, the ticket kept.
+            let algorithm = crate::credential_key::CredentialKey::of(&passkey).algorithm();
+            if !crate::credential_key::registration_accepts(algorithm) {
+                warn!(
+                    "Refused registration for {}: credential algorithm {} is not accepted",
+                    username,
+                    algorithm.label()
+                );
+                registration_refused(&app_state, new_account.as_ref()).await;
+                return Err(crate::cwt::CwtError::UnsupportedKeyType.into());
+            }
+
             // What the token needs from the passkey is computed before
             // anything is written or spent (ArkavoKit#109): a passkey whose key cannot
             // be a `cnf` is refused with nothing stored and the ticket kept.
@@ -2378,6 +2393,35 @@ mod tests {
             sign1.protected.header.alg,
             Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256))
         );
+    }
+
+    /// The algorithms the registration options offer, in order. The list is
+    /// the WebAuthn library's default, not ours, and it is wider than what
+    /// `finish_register` stores (`credential_key::REGISTRATION_ACCEPTS`,
+    /// ES256): an authenticator that picks RS256 makes a passkey the finish
+    /// then refuses. A library upgrade that changes the list fails here.
+    /// 0.6 puts ES384 first, which an authenticator that supports it would
+    /// pick, and every such registration would be refused.
+    #[test]
+    fn the_registration_options_offer_es256_then_rs256() {
+        let webauthn = webauthn_rs::WebauthnBuilder::new(
+            crate::constants::WEBAUTHN_RP_ID,
+            &url::Url::parse(crate::constants::WEBAUTHN_RP_ORIGIN).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let (options, _state) = webauthn
+            .start_passkey_registration(uuid::Uuid::new_v4(), "name", "name", None)
+            .expect("start");
+        let options = serde_json::to_value(&options).unwrap();
+        let offered: Vec<i64> = options["publicKey"]["pubKeyCredParams"]
+            .as_array()
+            .expect("pubKeyCredParams")
+            .iter()
+            .map(|p| p["alg"].as_i64().expect("alg"))
+            .collect();
+        assert_eq!(offered, vec![-7, -257]);
     }
 
     #[tokio::test]

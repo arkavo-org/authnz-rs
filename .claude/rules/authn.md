@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/authn.rs"
+  - "src/credential_key.rs"
   - "src/authentication_tests.rs"
   - "src/registration_gate_tests.rs"
 ---
@@ -93,6 +94,37 @@ paths:
   gets `Corrupt Session`, so the contract lists it as unknown. Making it
   exact would need a mark put before the ceremony is taken (proposed, not
   built).
+- **Credential algorithms** (`credential_key.rs`, 0.57.1).
+  `CredentialKey` is the one reader of a passkey's key type; nothing else
+  matches the library's `COSEKeyType`. `finish_register` stores only the
+  algorithms in `REGISTRATION_ACCEPTS` (ES256 on P-256), and refuses any
+  other as it always has: 401 `CWT error: unsupported credential key type
+  (only P-256 EC2 is supported)`, nothing written, the ticket kept. The
+  three consumers (the token's `cnf`, the credential attestation, the
+  did:key) match every `CredentialKey` variant with no wildcard, so a new
+  bound key does not compile until each has decided. An algorithm joins
+  `REGISTRATION_ACCEPTS` only when all three bind it, and each is a wire
+  contract with another team (the platform's `cnf`,
+  `docs/passkey-credential-attestation.md`), never a change here alone.
+  Sign-in verifies whatever key is stored, through the library. **A row
+  from before 0.54.1 may hold an RS256 key**: until the first `cnf`
+  (2026-05-24) registration accepted one outright, and from then until
+  0.54.1 the passkey was stored before its `cnf` was built, so the finish
+  answered 401 for a credential it had already written. Such a passkey
+  signs in and gets no attestation (422) and no did:key.
+  - **The options offer more than the finish stores.** `pubKeyCredParams`
+    is webauthn-rs's default list (ES256, RS256; the high-level builder has
+    no setter), pinned by `the_registration_options_offer_es256_then_rs256`.
+    An authenticator that picks RS256 makes a passkey the finish refuses.
+    webauthn-rs 0.6 offers ES384 first: an upgrade must set the offer, or
+    bind P-384 first, or every authenticator that supports ES384 is refused.
+  - Size budgets (`BUDGET_PUBLIC_KEY_BYTES`, `BUDGET_SIGNATURE_BYTES`:
+    ML-DSA-87, FIPS 204) are asserted against the request body limit
+    (`edge.rs`) and the worst registration token (75 memberships, a 25-tier
+    ladder and the whole key in `cnf`: about 34 KiB of the 64 KiB header
+    list, `a_patron_token_is_capped_at_75_active_memberships`). No such
+    algorithm is accepted; the budgets only keep a limit from being set
+    below one.
 - Client requests `/register/:username?handle=...&did=...`
 - Validates DID format and handle consistency, after the ticket: a bad
   `did` or a `handle` not starting with the username is 400 (500 before

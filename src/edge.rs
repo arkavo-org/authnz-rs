@@ -29,6 +29,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// WebAuthn registrations with an attestation chain, StoreKit JWS.
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
+// The WebAuthn finish routes read a credential's key and signatures from
+// this body. It must hold the largest the server budgets for
+// (`credential_key`), so a larger credential algorithm is never refused by
+// the edge before the ceremony can judge it.
+const _: () =
+    assert!(crate::credential_key::BUDGET_CEREMONY_BODY_BYTES <= MAX_REQUEST_BODY_BYTES / 2);
+
 /// `POST /app-store/notifications`: Apple's `signedPayload` nests the
 /// transaction and renewal JWS, each with its own certificate chain.
 pub const MAX_APP_STORE_NOTIFICATION_BYTES: usize = 256 * 1024;

@@ -83,6 +83,12 @@ paths:
   with them.
 - `cwt::verify` refuses any protected `content type` and any `typ` claim, so
   an attestation never passes as a token. Keep both.
+- **The format carries a P-256 point only.** `attestable_coordinates`
+  answers 422 `unsupported_key_type` for every other
+  `credential_key::CredentialKey` variant. A passkey of another algorithm
+  needs a new attestation format agreed with the readers first: released
+  ones require exactly the seven payload keys and a P-256 `publicKey`, and
+  `MAX_ATTESTATION_BYTES` (4,096) was sized for one.
 - **The handle rides protected-header label 15** (RFC 9597 CWT Claims,
   0.55.0): a map with the one text key `arkavo_handle`, the permanent handle
   from the row the route reads, when `attestable_handle` accepts it

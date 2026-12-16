@@ -540,24 +540,35 @@ pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset:
 /// `cose_key` is derived from the passkey's credential public key.
 /// `kid` is set to the credential_id bytes.
 ///
-/// Only P-256 (SECP256R1) EC2 keys are supported. Returns
-/// [`CwtError::UnsupportedKeyType`] for any other key type.
+/// Only P-256 (ES256) keys have a `cnf`. Returns
+/// [`CwtError::UnsupportedKeyType`] for any other key.
 pub fn cnf_from_passkey(passkey: &webauthn_rs::prelude::Passkey) -> Result<Cnf, CwtError> {
-    use webauthn_rs::prelude::{COSEKeyType, ECDSACurve};
+    cnf_from_credential_key(
+        crate::credential_key::CredentialKey::of(passkey),
+        passkey.cred_id().as_ref(),
+    )
+}
 
-    let kid = passkey.cred_id().as_ref().to_vec();
+/// [`cnf_from_passkey`] for a key already classified. Every variant is
+/// matched: a new one must say here what its `cnf` is. The verifier of this
+/// `cnf` is the platform, so a new form is agreed with it first.
+pub fn cnf_from_credential_key(
+    key: crate::credential_key::CredentialKey<'_>,
+    credential_id: &[u8],
+) -> Result<Cnf, CwtError> {
+    use crate::credential_key::CredentialKey;
 
-    let cose_pub = passkey.get_public_key();
-    let cose_key = match &cose_pub.key {
-        COSEKeyType::EC_EC2(ec2) if ec2.curve == ECDSACurve::SECP256R1 => {
-            let x = ec2.x.as_ref().to_vec();
-            let y = ec2.y.as_ref().to_vec();
-            coset::CoseKeyBuilder::new_ec2_pub_key(coset::iana::EllipticCurve::P_256, x, y)
-                .algorithm(coset::iana::Algorithm::ES256)
-                .key_id(kid.clone())
-                .build()
-        }
-        _ => return Err(CwtError::UnsupportedKeyType),
+    let kid = credential_id.to_vec();
+    let cose_key = match key {
+        CredentialKey::P256 { x, y } => coset::CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            x.to_vec(),
+            y.to_vec(),
+        )
+        .algorithm(coset::iana::Algorithm::ES256)
+        .key_id(kid.clone())
+        .build(),
+        CredentialKey::SignInOnly(_) => return Err(CwtError::UnsupportedKeyType),
     };
 
     Ok(Cnf { cose_key, kid })
@@ -2356,6 +2367,70 @@ mod tests {
             decode_from_header("!!!not-base64!!!"),
             Err(CwtError::Malformed)
         ));
+    }
+
+    /// A P-256 passkey's `cnf` is its own point as a COSE_Key, `alg` ES256,
+    /// `kid` the credential id.
+    #[test]
+    fn a_p256_credential_key_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, tests::sample};
+        let key = sample(CredentialAlgorithm::Es256);
+        let classified = CredentialKey::from_cose(&key);
+        let CredentialKey::P256 { x, y } = classified else {
+            panic!("{classified:?}");
+        };
+        let cnf = cnf_from_credential_key(classified, b"cred-id").expect("cnf");
+        assert_eq!(cnf.kid, b"cred-id".to_vec());
+        let expected = coset::CoseKeyBuilder::new_ec2_pub_key(
+            iana::EllipticCurve::P_256,
+            x.to_vec(),
+            y.to_vec(),
+        )
+        .algorithm(iana::Algorithm::ES256)
+        .key_id(b"cred-id".to_vec())
+        .build();
+        assert_eq!(
+            cnf.cose_key.to_cbor_value().unwrap(),
+            expected.to_cbor_value().unwrap()
+        );
+    }
+
+    /// No other key has a `cnf`, so `finish_register` refuses it before
+    /// anything is written.
+    #[test]
+    fn no_other_credential_key_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, tests::sample};
+        for algorithm in CredentialAlgorithm::ALL {
+            if algorithm == CredentialAlgorithm::Es256 {
+                continue;
+            }
+            let key = sample(algorithm);
+            assert!(
+                matches!(
+                    cnf_from_credential_key(CredentialKey::from_cose(&key), b"cred-id"),
+                    Err(CwtError::UnsupportedKeyType)
+                ),
+                "{}",
+                algorithm.label()
+            );
+        }
+    }
+
+    /// What registration accepts and what has a `cnf` are the same set: an
+    /// accepted credential always gets its registration token.
+    #[test]
+    fn every_algorithm_registration_accepts_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, registration_accepts};
+        for algorithm in CredentialAlgorithm::ALL {
+            let key = crate::credential_key::tests::sample(algorithm);
+            let cnf = cnf_from_credential_key(CredentialKey::from_cose(&key), b"cred-id");
+            assert_eq!(
+                cnf.is_ok(),
+                registration_accepts(algorithm),
+                "{}",
+                algorithm.label()
+            );
+        }
     }
 
     #[test]

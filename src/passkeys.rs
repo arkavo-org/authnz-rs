@@ -11,6 +11,7 @@
 //! Contract: [docs/passkey-credential-attestation.md](../docs/passkey-credential-attestation.md).
 
 use crate::AppState;
+use crate::credential_key::CredentialKey;
 use crate::db::{DynamoDBError, PasskeyLinked};
 use authnz_rs::credential_attestation::{self, CredentialAttestation};
 use axum::extract::Path;
@@ -22,7 +23,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use webauthn_rs::prelude::{COSEKeyType, ECDSACurve, Passkey};
+use webauthn_rs::prelude::Passkey;
 
 /// WebAuthn's limit on a credential id (bytes).
 const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
@@ -90,15 +91,17 @@ pub(crate) fn decode_credential_id(id: &str) -> Result<(Vec<u8>, String), Passke
 
 /// The passkey's P-256 public key coordinates, as stored at registration.
 pub(crate) fn p256_coordinates(passkey: &Passkey) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
-    match &passkey.get_public_key().key {
-        COSEKeyType::EC_EC2(ec2) if ec2.curve == ECDSACurve::SECP256R1 => {
-            let x = <[u8; 32]>::try_from(ec2.x.as_ref())
-                .map_err(|_| PasskeyError::UnsupportedKeyType)?;
-            let y = <[u8; 32]>::try_from(ec2.y.as_ref())
-                .map_err(|_| PasskeyError::UnsupportedKeyType)?;
-            Ok((x, y))
-        }
-        _ => Err(PasskeyError::UnsupportedKeyType),
+    attestable_coordinates(CredentialKey::of(passkey))
+}
+
+/// The key an attestation's `publicKey` can carry. The format holds a P-256
+/// point only (`docs/passkey-credential-attestation.md`), and its released
+/// readers refuse anything else: a new variant answers 422 here until a
+/// format for it is agreed with them.
+fn attestable_coordinates(key: CredentialKey<'_>) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
+    match key {
+        CredentialKey::P256 { x, y } => Ok((*x, *y)),
+        CredentialKey::SignInOnly(_) => Err(PasskeyError::UnsupportedKeyType),
     }
 }
 
@@ -252,5 +255,57 @@ mod tests {
         assert!(decode_credential_id(&too_long).is_err());
         let longest = URL_SAFE_NO_PAD.encode([0u8; MAX_CREDENTIAL_ID_BYTES]);
         assert!(decode_credential_id(&longest).is_ok());
+    }
+
+    /// The attestation format carries a P-256 point and nothing else: every
+    /// other stored key answers 422 `unsupported_key_type`.
+    #[test]
+    fn only_a_p256_key_is_attestable() {
+        use webauthn_rs::prelude::{
+            COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, COSEOKPKey, COSERSAKey, ECDSACurve,
+            EDDSACurve,
+        };
+        let ec2 = |curve, declared, coordinate: usize| COSEKey {
+            type_: declared,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve,
+                x: vec![7u8; coordinate].into(),
+                y: vec![9u8; coordinate].into(),
+            }),
+        };
+        let p256 = ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES256, 32);
+        assert_eq!(
+            attestable_coordinates(CredentialKey::from_cose(&p256)).ok(),
+            Some(([7u8; 32], [9u8; 32]))
+        );
+
+        let others = [
+            ec2(ECDSACurve::SECP384R1, COSEAlgorithm::ES384, 48),
+            ec2(ECDSACurve::SECP521R1, COSEAlgorithm::ES512, 66),
+            ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES384, 32),
+            COSEKey {
+                type_: COSEAlgorithm::EDDSA,
+                key: COSEKeyType::EC_OKP(COSEOKPKey {
+                    curve: EDDSACurve::ED25519,
+                    x: vec![7u8; 32].into(),
+                }),
+            },
+            COSEKey {
+                type_: COSEAlgorithm::RS256,
+                key: COSEKeyType::RSA(COSERSAKey {
+                    n: vec![7u8; 256].into(),
+                    e: [1, 0, 1],
+                }),
+            },
+        ];
+        for key in &others {
+            let refused = attestable_coordinates(CredentialKey::from_cose(key));
+            assert!(
+                matches!(refused, Err(PasskeyError::UnsupportedKeyType)),
+                "{key:?}"
+            );
+        }
+        let response = PasskeyError::UnsupportedKeyType.into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
