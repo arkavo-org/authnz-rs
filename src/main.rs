@@ -50,7 +50,7 @@ use crate::patreon::{
     PatreonOAuthConfig, PatreonState, build_kms_sealer, patreon_link_handler,
     patreon_unlink_handler,
 };
-use authnz_rs::{constants, cwt, keys};
+use authnz_rs::{constants, credential_key, cwt, keys};
 
 mod account;
 #[cfg(test)]

@@ -2591,6 +2591,42 @@ pub(crate) mod tests {
             crate::authn::mint_auth_token(&app_state, &uid, false, Some(&claims), Some(cnf))
                 .unwrap();
         assert!(token.len() < 60 * 1024, "{} bytes", token.len());
+
+        // The same creator enrolling a passkey whose key is the largest the
+        // server budgets for (`credential_key`, no such algorithm is accepted
+        // today). The registration token drops the derived entitlements but
+        // keeps the memberships and the ladder, and its `cnf` carries the
+        // whole key under the longest credential id. Only the size matters,
+        // so the key is opaque bytes.
+        let kid = vec![0x5au8; 1023];
+        let budget_cnf = crate::cwt::Cnf {
+            cose_key: coset::CoseKey {
+                kty: coset::KeyType::Assigned(coset::iana::KeyType::OKP),
+                key_id: kid.clone(),
+                params: vec![(
+                    coset::Label::Int(-2),
+                    ciborium::value::Value::Bytes(vec![
+                        0xa5u8;
+                        crate::credential_key::BUDGET_PUBLIC_KEY_BYTES
+                    ]),
+                )],
+                ..Default::default()
+            },
+            kid,
+        };
+        let token = crate::authn::mint_registration_token(
+            &app_state,
+            &uid,
+            Some(&claims),
+            Some(true),
+            budget_cnf,
+        )
+        .unwrap();
+        // About 34 KiB of the 64 KiB header list. A size for this fixture, not
+        // a bound: it holds one tier per membership, as a patron normally
+        // does, and the tiers within one membership are not capped.
+        assert!(token.len() < 48 * 1024, "{} bytes", token.len());
+        assert!(48 * 1024 < crate::MAX_REQUEST_HEADER_LIST_BYTES as usize);
     }
 
     fn test_jwk() -> Jwk {

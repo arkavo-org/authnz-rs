@@ -90,7 +90,7 @@ contract changes only with the teams that build against it.
 
 | Area | Source | Rules | Contract |
 |---|---|---|---|
-| Passkey registration and sign-in | `authn.rs` | `authn.md` | |
+| Passkey registration and sign-in, credential algorithms | `authn.rs`, `credential_key.rs` | `authn.md` | |
 | OIDC provider, OAuth bounce | `oidc.rs`, `main.rs` | `oidc.md` | `docs/pep-service-clients.md` |
 | Apple sign-in (link-only) | `apple_signin.rs`, `apple_tokens.rs`, `identity.rs` | `federated-signin.md` | |
 | Patreon link and snapshot | `patreon.rs` | `patreon.md` | |

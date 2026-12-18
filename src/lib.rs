@@ -12,6 +12,7 @@ pub mod activity_token;
 pub mod assessment_token;
 pub mod constants;
 pub mod credential_attestation;
+pub mod credential_key;
 pub mod cwt;
 pub mod game_token;
 pub mod keys;
