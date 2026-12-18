@@ -156,7 +156,7 @@ fn passkey_xy(passkey: &Passkey) -> Result<(Vec<u8>, Vec<u8>), WebvhError> {
 fn did_key_coordinates(key: CredentialKey<'_>) -> Result<(Vec<u8>, Vec<u8>), WebvhError> {
     match key {
         CredentialKey::P256 { x, y } => Ok((x.to_vec(), y.to_vec())),
-        CredentialKey::SignInOnly(_) => Err(WebvhError::UnsupportedKeyType),
+        CredentialKey::Unbound(_) => Err(WebvhError::UnsupportedKeyType),
     }
 }
 
@@ -750,8 +750,36 @@ mod log_emit {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    /// Every algorithm registration accepts becomes a `did:key`: a real key
+    /// of each, generated here, goes through the whole conversion.
+    #[test]
+    fn every_algorithm_registration_accepts_becomes_a_did_key() {
+        use crate::credential_key::CredentialKey;
+        use authnz_rs::credential_key::{CredentialAlgorithm, REGISTRATION_ACCEPTS};
+        use p256::elliptic_curve::Generate;
+        use webauthn_rs::prelude::{COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
+        for algorithm in REGISTRATION_ACCEPTS {
+            // A newly accepted algorithm needs its own real key here.
+            assert_eq!(*algorithm, CredentialAlgorithm::Es256);
+            let secret = p256::ecdsa::SigningKey::generate();
+            let point = secret.verifying_key().to_sec1_point(false);
+            let key = COSEKey {
+                type_: COSEAlgorithm::ES256,
+                key: COSEKeyType::EC_EC2(COSEEC2Key {
+                        curve: ECDSACurve::SECP256R1,
+                        x: point.x().expect("x").to_vec().into(),
+                        y: point.y().expect("y").to_vec().into(),
+                }),
+            };
+            let (x, y) = super::did_key_coordinates(CredentialKey::from_cose(&key)).expect("xy");
+            let did = super::cose_p256_to_did_key(&x, &y).expect("a did:key");
+            assert!(did.starts_with("did:key:z"), "{did}");
+        }
+    }
+
     /// Only a P-256 passkey becomes a `did:key`. Any other is logged and
-    /// skipped by `on_passkey_registered`, never fatal to registration.
+    /// skipped by `on_passkey_registered`, never fatal to registration. The
+    /// coordinates here are not a point: this test stops at the choice of key.
     #[test]
     fn only_a_p256_key_becomes_a_did_key() {
         use crate::credential_key::CredentialKey;

@@ -568,7 +568,7 @@ pub fn cnf_from_credential_key(
         .algorithm(coset::iana::Algorithm::ES256)
         .key_id(kid.clone())
         .build(),
-        CredentialKey::SignInOnly(_) => return Err(CwtError::UnsupportedKeyType),
+        CredentialKey::Unbound(_) => return Err(CwtError::UnsupportedKeyType),
     };
 
     Ok(Cnf { cose_key, kid })

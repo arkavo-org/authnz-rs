@@ -2622,7 +2622,9 @@ pub(crate) mod tests {
             budget_cnf,
         )
         .unwrap();
-        // About 34 KiB of the 64 KiB header list.
+        // About 34 KiB of the 64 KiB header list. A size for this fixture, not
+        // a bound: it holds one tier per membership, as a patron normally
+        // does, and the tiers within one membership are not capped.
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
         assert!(48 * 1024 < crate::MAX_REQUEST_HEADER_LIST_BYTES as usize);
     }

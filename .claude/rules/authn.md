@@ -102,7 +102,9 @@ paths:
   (only P-256 EC2 is supported)`, nothing written, the ticket kept. The
   three consumers (the token's `cnf`, the credential attestation, the
   did:key) match every `CredentialKey` variant with no wildcard, so a new
-  bound key does not compile until each has decided. An algorithm joins
+  bound key does not compile until each has decided. Every other key is
+  `Unbound`, which says nothing about sign-in: webauthn-rs 0.5 verifies
+  only ES256, RS256 and EdDSA signatures. An algorithm joins
   `REGISTRATION_ACCEPTS` only when all three bind it, and each is a wire
   contract with another team (the platform's `cnf`,
   `docs/passkey-credential-attestation.md`), never a change here alone.
@@ -120,9 +122,10 @@ paths:
     bind P-384 first, or every authenticator that supports ES384 is refused.
   - Size budgets (`BUDGET_PUBLIC_KEY_BYTES`, `BUDGET_SIGNATURE_BYTES`:
     ML-DSA-87, FIPS 204) are asserted against the request body limit
-    (`edge.rs`) and the worst registration token (75 memberships, a 25-tier
-    ladder and the whole key in `cnf`: about 34 KiB of the 64 KiB header
-    list, `a_patron_token_is_capped_at_75_active_memberships`). No such
+    (`edge.rs`) and a large registration token (75 memberships of one tier
+    each, a 25-tier ladder and the whole key in `cnf`: about 34 KiB of the
+    64 KiB header list, `a_patron_token_is_capped_at_75_active_memberships`).
+    Not a bound: the tiers within one membership are not capped. No such
     algorithm is accepted; the budgets only keep a limit from being set
     below one.
 - Client requests `/register/:username?handle=...&did=...`

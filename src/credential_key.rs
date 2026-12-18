@@ -26,7 +26,7 @@ pub enum CredentialAlgorithm {
     Es512,
     Ed25519,
     Ed448,
-    /// RSA, PKCS#1 v1.5 or PSS, any hash the library verifies.
+    /// RSA, PKCS#1 v1.5 or PSS, any SHA-2 hash.
     Rsa,
     /// The key and the algorithm it declares do not belong together (a P-256
     /// point declared ES384, a coordinate of the wrong length). No
@@ -82,9 +82,11 @@ pub fn registration_accepts(algorithm: CredentialAlgorithm) -> bool {
 pub enum CredentialKey<'a> {
     /// ES256: a P-256 point, 32-byte coordinates.
     P256 { x: &'a [u8; 32], y: &'a [u8; 32] },
-    /// A key the library verifies at sign-in and nothing else reads: it has
-    /// no `cnf`, no credential attestation and no did:key.
-    SignInOnly(CredentialAlgorithm),
+    /// A key nothing but sign-in reads: it has no `cnf`, no credential
+    /// attestation and no did:key. This says nothing about whether sign-in
+    /// works: that is the library's to decide, and webauthn-rs 0.5 verifies
+    /// only ES256, RS256 and EdDSA signatures.
+    Unbound(CredentialAlgorithm),
 }
 
 impl<'a> CredentialKey<'a> {
@@ -106,13 +108,25 @@ impl<'a> CredentialKey<'a> {
                         _ => CredentialAlgorithm::Mismatched,
                     }
                 }
-                (ECDSACurve::SECP384R1, COSEAlgorithm::ES384) => CredentialAlgorithm::Es384,
-                (ECDSACurve::SECP521R1, COSEAlgorithm::ES512) => CredentialAlgorithm::Es512,
+                (ECDSACurve::SECP384R1, COSEAlgorithm::ES384)
+                    if ec2.x.len() == 48 && ec2.y.len() == 48 =>
+                {
+                    CredentialAlgorithm::Es384
+                }
+                (ECDSACurve::SECP521R1, COSEAlgorithm::ES512)
+                    if ec2.x.len() == 66 && ec2.y.len() == 66 =>
+                {
+                    CredentialAlgorithm::Es512
+                }
                 _ => CredentialAlgorithm::Mismatched,
             },
             COSEKeyType::EC_OKP(okp) => match (&okp.curve, &key.type_) {
-                (EDDSACurve::ED25519, COSEAlgorithm::EDDSA) => CredentialAlgorithm::Ed25519,
-                (EDDSACurve::ED448, COSEAlgorithm::EDDSA) => CredentialAlgorithm::Ed448,
+                (EDDSACurve::ED25519, COSEAlgorithm::EDDSA) if okp.x.len() == 32 => {
+                    CredentialAlgorithm::Ed25519
+                }
+                (EDDSACurve::ED448, COSEAlgorithm::EDDSA) if okp.x.len() == 57 => {
+                    CredentialAlgorithm::Ed448
+                }
                 _ => CredentialAlgorithm::Mismatched,
             },
             COSEKeyType::RSA(_) => match key.type_ {
@@ -125,13 +139,13 @@ impl<'a> CredentialKey<'a> {
                 _ => CredentialAlgorithm::Mismatched,
             },
         };
-        Self::SignInOnly(algorithm)
+        Self::Unbound(algorithm)
     }
 
     pub fn algorithm(&self) -> CredentialAlgorithm {
         match self {
             Self::P256 { .. } => CredentialAlgorithm::Es256,
-            Self::SignInOnly(algorithm) => *algorithm,
+            Self::Unbound(algorithm) => *algorithm,
         }
     }
 }
@@ -248,8 +262,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only ES256 on P-256 with 32-byte coordinates is ever more than a
-    /// sign-in key.
+    /// Only ES256 on P-256 with 32-byte coordinates is ever bound.
     #[test]
     fn nothing_but_es256_p256_is_bound() {
         for algorithm in CredentialAlgorithm::ALL {
@@ -274,6 +287,11 @@ pub(crate) mod tests {
             // A P-256 point with a short or long coordinate.
             ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES256, 31),
             ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES256, 33),
+            // Any other curve with a coordinate of another curve's length.
+            ec2(ECDSACurve::SECP384R1, COSEAlgorithm::ES384, 32),
+            ec2(ECDSACurve::SECP521R1, COSEAlgorithm::ES512, 48),
+            okp(EDDSACurve::ED25519, COSEAlgorithm::EDDSA, 0),
+            okp(EDDSACurve::ED448, COSEAlgorithm::EDDSA, 32),
             okp(EDDSACurve::ED25519, COSEAlgorithm::ES256, 32),
             rsa(COSEAlgorithm::ES256),
             rsa(COSEAlgorithm::EDDSA),
@@ -282,14 +300,14 @@ pub(crate) mod tests {
         for key in &mismatched {
             assert_eq!(
                 CredentialKey::from_cose(key),
-                CredentialKey::SignInOnly(CredentialAlgorithm::Mismatched),
+                CredentialKey::Unbound(CredentialAlgorithm::Mismatched),
                 "{key:?}"
             );
         }
     }
 
     #[test]
-    fn every_rsa_scheme_the_library_verifies_reads_as_rsa() {
+    fn every_rsa_scheme_reads_as_rsa() {
         for declared in [
             COSEAlgorithm::RS256,
             COSEAlgorithm::RS384,
@@ -300,7 +318,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(
                 CredentialKey::from_cose(&rsa(declared)),
-                CredentialKey::SignInOnly(CredentialAlgorithm::Rsa)
+                CredentialKey::Unbound(CredentialAlgorithm::Rsa)
             );
         }
     }
@@ -320,14 +338,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// An accepted algorithm is one every consumer binds, so it is never a
-    /// sign-in-only key.
+    /// An accepted algorithm is never an unbound key here. That each
+    /// consumer really converts it is tested beside the consumer:
+    /// `every_algorithm_registration_accepts_has_a_cnf` (`cwt.rs`),
+    /// `every_algorithm_registration_accepts_is_attestable` (`passkeys.rs`)
+    /// and `every_algorithm_registration_accepts_becomes_a_did_key`
+    /// (`webvh.rs`).
     #[test]
     fn every_accepted_algorithm_is_bound() {
         for algorithm in REGISTRATION_ACCEPTS {
             let key = sample(*algorithm);
             assert!(
-                !matches!(CredentialKey::from_cose(&key), CredentialKey::SignInOnly(_)),
+                !matches!(CredentialKey::from_cose(&key), CredentialKey::Unbound(_)),
                 "{}",
                 algorithm.label()
             );

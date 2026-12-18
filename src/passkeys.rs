@@ -101,7 +101,7 @@ pub(crate) fn p256_coordinates(passkey: &Passkey) -> Result<([u8; 32], [u8; 32])
 fn attestable_coordinates(key: CredentialKey<'_>) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
     match key {
         CredentialKey::P256 { x, y } => Ok((*x, *y)),
-        CredentialKey::SignInOnly(_) => Err(PasskeyError::UnsupportedKeyType),
+        CredentialKey::Unbound(_) => Err(PasskeyError::UnsupportedKeyType),
     }
 }
 
@@ -257,8 +257,40 @@ mod tests {
         assert!(decode_credential_id(&longest).is_ok());
     }
 
+    /// Every algorithm registration accepts gives the attestation its key: a
+    /// real key of each, generated here, comes out as the same point, and the
+    /// point is on the curve the format names.
+    #[test]
+    fn every_algorithm_registration_accepts_is_attestable() {
+        use authnz_rs::credential_key::{CredentialAlgorithm, REGISTRATION_ACCEPTS};
+        use p256::elliptic_curve::Generate;
+        use webauthn_rs::prelude::{COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
+        for algorithm in REGISTRATION_ACCEPTS {
+            // A newly accepted algorithm needs its own real key here.
+            assert_eq!(*algorithm, CredentialAlgorithm::Es256);
+            let secret = p256::ecdsa::SigningKey::generate();
+            let point = secret.verifying_key().to_sec1_point(false);
+            let key = COSEKey {
+                type_: COSEAlgorithm::ES256,
+                key: COSEKeyType::EC_EC2(COSEEC2Key {
+                        curve: ECDSACurve::SECP256R1,
+                        x: point.x().expect("x").to_vec().into(),
+                        y: point.y().expect("y").to_vec().into(),
+                }),
+            };
+            let (x, y) = attestable_coordinates(CredentialKey::from_cose(&key)).expect("attestable");
+            assert_eq!(x.as_slice(), point.x().expect("x").as_slice());
+            assert_eq!(y.as_slice(), point.y().expect("y").as_slice());
+            let mut sec1 = vec![4u8];
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            p256::PublicKey::from_sec1_bytes(&sec1).expect("a P-256 point");
+        }
+    }
+
     /// The attestation format carries a P-256 point and nothing else: every
-    /// other stored key answers 422 `unsupported_key_type`.
+    /// other stored key answers 422 `unsupported_key_type`. The coordinates
+    /// here are not a point: this test stops at the choice of key.
     #[test]
     fn only_a_p256_key_is_attestable() {
         use webauthn_rs::prelude::{
