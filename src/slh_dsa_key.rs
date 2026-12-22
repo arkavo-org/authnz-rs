@@ -1,4 +1,4 @@
-//! SLH-DSA `AKP` key validation, research only (#202).
+//! SLH-DSA `AKP` key structural checks, research only (#202).
 //!
 //! Implements the key checks of `draft-ietf-cose-sphincs-plus-13`
 //! (Section 4 and Section 7.3), published 2026-12-20, IESG approved, not yet
@@ -15,7 +15,12 @@
 //!
 //! Not implemented here: recomputing `PK.root` from `SK.seed` and `PK.seed`,
 //! which the draft ties to FIPS 205's regeneration path and which needs an
-//! SLH-DSA implementation this crate does not depend on.
+//! SLH-DSA implementation this crate does not depend on. So a key that
+//! passes is structurally checked, not proven: it is not signing ready.
+//! Before any signing integration, choose a FIPS 205 private-key possession
+//! assurance path; if it is regeneration, add a test with an altered
+//! `SK.seed` and unchanged embedded public bytes, and test real SHA2 and
+//! SHAKE keys against the draft's Appendix B.
 //!
 //! Nothing calls this module: no verifier, mint or key store. The COSE
 //! values are still `TBD1`/`TBD2` (requested -61/-62) and the JOSE names are
@@ -135,17 +140,63 @@ impl fmt::Debug for AkpParams<'_> {
     }
 }
 
-/// A key that passed every check. The algorithm comes from the key's `alg`.
+/// A key whose parameters passed the structural checks of Section 4 and
+/// Section 7.3: `alg`, lengths, and `priv` carrying `pub`. **Not signing
+/// ready**: nothing here shows possession of the private key, because
+/// `PK.root` is not recomputed from `SK.seed` and `PK.seed`. Before any
+/// signing integration, pick a FIPS 205 private-key possession assurance
+/// path and test it against real keys (draft Appendix B).
+///
+/// Fields are private, so a value of this type can only come from
+/// [`validate_key`] or [`validate_public_key`], and cannot be changed after:
+///
+/// ```compile_fail
+/// use authnz_rs::slh_dsa_key::{SlhDsaAlg, StructurallyCheckedSlhDsaKey};
+/// let _ = StructurallyCheckedSlhDsaKey {
+///     alg: SlhDsaAlg::Sha2_128s,
+///     public_key: &[0u8; 5],
+///     private_key: None,
+/// };
+/// ```
+///
+/// ```compile_fail
+/// use authnz_rs::slh_dsa_key::{validate_key, AkpParams, SlhDsaAlg};
+/// let pk = [0u8; 32];
+/// let mut key = validate_key(AkpParams {
+///     alg: Some("SLH-DSA-SHA2-128s"),
+///     public_key: Some(&pk),
+///     private_key: None,
+/// })
+/// .unwrap();
+/// key.alg = SlhDsaAlg::Shake128s;
+/// ```
 #[derive(Clone, Copy)]
-pub struct ValidSlhDsaKey<'a> {
-    pub alg: SlhDsaAlg,
-    pub public_key: &'a [u8],
-    pub private_key: Option<&'a [u8]>,
+pub struct StructurallyCheckedSlhDsaKey<'a> {
+    alg: SlhDsaAlg,
+    public_key: &'a [u8],
+    private_key: Option<&'a [u8]>,
 }
 
-impl fmt::Debug for ValidSlhDsaKey<'_> {
+impl<'a> StructurallyCheckedSlhDsaKey<'a> {
+    /// The algorithm, from the key's `alg`.
+    pub fn alg(&self) -> SlhDsaAlg {
+        self.alg
+    }
+
+    /// `pub`: `PK.seed || PK.root`, `2n` bytes.
+    pub fn public_key(&self) -> &'a [u8] {
+        self.public_key
+    }
+
+    /// `priv`, when the key carried one: `4n` bytes ending in `pub`.
+    pub fn private_key(&self) -> Option<&'a [u8]> {
+        self.private_key
+    }
+}
+
+impl fmt::Debug for StructurallyCheckedSlhDsaKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ValidSlhDsaKey")
+        f.debug_struct("StructurallyCheckedSlhDsaKey")
             .field("alg", &self.alg)
             .field("public_key_len", &self.public_key.len())
             .field("private_key", &self.private_key.map(|_| "<redacted>"))
@@ -153,8 +204,11 @@ impl fmt::Debug for ValidSlhDsaKey<'_> {
     }
 }
 
-/// Validate a key pair or a public key (Section 7.3).
-pub fn validate_key(params: AkpParams<'_>) -> Result<ValidSlhDsaKey<'_>, SlhDsaKeyError> {
+/// Check a key pair or a public key (Section 4 and 7.3). Structural only:
+/// see [`StructurallyCheckedSlhDsaKey`].
+pub fn validate_key(
+    params: AkpParams<'_>,
+) -> Result<StructurallyCheckedSlhDsaKey<'_>, SlhDsaKeyError> {
     let alg = params.alg.ok_or(SlhDsaKeyError::MissingAlg)?;
     let alg = SlhDsaAlg::from_jose_name(alg).ok_or(SlhDsaKeyError::UnsupportedAlg)?;
 
@@ -180,7 +234,7 @@ pub fn validate_key(params: AkpParams<'_>) -> Result<ValidSlhDsaKey<'_>, SlhDsaK
         }
     }
 
-    Ok(ValidSlhDsaKey {
+    Ok(StructurallyCheckedSlhDsaKey {
         alg,
         public_key,
         private_key: params.private_key,
@@ -189,7 +243,9 @@ pub fn validate_key(params: AkpParams<'_>) -> Result<ValidSlhDsaKey<'_>, SlhDsaK
 
 /// Validate a key that must be public only: `priv` MUST NOT be present
 /// (Section 4), for example a key fetched from a published key set.
-pub fn validate_public_key(params: AkpParams<'_>) -> Result<ValidSlhDsaKey<'_>, SlhDsaKeyError> {
+pub fn validate_public_key(
+    params: AkpParams<'_>,
+) -> Result<StructurallyCheckedSlhDsaKey<'_>, SlhDsaKeyError> {
     if params.private_key.is_some() {
         return Err(SlhDsaKeyError::PrivateKeyInPublicKey);
     }
@@ -229,8 +285,10 @@ mod tests {
         let (sk, pk) = key_pair();
         for (name, alg) in [(SHA2, SlhDsaAlg::Sha2_128s), (SHAKE, SlhDsaAlg::Shake128s)] {
             let key = validate_key(params(Some(name), Some(&pk), Some(&sk))).unwrap();
-            assert_eq!(key.alg, alg);
-            assert_eq!(key.alg.jose_name(), name);
+            assert_eq!(key.alg(), alg);
+            assert_eq!(key.alg().jose_name(), name);
+            assert_eq!(key.public_key(), pk.as_slice());
+            assert_eq!(key.private_key(), Some(sk.as_slice()));
         }
     }
 
@@ -247,7 +305,7 @@ mod tests {
         let (sk, pk) = key_pair();
         let a = validate_key(params(Some(SHA2), Some(&pk), Some(&sk))).unwrap();
         let b = validate_key(params(Some(SHAKE), Some(&pk), Some(&sk))).unwrap();
-        assert_ne!(a.alg, b.alg);
+        assert_ne!(a.alg(), b.alg());
     }
 
     #[test]
