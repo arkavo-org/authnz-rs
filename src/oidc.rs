@@ -683,8 +683,11 @@ impl RefreshSession {
     fn note_spent(&mut self, old: String) {
         // Now, not when the request came: the grace counts from here.
         let now = Utc::now().timestamp();
+        // A duplicate request can leave a spent token named as the current
+        // one. While it is, its entry stays: `accepts` goes by it.
+        let current = &self.current;
         self.recent
-            .retain(|(_, at)| now - at <= REFRESH_REUSE_GRACE_SECONDS);
+            .retain(|(h, at)| h == current || now - at <= REFRESH_REUSE_GRACE_SECONDS);
         self.recent.push((old, now));
     }
 }
@@ -4802,6 +4805,15 @@ pub(crate) mod tests {
         let id = session_id(&third);
         assert!(g.store.rotate_session(&id, &unfinished).await.unwrap());
         let fourth = g.refresh(&third).await.expect("the new token is good");
+
+        // Named current by a duplicate request, long ago: the token given
+        // after it is good until its own rotation is finished.
+        let mut overtaken = g.session(&fourth).await.unwrap();
+        let (spent, good) = (g.store.hash_token(&third), g.store.hash_token(&fourth));
+        overtaken.current = spent.clone();
+        overtaken.recent = vec![(spent, 0)];
+        overtaken.note_spent(good.clone());
+        assert!(overtaken.accepts(&good));
 
         // Long after the rotation it is reuse, and ends the session.
         g.let_the_grace_pass(&fourth).await;
