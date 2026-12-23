@@ -501,6 +501,25 @@ impl RefreshTokenStore {
         Ok(())
     }
 
+    /// Store the token hashed `token_hash` again after a failed take, unless
+    /// it is still there. Redis only: a take from local memory cannot fail.
+    async fn put_back(&self, token_hash: &str, record: &RefreshTokenRecord) -> Result<(), String> {
+        let ttl = (record.expires_at - Utc::now().timestamp()).max(1);
+        let value = serde_json::to_string(record).map_err(|e| e.to_string())?;
+        let _: Option<String> = self
+            .redis
+            .set(
+                format!("oidc:refresh:{token_hash}"),
+                value,
+                Some(fred::types::Expiration::EX(ttl)),
+                Some(fred::types::SetOptions::NX),
+                false,
+            )
+            .await
+            .map_err(|e| format!("Redis set failed for refresh token: {e}"))?;
+        Ok(())
+    }
+
     /// Read `token` without spending it.
     pub async fn peek(&self, token: &str) -> Result<Option<RefreshTokenRecord>, String> {
         let token_hash = self.hash_token(token);
@@ -650,6 +669,14 @@ impl RefreshSession {
         let mac = Hmac::<Sha256>::new_from_slice(self.key.as_bytes());
         mac.expect("HMAC accepts a key of any length")
             .chain_update(body)
+    }
+
+    /// Whether the token hashed `hash` is one to refresh with: the current
+    /// one. A stored token that is not was put back or left behind by a
+    /// failure. While the current one is listed as spent, its rotation was
+    /// not finished, and the token it gave is good too.
+    fn accepts(&self, hash: &str) -> bool {
+        self.current == hash || self.recent.iter().any(|(h, _)| *h == self.current)
     }
 
     /// The token hashed `old` is about to be spent.
@@ -1917,11 +1944,16 @@ async fn handle_refresh_token_grant(
         )
         .await;
     }
+    let r_hash = refresh_store.hash_token(r_token);
     // `None` for a session from before 0.60.0, which gets one below.
     let session = match &record.session_id {
         None => None,
         Some(id) => match refresh_store.session(id).await {
-            Ok(Some(session)) => Some(session),
+            Ok(Some(session)) if session.accepts(&r_hash) => Some(session),
+            Ok(Some(_)) => {
+                discard(&refresh_store, r_token).await;
+                return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+            }
             Ok(None) => {
                 return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
             }
@@ -2136,7 +2168,12 @@ async fn handle_refresh_token_grant(
     }
     if !opens {
         session = match refresh_store.session(&session_id).await {
-            Ok(Some(session)) => session,
+            Ok(Some(session)) if session.accepts(&r_hash) => session,
+            Ok(Some(_)) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                discard(&refresh_store, r_token).await;
+                return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+            }
             // Ended while this request was under way.
             Ok(None) => {
                 discard(&refresh_store, &new_refresh_token).await;
@@ -2148,7 +2185,7 @@ async fn handle_refresh_token_grant(
             }
         };
     }
-    session.note_spent(refresh_store.hash_token(r_token));
+    session.note_spent(r_hash.clone());
     let recorded = if opens {
         session.current = refresh_store.hash_token(&new_refresh_token);
         let opened = refresh_store.open_session(&session_id, &session).await;
@@ -2182,10 +2219,15 @@ async fn handle_refresh_token_grant(
             return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
         }
         // It may have been spent and only the reply lost: put it back, so
-        // that the client can retry with it.
+        // that the client can retry with it. Not when another request has
+        // rotated it or ended the session; should one do so just now, the
+        // session no longer accepts it.
         Err(e) => {
-            if let Err(e) = refresh_store.insert(r_token, record).await {
-                warn!("refresh_token grant: the token was not restored: {e}");
+            let current = refresh_store.session(&session_id).await;
+            if matches!(current, Ok(Some(s)) if s.current == r_hash)
+                && let Err(e) = refresh_store.put_back(&r_hash, &record).await
+            {
+                warn!("refresh_token grant: the token was not put back: {e}");
             }
             return refresh_store_unavailable("spend", &e);
         }
@@ -4638,6 +4680,17 @@ pub(crate) mod tests {
         cache.invalidate(user).await;
         assert!(!cache.is_unlinked(user).await);
 
+        // Put back only where it is gone.
+        let kept = g.issue(0).await;
+        let hash = g.store.hash_token(&kept);
+        let mut record = g.store.take(&kept).await.unwrap().unwrap();
+        g.store.put_back(&hash, &record).await.unwrap();
+        record.scopes = "changed".into();
+        g.store.put_back(&hash, &record).await.unwrap();
+        let stored = g.store.peek(&kept).await.unwrap().unwrap();
+        assert_eq!(stored.scopes, "openid offline_access");
+        assert!(g.refresh(&kept).await.is_ok());
+
         // An outage is 503, and so is a token held here whose session was
         // ended in Redis.
         let kept = g.issue(0).await;
@@ -4728,6 +4781,33 @@ pub(crate) mod tests {
             serde_json::to_value(session).unwrap()
         );
         g.refresh(&token).await.expect("the session goes on");
+    }
+
+    /// A stored token is good only while its session says so: one put back
+    /// after another request rotated it is not, and the token of a rotation
+    /// whose last write failed is.
+    #[tokio::test]
+    async fn a_stored_token_is_good_only_while_its_session_accepts_it() {
+        let g = RefreshGrant::new().await;
+        let first = g.issue(0).await;
+        let record = g.store.peek(&first).await.unwrap().unwrap();
+        let second = g.refresh(&first).await.unwrap();
+        g.store.insert(&first, record.clone()).await.unwrap();
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert!(g.store.peek(&first).await.unwrap().is_none());
+        let third = g.refresh(&second).await.expect("the session goes on");
+
+        let mut unfinished = g.session(&third).await.unwrap();
+        unfinished.current = g.store.hash_token(&second);
+        let id = session_id(&third);
+        assert!(g.store.rotate_session(&id, &unfinished).await.unwrap());
+        let fourth = g.refresh(&third).await.expect("the new token is good");
+
+        // Long after the rotation it is reuse, and ends the session.
+        g.let_the_grace_pass(&fourth).await;
+        g.store.insert(&first, record).await.unwrap();
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert_eq!(g.refresh(&fourth).await, invalid_grant());
     }
 
     /// Only a token its session issued says anything about it: one that

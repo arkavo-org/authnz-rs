@@ -51,7 +51,9 @@ paths:
   - The grant is peek → checks → mint → store the new token → read the old
     token and the session again → record the old one as spent → `GETDEL` it →
     record the new one. A failure before the take leaves the old token good,
-    one of the take puts it back; whoever loses the take gets `invalid_grant`
+    a failed take puts it back (`NX`, and only while the session still names
+    it as current); a stored token its session does not accept
+    (`RefreshSession::accepts`) is refused like a spent one; whoever loses the take gets `invalid_grant`
     and its new token is removed. The second read matters: minting takes
     seconds, and a session written from the first would undo a rotation that
     came between.
