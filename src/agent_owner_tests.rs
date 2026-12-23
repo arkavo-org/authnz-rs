@@ -796,8 +796,14 @@ async fn the_version_never_goes_down_whoever_claims_the_key() {
                 "revoked" => assert_eq!(p.revoke(&firsts, &a).await, StatusCode::NO_CONTENT),
                 "expired" => p.expire(&a).await,
                 _ => {
+                    let now = Utc::now().timestamp();
+                    let deletion = format!("{first}.{}", "a".repeat(32));
+                    p.store
+                        .tombstone_account(&first, &deletion, None, now)
+                        .await
+                        .unwrap();
                     // Twice, as the sweep repeats.
-                    for now in [Utc::now().timestamp(), Utc::now().timestamp() + 1] {
+                    for now in [now, now + 1] {
                         let swept = p.store.revoke_and_scrub_delegations_of(&first, now).await;
                         assert_eq!(swept.unwrap(), 1, "{case}");
                     }
