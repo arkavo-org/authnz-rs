@@ -131,6 +131,12 @@ holds only what applies across modules.
 - **A "recent passkey assertion" check reads `cwt::passkey_assertion_time`**
   (`auth_time`, else `iat`), never `iat` alone: a renewed token must not
   pass for a fresh sign-in.
+- **The ~99-year registration token is not a sign-in.** A route that acts
+  for a signed-in person verifies its token with
+  `authn::verify_passkey_sign_in` (or `agent::verify_passkey_auth_token`),
+  never `verify_inbound_account_token` alone. Only `POST /session` and
+  passkey enrollment take the registration token, within 300 s of
+  registration.
 - **`cwt::verify` refuses any protected content type and any `typ` claim.**
   Every purpose token (owner-KAS, game, activity, credential attestation) is typed so
   it can never pass as a sign-in token. Keep any new verifier refusing
@@ -169,6 +175,12 @@ holds only what applies across modules.
   (`SessionId::log_ref`), `MARKET_LOOKUP_TOKEN`, tokens. Never log an
   activity-log pseudonym either: beside an account it is the link that
   deleting the account must erase.
+- **Text a caller chose goes into a log line only through
+  `edge::loggable`** (escaped, cut), and a 5xx body never carries a storage
+  or session error's text: log it, answer a fixed string.
+- **A mint reads the `credentials` row once**, with
+  `DynamoDBStore::get_user_for_mint`, which carries what the derived
+  entitlements need.
 - **authnz-rs carries no branding.** Any organization can deploy it; logos
   and page text come from operator files, never from the repository.
 - **Test keys, claims and fixtures are generated in test setup**, never

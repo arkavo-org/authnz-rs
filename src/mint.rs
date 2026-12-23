@@ -147,7 +147,7 @@ pub(crate) async fn live_account(
         warn!("audit {name} outcome=rate_limited user_id={user_id}");
         return Err(rate_limited(retry_after));
     }
-    match app_state.db_store.get_user_by_id(user_id).await {
+    match app_state.db_store.get_user_for_mint(user_id).await {
         Ok(Some(user)) => Ok(user),
         Ok(None) => {
             warn!("audit {name} outcome=unauthorized reason=account_gone {caller}");

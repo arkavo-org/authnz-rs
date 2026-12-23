@@ -238,8 +238,9 @@ not only the one that linked.
   `last_renewed_at`, `generation` (N), `credential_hash` (B, SHA-256 of the
   credential string), `expires_at` (= `assertion_at + 86400`, for a future
   DynamoDB TTL; TTL is not enabled on `prod-identity-links` today). Ended
-  sessions are deleted when a renewal is refused; the account-deletion sweep
-  deletes them with the other link rows.
+  sessions are retired in place (`ended_at` set; the key and the credential
+  removed), so the token that opened one cannot open it again; the
+  account-deletion sweep deletes them with the other link rows.
 - `sessionId` = UUID v8 from the first 16 bytes of
   SHA-256(`arkavo-session-id-v1` || cti).
 - Renewal order: read the row; verify the signature (before anything that

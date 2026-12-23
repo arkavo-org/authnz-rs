@@ -185,11 +185,10 @@ paths:
   different user returns `DynamoDBError::LinkConflict` (HTTP 409 upstream).
 - **Patreon link** (`patreon#<patreon_user_id>`): deleted on `user_id = :uid`
   by `DELETE /oauth/patreon/link` and by a relink to a different Patreon
-  account (#97; `delete_identity_link_if_owned`), both before the
-  `patreon_tokens` row changes: that row's `patreon_user_id` is the only
-  pointer to it. A link that fails after claiming its row deletes it again
-  and restores the replaced one (best effort). Rows orphaned by relinks before #97 remain until the
-  account is deleted.
+  account (#97), each in one `TransactWriteItems` with the `patreon_tokens`
+  row that points to it (`db/patreon_links.rs`): that row's
+  `patreon_user_id` is the only pointer to it. Rows orphaned by relinks
+  before #97 remain until the account is deleted.
 - **Sign in with Apple token** (optional, Apple rows only; `db/apple_tokens.rs`):
   token_client_id (String, the bundle id / Service ID the token was issued
   to; revocation presents it), token_wrapped_dek (Binary, DEK wrapped by
@@ -222,7 +221,7 @@ paths:
   `attribute_not_exists(link_pk) OR user_id = :uid`, followed by an
   `is_account_live` re-check that deletes the link if the account died
   meanwhile. It holds no `token_*` attribute, so the sweep's
-  `delete_identity_links_of` removes it. Read with `app_store_link_owner`
+  `clear_identity_links_of` removes it. Read with `app_store_link_owner`
   (consistent). The state lives on the `credentials` row, not here.
 - **market.arkavo.com purchase link** (#141; `db/market.rs`): `link_pk =
   market#<checkoutSessionId>`, `provider = market`, `user_id`, `created_at`
@@ -230,7 +229,7 @@ paths:
   written by one `UpdateItem` on `attribute_not_exists(link_pk) OR user_id =
   :uid`; a link naming a non-live account moves on `user_id = :from`. Then
   the id is added to the account's `market_links`. No `token_*` attribute, so
-  the sweep's `delete_identity_links_of` removes it, which frees the purchase
+  the sweep's `clear_identity_links_of` removes it, which frees the purchase
   for another account. Nothing about the purchase is stored here: the
   market is asked at every mint. Read with `market_link_owner` (consistent).
 - **Passkey index** (#104; `db/passkeys.rs`): `link_pk = passkey#<base64url
@@ -240,7 +239,7 @@ paths:
   (user_id = :uid AND attribute_not_exists(revoked_at))`. Never deleted: the
   deletion sweep's link step skips `provider = passkey`
   (`(attribute_not_exists(provider) OR provider <> :passkey)`, in the scan
-  filter and the delete condition) and `revoke_passkey_links_of` sets
+  filter and the delete condition) and the same scan sets
   `revoked_at = if_not_exists(revoked_at, deleted_at)`. Read by
   `GET /passkeys/credentials/:id/status` (consistent), never by sign-in.
 - **Passkey session** (#108; `db/session.rs`): `link_pk = session#<session
@@ -259,10 +258,14 @@ paths:
   lost only on `age_range_rev` re-mints once from the new row.
   `POST /age-range` sets `age_range_tdf` and `ADD age_range_rev 1` on
   `attribute_exists(link_pk) AND attribute_not_exists(ended_at) AND user_id =
-  :uid`. Retiring removes both. Deleted on
-  sign-out and on a refused renewal that ends it (expired, reused,
-  account deleted). No `token_*` attribute and not `provider = passkey`, so
-  the sweep's `delete_identity_links_of` removes it. Read consistently by
+  :uid`. Retiring removes both. **Retired**
+  (`ended_at` set, key and credential removed), not deleted, on sign-out and
+  on a refused renewal that ends it (expired, reused, account deleted), so
+  the token that opened it cannot open it again. A put or a rotation whose
+  condition fails on a row that already holds this call's own random
+  credential hash is the SDK's retry after a lost reply: a success, not a
+  conflict and never reuse. No `token_*` attribute and not `provider = passkey`, so
+  the sweep's `clear_identity_links_of` removes it. Read consistently by
   `get_session`, never by sign-in.
 - **Game session** (#151, 0.36.0; `db/game_session.rs`): `link_pk =
   game-session#<game session id>`, `provider = game-session`, `subject` =
@@ -272,7 +275,7 @@ paths:
   a TTL that is not enabled yet). Written once by `POST /game/session` on
   `attribute_not_exists(link_pk)` and never updated; an open takes back
   only a row it wrote. Deleted by `POST /game/session/end`, by
-  `POST /session/signout` and by the sweep's `delete_identity_links_of`. A
+  `POST /session/signout` and by the sweep's `clear_identity_links_of`. A
   row past its deadline stays, refused. Read consistently by
   `get_game_session`, only by the game-token mint and the two routes that
   end it.
@@ -291,7 +294,7 @@ paths:
     row: `retired_at` is set (`if_not_exists`), `bundle` and the push token
     are removed, and `user_id` is kept, so a route id never passes to another
     account. The sweep's link step skips these rows (`NOT_KEPT_LINK`, like
-    passkey rows), and `retire_owner_kas_routes_of` retires them.
+    passkey rows) but retires them in the same scan.
   - **Reads:** `get_owner_kas_route`, consistent. No sign-in path reads it.
 - **Moderators' alert phones** (0.59.0; `db/moderator_push.rs`): **one
   item**, `link_pk = moderator-push#devices`, `provider = moderator-push`,
@@ -312,7 +315,7 @@ paths:
   :uid` when Patreon says the account no longer owns it, when a relink
   owns another campaign or none, and on unlink (#97). Read in batches of
   100 (`BatchGetItem`, eventually consistent) for patrons' `creator_sub`.
-  The deletion sweep's `delete_identity_links_of` removes it. No sign-in
+  The deletion sweep's `clear_identity_links_of` removes it. No sign-in
   path reads it.
 - **PII**: Deliberately minimal. No email, display name, relay address, or
   `real_user_status` is stored here, even if the IdP returns them. A sealed
@@ -362,7 +365,8 @@ paths:
   delegation; revocation (`revoked_at`, `state_version + 1`) on the owner and
   version read. No `TransactWriteItems`.
 - **GSI**: root_user_id-index (partition key: root_user_id) — list/count a
-  user's agents
+  user's agents, and find the children of a revoked agent (never a table
+  scan: every delegation carries its root)
 
 ### guardians table
 - **Primary Key**: guardian_id (String/UUID) - a UUID (version 8) derived
@@ -378,12 +382,16 @@ paths:
 - **Writes**: enrollment is `attribute_not_exists(guardian_id)` (one key, one
   row, forever); revocation and the signature-clock advance are conditional
   updates keyed on `guardian_id` and (for revocation) `owner`.
+- **Reads**: `get_guardian`; `list_guardians_of` (`GET /guardians`) scans, as
+  the table has no `owner` index and holds a handful of rows. The deletion
+  sweep has its own scan (`revoke_and_scrub_guardians_of`).
 
 ### patreon_tokens table
 - **Primary Key**: user_id (String/UUID) - One row per arkavo user; re-link
-  overwrites in place. Deleted by `DELETE /oauth/patreon/link` (#97; on the
-  same `patreon_user_id` and `linked_at`, after the link rows it points to)
-  and by account deletion. A token rotation's whole-row put is conditional
+  overwrites in place. Written by a link and deleted by
+  `DELETE /oauth/patreon/link` (#97), each conditional on the
+  `patreon_user_id` and `linked_at` it read and in one transaction with the
+  `identity_links` rows it points to; also deleted by account deletion. A token rotation's whole-row put is conditional
   on the same `patreon_user_id` and `linked_at`, so it never recreates an
   unlinked row or overwrites a relink.
 - **Attributes**:

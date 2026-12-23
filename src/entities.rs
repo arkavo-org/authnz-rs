@@ -70,7 +70,7 @@ pub async fn get_entity(
     let rep = match parse_entity_id(&id)? {
         EntityId::Person(uid) => {
             let u = db
-                .get_user_by_id(&uid)
+                .get_user_for_mint(&uid)
                 .await
                 .map_err(|e| EntityError::Database(Box::new(e)))?
                 .ok_or(EntityError::NotFound)?;
@@ -233,7 +233,11 @@ impl IntoResponse for EntityError {
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Service setup incomplete: {} table not configured", table),
                 ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+                // The details are for the log, never for the caller.
+                e => {
+                    log::error!("storage failure: {e}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Database error".into())
+                }
             },
         };
         (status, body).into_response()

@@ -585,6 +585,56 @@ mod app_store_source {
         assert!(f.derived().await.is_empty());
     }
 
+    /// A mint reads the account row once: what decides the derived
+    /// entitlements comes with it, and decides them as a second read would.
+    #[tokio::test]
+    async fn a_mint_reads_the_account_row_once() {
+        let Some(mut f) = Fixture::new().await else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        put(
+            &f,
+            &record(&unique_otid(), Environment::Production, now + 3600, now),
+            GraceUpdate::Keep,
+        )
+        .await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        f.state.db_store = Arc::new(f.store.counting_get_items(reads.clone()));
+        f.state.app_store = Arc::new(Some(AppStoreConfig::for_tests(Vec::new())));
+        f.state.publisher = Arc::new(None);
+        let person = async || {
+            let row = f.state.db_store.get_user_for_mint(&f.user_id).await;
+            AuthenticatedUser::person(&row.unwrap().unwrap())
+        };
+
+        let user = person().await;
+        let claims = crate::oidc::arkavo_user_claims(&f.state, &f.patreon, &user).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(claims, f.claims().await);
+        let publish = crate::constants::ENTITLEMENT_CREATOR_PUBLISH;
+        assert!(claims.derived_entitlements.iter().any(|e| e == publish));
+
+        // The registration token's claims decide nothing derived.
+        reads.store(0, Ordering::SeqCst);
+        let stored =
+            crate::oidc::registration_user_claims(&f.state, &f.patreon, &f.webauthn_user()).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(stored, claims.stored_only());
+
+        // A suspension is in the same row.
+        f.suspend().await;
+        let user = person().await;
+        let claims = crate::oidc::arkavo_user_claims(&f.state, &f.patreon, &user).await;
+        assert_eq!(claims, f.claims().await);
+        assert!(!claims.derived_entitlements.iter().any(|e| e == publish));
+
+        // What the row held is never stored with a code.
+        assert!(user.publishing.is_some());
+        let stored = serde_json::to_string(&user).unwrap();
+        assert!(!stored.contains("suspension"), "{stored}");
+    }
+
     #[tokio::test]
     async fn neither_source_configured_does_no_read() {
         let Some(mut f) = Fixture::new().await else {

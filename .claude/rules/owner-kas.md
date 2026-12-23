@@ -76,7 +76,7 @@ paths:
 - **A route id is retired, never deleted** (`db/owner_kas.rs`): every
   recipient of a shared file knows it, and a freed id could be registered by
   one of them to receive later requests for the owner's files. `DELETE` and
-  the deletion sweep (`retire_owner_kas_routes_of`; the link step skips these
+  the deletion sweep (`clear_identity_links_of`, which retires these
   rows like passkey rows) set `retired_at`, remove the bundle and push token
   and keep `user_id`. A retired row takes no write (410). Until the sweep
   runs, the mint and the relay read treat a route whose owner is not live as

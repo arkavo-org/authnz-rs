@@ -91,8 +91,8 @@ paths:
 
   Every Apple call has a 10 s timeout. The re-check, not a timing bound,
   keeps a link in flight from outliving a deletion's sweep: the request can
-  take longer than `ACCOUNT_DELETION_GRACE_SECONDS` (untimed DynamoDB and
-  KMS calls).
+  take longer than `ACCOUNT_DELETION_GRACE_SECONDS` (several DynamoDB and
+  KMS calls, each up to 20 s).
 - `DELETE /oauth/apple/link` (0.40.0): unlink **every** Apple ID of the
   signed-in account without deleting it. Same auth as the link (passkey CWT,
   live account), no body, at most `APPLE_UNLINKS_PER_MINUTE` (5) per account

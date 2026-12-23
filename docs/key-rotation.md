@@ -10,7 +10,7 @@ key plus the public keys listed in `VERIFY_ONLY_KEY_PATHS`.
   names. A missing or unknown `kid` is refused (`unknown signing key`).
 - `/.well-known/cose-keys` and `/.well-known/jwks.json` list the whole set,
   current key first, under the same `kid`s (RFC 7638 thumbprint: raw bytes in
-  COSE, base64url in the JWKS). `cose-keys` is served with
+  COSE, base64url in the JWKS). Both are served with
   `Cache-Control: public, max-age=600`.
 - Startup logs one line per key: `CWT signing key kid=…` and
   `CWT verify-only key kid=… (<path>)`. A path that cannot be read or parsed,
@@ -67,7 +67,7 @@ its final `exec`.
    Check that the startup log shows both kids, and that
    `curl -s https://identity.arkavo.net/.well-known/jwks.json | jq -r '.keys[].kid'`
    prints two. Then wait for consumers to fetch the new set: at least 600 s
-   (the `cose-keys` cache lifetime), longer if a consumer refreshes on its own
+   (the cache lifetime of `cose-keys` and `jwks.json`), longer if a consumer refreshes on its own
    schedule. A consumer that has not fetched the new key refuses tokens signed
    with it.
 

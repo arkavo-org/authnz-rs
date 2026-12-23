@@ -270,6 +270,7 @@ other relying parties.
 | `GET /.well-known/jwks.json`            | Public ES256 keys as JWKs (signing key first) |
 | `GET /oauth/authorize`                  | Authorization endpoint (code flow)          |
 | `POST /oauth/token`                     | Token endpoint                              |
+| `POST /oauth/revoke`                    | Revoke a refresh token and its session (RFC 7009) |
 | `GET /oauth/userinfo`                   | UserInfo endpoint                           |
 | `GET /oauth/apple/nonce`                | Issue server-side nonce for Apple native flow |
 | `POST /oauth/apple/idtoken`             | Native Sign in with Apple (id_token + nonce)|

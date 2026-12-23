@@ -921,18 +921,30 @@ async fn a_device_check_challenge_reads_the_account_by_the_token() {
     let Some(c) = Ceremony::begin().await else {
         return;
     };
-    let token = c.register().await;
-    let challenge = |name: String| {
+    let registration = c.register().await;
+    let user = c
+        .store
+        .get_user_by_name(&c.username)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = crate::test_helpers::auth_cwt_aged(&c.state, user.user_id, 0);
+    let challenge = |name: String, token: &str| {
         c.send(
             Request::builder()
                 .uri(format!("/device-check/challenge/{name}"))
-                .header("x-auth-token", &token),
+                .header("x-auth-token", token),
             Body::empty(),
         )
     };
 
-    assert_eq!(challenge(c.username.clone()).await.status(), StatusCode::OK);
-    let other = challenge(format!("{}-x", c.username)).await;
+    // The registration CWT (99 years) is not a sign-in.
+    let refused = challenge(c.username.clone(), &registration).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let named = challenge(c.username.clone(), &token).await;
+    assert_eq!(named.status(), StatusCode::OK);
+    let other = challenge(format!("{}-x", c.username), &token).await;
     assert_eq!(other.status(), StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"User Not Found");

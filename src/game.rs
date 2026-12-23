@@ -502,7 +502,7 @@ pub(crate) async fn token_handler(
         return refuse(StatusCode::UNAUTHORIZED, ERR_GAME_SESSION_ENDED);
     }
 
-    let online_play = holds_online_play(&app_state, user_id).await;
+    let online_play = holds_online_play(&app_state, &user).await;
     let token = GameToken {
         iss: app_state.issuer.to_string(),
         // Exactly the passkey auth CWT's `sub` (authn::mint_auth_token).
@@ -554,8 +554,11 @@ fn device_point(public_key: &[u8]) -> Option<([u8; 32], [u8; 32])> {
 /// token, asking the market again about a cached "none" (a client mints
 /// right after a payment). No Patreon snapshot: no publishing source grants
 /// online play. A failure withholds the pass and the mint goes on.
-async fn holds_online_play(app_state: &AppState, user_id: Uuid) -> bool {
-    let sources = match crate::publishing::load_sources(app_state, Some(user_id), true).await {
+async fn holds_online_play(app_state: &AppState, user: &crate::db::UserCredentials) -> bool {
+    let user_id = user.user_id;
+    let known = user.publishing.as_ref();
+    let sources = match crate::publishing::load_sources(app_state, Some(user_id), known, true).await
+    {
         Ok(sources) => sources,
         Err(e) => {
             warn!("game token: sources unreadable for {user_id}: {e}; no pass in this token");

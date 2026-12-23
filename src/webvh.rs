@@ -425,16 +425,14 @@ async fn log_for_path(
         return Ok(None);
     }
     if let Ok(uid) = Uuid::parse_str(id)
-        && store.get_user_by_id(&uid).await?.is_some()
-        && let Some(log) = store.get_webvh_log(&uid).await?
+        && let Some(log) = store.get_live_webvh_log(&uid).await?
         && did_path(&latest_document(&log)?) == Some(id)
     {
         return Ok(Some(log));
     }
     let handle = format!("{id}.arkavo.social");
     if let Some((uid, did)) = store.get_handle_owner(&handle).await?
-        && store.get_user_by_id(&uid).await?.is_some()
-        && let Some(log) = store.get_webvh_log(&uid).await?
+        && let Some(log) = store.get_live_webvh_log(&uid).await?
     {
         let doc = latest_document(&log)?;
         if doc["id"].as_str() == Some(&did) && did_path(&doc) == Some(id) {
@@ -474,10 +472,17 @@ fn web_document(mut doc: serde_json::Value, id: &str) -> serde_json::Value {
     doc
 }
 
+/// Short, so an account's deletion shows within a minute (the edge's own TTL
+/// is 60 s too, `docs/did-handle-binding.md`). A 404 carries none.
+const DOCUMENT_CACHE_CONTROL: &str = "public, max-age=60";
+
 fn json_document(doc: serde_json::Value) -> axum::response::Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/did+json")],
+        [
+            (header::CONTENT_TYPE, "application/did+json"),
+            (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
+        ],
         doc.to_string(),
     )
         .into_response()
@@ -505,7 +510,11 @@ pub async fn well_known_did_jsonl(
 ) -> axum::response::Response {
     match log_for_path(&app_state.db_store, &id).await {
         Ok(Some(log)) => {
-            (StatusCode::OK, [(header::CONTENT_TYPE, "text/jsonl")], log).into_response()
+            let headers = [
+                (header::CONTENT_TYPE, "text/jsonl"),
+                (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
+            ];
+            (StatusCode::OK, headers, log).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "unknown identity").into_response(),
         Err(e) => resolution_error(e),
@@ -534,10 +543,7 @@ pub async fn handle_did_json(
         let Some((uid, did)) = store.get_handle_owner(&handle).await? else {
             return Ok(None);
         };
-        if store.get_user_by_id(&uid).await?.is_none() {
-            return Ok(None);
-        }
-        let Some(log) = store.get_webvh_log(&uid).await? else {
+        let Some(log) = store.get_live_webvh_log(&uid).await? else {
             return Ok(None);
         };
         let doc = latest_document(&log)?;

@@ -25,6 +25,12 @@ paths:
   `did` and `user_id` and sets `retired_at`, so the resolveHandle Lambda
   answers 404 and the handle, and with it the username, is never issued
   again (#132). Retirement never writes a missing row.
+- **The request runs in its own task** (`accept_deletion`): axum drops a
+  handler when its client disconnects, which could leave a tombstone with no
+  sweep. The sweep is scheduled right after the tombstone, before the work
+  the request also does. A retry for a pending deletion schedules the sweep
+  if this process has none (`SWEEPING`: one per account per process; another
+  instance may run one too, a sweep is idempotent).
 - **Every write to a credentials row carries `LIVE_ROW`**
   (`attribute_exists(user_id) AND attribute_not_exists(deleted_at)`):
   `add_credential`, `put_user_entitlements`, `put_webvh_log` (was an upsert),
@@ -42,15 +48,16 @@ paths:
   delegation's `root_user_id`. A new token-accepting path must do the same.
 - **After `ACCOUNT_DELETION_GRACE_SECONDS` (60 s)**, `account::sweep` retires
   the handle, deletes device
-  bindings, identity links (scan: no `user_id` GSI; an
+  bindings, identity links (`clear_identity_links_of`: one scan for all
+  three kinds of row below, as there is no `user_id` GSI; an
   Apple link holding a token is left for the last step) and the
   Patreon token row (Patreon has no revocation endpoint), revokes (never
   deletes) the passkey index rows (#104), retires (never deletes) the
   owner-KAS routes (#148), erases the moderator's alert phones from the
   one `moderator-push#devices` item (0.59.0; no `user_id` on it, so the
   link step can't), invalidates the
-  Patreon cache, revokes agent delegations (+ chain cascade; also done in the
-  request itself) and Guardians and blanks their `name` / `delegator_username`
+  Patreon cache, revokes agent delegations (all have the account as root,
+  chained ones too; also done in the request itself) and Guardians and blanks their `name` / `delegator_username`
   (rows stay: a revoked or
   recovered key must never come back fresh). **Last**, it revokes the
   account's Sign in with Apple refresh tokens (the `token_*` attributes of

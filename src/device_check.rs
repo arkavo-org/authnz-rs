@@ -330,7 +330,7 @@ pub fn verify_attestation_at(
     } else if !app_id_is_accepted(&auth_data.rp_id_hash_str, expected_app_ids) {
         warn!(
             "App Attest rpIdHash mismatch for key_id {}: got {}, expected one of [{}]",
-            key_id,
+            crate::edge::loggable(key_id),
             auth_data.rp_id_hash_str,
             expected_app_ids.join(", ")
         );
@@ -350,7 +350,8 @@ pub fn verify_attestation_at(
     if key_id != canonical_key_id || credential.credential_id != key_hash.as_slice() {
         warn!(
             "App Attest key_id mismatch: claimed {}, attested key is {}",
-            key_id, canonical_key_id
+            crate::edge::loggable(key_id),
+            canonical_key_id
         );
         return Err(DeviceCheckError::KeyIdMismatch);
     }
@@ -365,7 +366,7 @@ pub fn verify_attestation_at(
     if cert_nonce.as_slice() != &calculated_nonce[..] {
         warn!(
             "App Attest nonce mismatch for key_id {}: credCert has {}, computed {}",
-            key_id,
+            crate::edge::loggable(key_id),
             hex::encode(&cert_nonce),
             hex::encode(calculated_nonce)
         );
@@ -771,9 +772,8 @@ pub async fn generate_challenge(
     Path(username): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, DeviceCheckError> {
-    info!("Generating App Attest challenge for user: {}", username);
-
     let user_id = authenticate_for_username(&app_state, &headers, &username).await?;
+    info!("Generating App Attest challenge for user {user_id}");
 
     // Generate a random challenge (32 bytes = 256 bits)
     let challenge = generate_random_challenge();
@@ -812,7 +812,7 @@ pub async fn finish_attestation(
 ) -> Result<impl IntoResponse, DeviceCheckError> {
     info!(
         "Finishing App Attest attestation for key_id: {}",
-        request.key_id
+        crate::edge::loggable(&request.key_id)
     );
 
     // Retrieve and atomically consume challenge handle from ephemeral store.
@@ -894,13 +894,12 @@ pub async fn generate_assertion_challenge(
     Path(username): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, DeviceCheckError> {
-    info!("Generating assertion challenge for user: {}", username);
-
     // Verify CWT token and bind it to the username in the path. The CWT's `sub`
     // must resolve to the same user_id we look up by `username`; otherwise any
     // holder of a valid Arkavo CWT could request assertion challenges (and burn
     // session state) for arbitrary users.
     let user_id = authenticate_for_username(&app_state, &headers, &username).await?;
+    info!("Generating assertion challenge for user {user_id}");
 
     // Generate challenge
     let challenge = generate_random_challenge();
@@ -938,7 +937,10 @@ pub async fn finish_assertion(
     session: Session,
     Json(request): Json<AssertionRequest>,
 ) -> Result<impl IntoResponse, DeviceCheckError> {
-    info!("Finishing assertion for key_id: {}", request.key_id);
+    info!(
+        "Finishing assertion for key_id: {}",
+        crate::edge::loggable(&request.key_id)
+    );
 
     // Retrieve and atomically consume challenge handle from ephemeral store.
     let state_id: String = session
@@ -1022,7 +1024,7 @@ pub async fn finish_assertion(
     // `arkavo_roles` the platform refuses it. Fails closed on a missing row.
     let record = app_state
         .db_store
-        .get_user_by_id(&binding.user_id)
+        .get_user_for_mint(&binding.user_id)
         .await
         .map_err(|e| DeviceCheckError::DynamoDBOperationError(Box::new(e)))?
         .ok_or(DeviceCheckError::UserNotFound)?;
@@ -1558,7 +1560,8 @@ pub fn mint_assertion_token(
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
-/// Verify the caller's `X-Auth-Token` and confirm it belongs to `username`.
+/// Verify the caller's `X-Auth-Token`, a passkey auth CWT, and confirm it
+/// belongs to `username`.
 ///
 /// Returns the authenticated `user_id`. Both device-check challenge endpoints
 /// go through this: App Attest establishes that a request comes from a genuine
@@ -1576,6 +1579,11 @@ async fn authenticate_for_username(
         .to_str()
         .map_err(|_| DeviceCheckError::InvalidToken)?;
     let claims = verify_inbound_token(app_state, token)?;
+    // Not the ~99-year registration CWT: whoever held one could bind a device
+    // of their own and mint sign-in tokens with it for good.
+    if crate::oidc::webauthn_auth_time(&claims).is_none() {
+        return Err(DeviceCheckError::InvalidToken);
+    }
     let token_user_id = Uuid::parse_str(&claims.sub).map_err(|_| DeviceCheckError::UserNotFound)?;
 
     // The account by the token's `sub`, a consistent read (#193): the
@@ -1840,6 +1848,7 @@ impl IntoResponse for DeviceCheckError {
 /// device token is not a person session.
 fn device_token_user(record: crate::db::UserCredentials) -> crate::oidc::AuthenticatedUser {
     crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements)
+        .with_publishing(record.publishing)
 }
 
 #[cfg(test)]
@@ -1855,6 +1864,7 @@ mod tests {
             entitlements: vec![],
             apple_linked: false,
             moderator: true,
+            publishing: None,
         };
         assert_eq!(super::device_token_user(record).roles, vec!["user"]);
     }

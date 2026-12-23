@@ -133,6 +133,20 @@ pub const APPLE_TOKEN_HTTP_TIMEOUT_SECS: u64 = 10;
 /// OIDC refresh token lifetime in seconds (30 days)
 pub const REFRESH_TOKEN_LIFETIME_SECONDS: i64 = 2592000;
 
+/// How long an OIDC refresh session lasts from the code exchange that opened
+/// it, however often its token is rotated (30 days). Then the person signs
+/// in again.
+pub const REFRESH_SESSION_MAX_SECONDS: i64 = 2592000;
+
+/// How long after a refresh token was rotated a second use of it is taken
+/// for the client's own (two processes sharing one token file, or a retry
+/// after a lost reply): refused, and the session goes on. A later one ends
+/// the session (RFC 9700 §4.14.2).
+pub const REFRESH_REUSE_GRACE_SECONDS: i64 = 60;
+
+/// Refresh sessions one account may open in an hour, over every client.
+pub const REFRESH_SESSIONS_PER_HOUR: u32 = 10;
+
 /// Patreon OAuth2 authorize endpoint.
 ///
 /// Surfaced in documentation only — the Arkavo client opens this URL itself
@@ -187,6 +201,8 @@ pub const PATREON_MATERIALIZE_DEADLINE_SECONDS: u64 = 3;
 /// so a recovered Patreon is picked up quickly, but long enough that a
 /// creator with a dead refresh token does not pay the Patreon round-trips on
 /// every mint. Holds no memberships, so nothing derived from it qualifies.
+/// A patron has no fallback; that nothing could be produced is remembered
+/// for as long, so its mints do not wait for the same failure one by one.
 pub const PATREON_FAILURE_CACHE_TTL_SECONDS: i64 = 60;
 
 // market.arkavo.com lifetime membership (#141)
@@ -232,6 +248,10 @@ pub const OWNER_KAS_MINTS_PER_MINUTE: u32 = 30;
 /// one scans `identity_links` (no `user_id` index), so an account must not be
 /// able to make identity scan without bound. A person unlinks once.
 pub const APPLE_UNLINKS_PER_MINUTE: u32 = 5;
+
+/// Patreon links per account per minute, per process. Each makes several
+/// Patreon and KMS calls.
+pub const PATREON_LINKS_PER_MINUTE: u32 = 5;
 
 /// `POST /game/token` (#151): mints per account per minute (429 beyond it,
 /// in process). A client mints when its token is about to expire and, after
@@ -316,6 +336,10 @@ pub const GUARDIAN_APPRAISAL_MAX_SECONDS: i64 = 15 * 60;
 /// agent identity. Lifting a quarantine needs a fresh assertion, not any
 /// token that has not expired yet.
 pub const RECOVERY_TOKEN_MAX_AGE_SECONDS: i64 = 300;
+
+/// Maximum age (seconds) of the passkey assertion that enrolls a Guardian,
+/// which outlives the token that enrolled it.
+pub const GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS: i64 = 300;
 
 /// Allowed clock difference (seconds) on an `X-Guardian-Signature` timestamp.
 pub const GUARDIAN_SIGNATURE_SKEW_SECONDS: u64 = 60;

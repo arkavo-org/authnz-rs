@@ -129,11 +129,12 @@ impl AgentConfiguration {
 pub async fn serve_agent_configuration(
     Extension(app_state): Extension<AppState>,
 ) -> impl IntoResponse {
-    Json(AgentConfiguration::new(
+    let doc = AgentConfiguration::new(
         &app_state.issuer,
         app_state.agent_tokens.minutes,
         app_state.appraisal,
-    ))
+    );
+    (crate::oidc::PUBLIC_METADATA_CACHE, Json(doc))
 }
 
 // ============================================================================
@@ -226,6 +227,11 @@ pub struct DelegationInfo {
 // did:key utilities
 // ============================================================================
 
+/// Characters of a multicodec-prefixed Ed25519 key (`0xed01` + 32 bytes) in
+/// base58btc, the `z` left out. The fixed prefix makes it the same for every
+/// key.
+const ED25519_BASE58_LEN: usize = 47;
+
 /// Extract the Ed25519 public key from `did:key:z6Mk…` (multicodec 0xed01,
 /// base58btc). The key must decode to a curve point of large order: a
 /// small-order ("weak") key, such as the identity point, would let a
@@ -236,6 +242,13 @@ pub fn extract_ed25519_pubkey(did: &str) -> Result<[u8; 32], AgentError> {
         .strip_prefix("did:key:z")
         .ok_or_else(|| AgentError::InvalidDID("Must start with did:key:z".into()))?;
 
+    // Before decoding: base58 decoding is not linear in its input.
+    if key_part.len() != ED25519_BASE58_LEN {
+        return Err(AgentError::InvalidDID(format!(
+            "Invalid length: expected {ED25519_BASE58_LEN} base58 characters, got {}",
+            key_part.len()
+        )));
+    }
     let decoded = bs58::decode(key_part)
         .into_vec()
         .map_err(|e| AgentError::InvalidDID(format!("Invalid base58: {}", e)))?;
@@ -853,7 +866,7 @@ pub async fn revoke_delegation(
     };
     let cascaded = app_state
         .db_store
-        .revoke_delegations_with_chain(&agent_did)
+        .revoke_delegations_with_chain(&human.user_id, &agent_did)
         .await
         .map_err(|e| AgentError::DatabaseError(Box::new(e)))?;
 
@@ -978,7 +991,10 @@ pub async fn generate_agent_challenge(
             .await
         {
             Ok(()) => {
-                info!("Challenge issued for agent: {}", params.did);
+                info!(
+                    "Challenge issued for agent: {}",
+                    crate::edge::loggable(&params.did)
+                );
                 return Ok(Json(ChallengeResponse { challenge, nonce }));
             }
             Err(DynamoDBError::ConditionalConflict) => continue,
@@ -1013,8 +1029,8 @@ pub async fn issue_agent_token(
     Json(request): Json<TokenRequest>,
 ) -> Result<impl IntoResponse, AgentError> {
     refuse_guardian(&headers)?;
-    info!("Issuing agent token for DID: {}", request.did);
     validate_did_key(&request.did)?;
+    info!("Issuing agent token for DID: {}", request.did);
 
     // Take the challenge first so a bad proof still burns it (no retries on
     // the same challenge), then check TTL.
@@ -1387,15 +1403,17 @@ impl IntoResponse for AgentError {
             }
             AgentError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AgentError::GuardianNotFound => (StatusCode::NOT_FOUND, self.to_string()),
-            AgentError::TokenGenerationError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
-            }
+            AgentError::TokenGenerationError(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Token generation error".into(),
+            ),
+            // The details are for the log below, never for the caller.
             AgentError::DatabaseError(e) => match e.as_ref() {
                 DynamoDBError::TableNotExists(table) => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Service setup incomplete: {} table not configured", table),
                 ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "Database error".into()),
             },
         };
         if status.is_server_error() {

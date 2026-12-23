@@ -1038,7 +1038,10 @@ async fn a_deleted_accounts_game_session_cannot_mint_and_the_sweep_removes_it() 
         .await
         .unwrap();
     f.unauthorized(f.device.game_request(&id, AUDIENCE)).await;
-    f.store.delete_identity_links_of(&f.user).await.unwrap();
+    f.store
+        .clear_identity_links_of(&f.user, 1_700_000_000)
+        .await
+        .unwrap();
     assert!(f.store.get_game_session(&id).await.unwrap().is_none());
 }
 

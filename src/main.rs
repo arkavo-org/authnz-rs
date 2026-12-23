@@ -14,7 +14,7 @@ use axum::{Extension, Router};
 use ecdsa::SigningKey;
 use http::Uri;
 use jsonwebtoken::{DecodingKey, EncodingKey};
-use log::{debug, error};
+use log::{debug, error, warn};
 use p256::{NistP256, SecretKey};
 #[cfg(feature = "http3")]
 use quinn::crypto::rustls::QuicServerConfig;
@@ -44,7 +44,7 @@ use crate::device_check::{
 use crate::oidc::{
     AuthorizationCodeStore, OidcConfig, RefreshTokenStore, authorize as oidc_authorize,
     cose_keys as oidc_cose_keys, discovery as oidc_discovery, jwks as oidc_jwks,
-    token as oidc_token, userinfo as oidc_userinfo,
+    revoke as oidc_revoke, token as oidc_token, userinfo as oidc_userinfo,
 };
 use crate::patreon::{
     PatreonOAuthConfig, PatreonState, build_kms_sealer, patreon_link_handler,
@@ -225,20 +225,31 @@ async fn handle_h3_connection(
     // `ConnectionGuard`, so closing the QUIC connection cancels/drains
     // in-flight stream tasks before releasing the peer's connection slot.
     let mut stream_tasks = tokio::task::JoinSet::new();
+    let activity = edge::ConnectionActivity::new();
 
     loop {
+        // Cancel safe: `accept` waits only on a `poll_fn` until it has a
+        // stream. QUIC's own idle timeout does not see an unused connection
+        // that a client keeps alive with pings.
+        let accepted = tokio::select! {
+            accepted = h3_conn.accept() => accepted,
+            () = activity.idle_for(edge::CONNECTION_IDLE_TIMEOUT) => {
+                debug!("idle HTTP/3 connection from {peer} closed");
+                break;
+            }
+        };
         while stream_tasks.try_join_next().is_some() {}
-        match h3_conn.accept().await {
+        match accepted {
             // h3 0.0.8: accept() yields a RequestResolver; resolve_request()
             // awaits the headers and produces the (Request, RequestStream) pair.
             Ok(Some(resolver)) => {
                 let app = app.clone();
+                let active = activity.begin();
                 stream_tasks.spawn(async move {
-                    let resolved = tokio::time::timeout(
-                        edge::HEADER_READ_TIMEOUT,
-                        resolver.resolve_request(),
-                    )
-                    .await;
+                    let _active = active;
+                    let resolved =
+                        tokio::time::timeout(edge::HEADER_READ_TIMEOUT, resolver.resolve_request())
+                            .await;
                     match resolved {
                         Ok(Ok((req, stream))) => {
                             let deadline = edge::REQUEST_TIMEOUT;
@@ -487,7 +498,11 @@ pub struct AppState {
     /// `POST /owner-kas/token` mints per account in the current minute (#146).
     pub owner_kas_mints: Arc<owner_kas::MintLimiter>,
     /// `DELETE /oauth/apple/link` per account per minute (each one scans).
-    pub apple_unlinks: Arc<apple_signin::UnlinkLimiter>,
+    pub apple_unlinks: Arc<edge::AccountLimiter>,
+    /// `POST /oauth/patreon/link` per account ([`constants::PATREON_LINKS_PER_MINUTE`]).
+    pub patreon_links: Arc<edge::AccountLimiter>,
+    /// Refresh sessions per account ([`constants::REFRESH_SESSIONS_PER_HOUR`]).
+    pub refresh_sessions: Arc<edge::AccountLimiter>,
     /// client_ids whose service CWTs may read owner-KAS routes and remove
     /// unregistered push tokens (`OWNER_KAS_RELAY_CLIENT_IDS`, #148): the
     /// relay's `owner-kas-relay` client. Empty ⇒ 403.
@@ -798,10 +813,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `ephemeral_store` shares the same connection pool).
     // Unset is the local default; a set value that does not parse fails
     // startup, and is never logged (it may hold a password).
-    let redis_config = ephemeral::redis_config_from_env(env::var("REDIS_URL").ok().as_deref())?;
+    let redis_url = env::var("REDIS_URL").ok();
+    let redis_config = ephemeral::redis_config_from_env(redis_url.as_deref())?;
+    let redis_configured = redis_url.is_some_and(|url| !url.trim().is_empty());
     let reconnect_policy = fred::types::ReconnectPolicy::new_exponential(0, 100, 5_000, 2);
-    let redis_client =
-        fred::clients::RedisClient::new(redis_config, None, None, Some(reconnect_policy));
+    // fred waits for ever by default, so a Redis that accepts commands and
+    // never answers would hold every request to its 60 s deadline.
+    let redis_performance = fred::types::PerformanceConfig {
+        default_command_timeout: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let redis_client = fred::clients::RedisClient::new(
+        redis_config,
+        Some(redis_performance),
+        None,
+        Some(reconnect_policy),
+    );
 
     // Spawn connection in the background so a connection failure doesn't crash app startup
     let redis_conn_client = redis_client.clone();
@@ -869,7 +896,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         game: Arc::new(game),
         activity: Arc::new(activity),
         owner_kas_mints: Arc::default(),
-        apple_unlinks: Arc::default(),
+        apple_unlinks: Arc::new(edge::AccountLimiter::new(
+            constants::APPLE_UNLINKS_PER_MINUTE,
+        )),
+        patreon_links: Arc::new(edge::AccountLimiter::new(
+            constants::PATREON_LINKS_PER_MINUTE,
+        )),
+        refresh_sessions: Arc::new(edge::AccountLimiter::per_hour(
+            constants::REFRESH_SESSIONS_PER_HOUR,
+        )),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
         activity_owner_client_ids: Arc::new(activity_owner_client_ids),
         device_key_client_ids: Arc::new(device_key_client_ids),
@@ -900,8 +935,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .activity
         .refuse_client_ids(client_ids)
         .map_err(|e| format!("activity token config: {e}"))?;
-    let oidc_code_store = AuthorizationCodeStore::new(redis_client.clone());
-    let oidc_refresh_store = RefreshTokenStore::new(redis_client.clone());
+    let oidc_code_store =
+        AuthorizationCodeStore::new(redis_client.clone()).redis_configured(redis_configured);
+    let oidc_refresh_store =
+        RefreshTokenStore::new(redis_client.clone()).redis_configured(redis_configured);
     let apple_jwks_cache = Arc::new(AppleJwksCache::new());
 
     // Patreon support is optional; if PATREON_CLIENT_ID isn't set, every
@@ -972,6 +1009,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         edge::limit_peer,
     );
 
+    let public_read_limit = axum::middleware::from_fn_with_state(
+        edge::PeerRateLimiter::new("public_read", edge::PUBLIC_READ_LIMIT),
+        edge::limit_peer,
+    );
+    let notification_limit = axum::middleware::from_fn_with_state(
+        edge::PeerRateLimiter::new("notification", edge::NOTIFICATION_LIMIT),
+        edge::limit_peer,
+    );
+    let costly_limit = axum::middleware::from_fn_with_state(
+        edge::PeerRateLimiter::new("costly", edge::COSTLY_LIMIT),
+        edge::limit_peer,
+    );
+
     // build our application with routes
     let app = Router::<()>::new()
         // The operator's home page and site icons (#138); see site.rs.
@@ -991,6 +1041,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(oidc_authorize).layer(oauth_limit.clone()),
         )
         .route("/oauth/token", post(oidc_token).layer(oauth_limit.clone()))
+        .route("/oauth/revoke", post(oidc_revoke).layer(oauth_limit))
         .route("/oauth/userinfo", get(oidc_userinfo))
         // Sign in with Apple
         .route(
@@ -1012,7 +1063,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // no /me/patreon or /entitlements endpoint surface.
         .route(
             "/oauth/patreon/link",
-            post(patreon_link_handler).delete(patreon_unlink_handler),
+            post(patreon_link_handler)
+                .layer(costly_limit.clone())
+                .delete(patreon_unlink_handler),
         )
         // Admin: per-user entitlement FQNs (service CWT required). Spec §2.3.
         .route(
@@ -1045,9 +1098,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // grace. No auth header; the Apple-signed payload is the only trust.
         .route(
             "/app-store/notifications",
-            post(app_store::notifications_handler).layer(DefaultBodyLimit::max(
-                edge::MAX_APP_STORE_NOTIFICATION_BYTES,
-            )),
+            post(app_store::notifications_handler)
+                .layer(DefaultBodyLimit::max(
+                    edge::MAX_APP_STORE_NOTIFICATION_BYTES,
+                ))
+                .layer(notification_limit),
         )
         // market.arkavo.com lifetime membership (#141): link the purchase a
         // pasted claim names to the caller. Auth CWT required.
@@ -1114,7 +1169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/passkeys/credentials/:credential_id/status",
-            get(passkeys::credential_status),
+            get(passkeys::credential_status).layer(public_read_limit.clone()),
         )
         // Passkey session renewal (#108): open with a fresh passkey auth CWT
         // and a device key; renew and sign out with that key's signature.
@@ -1238,7 +1293,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Appraisal by an enrolled Guardian or the owner. Contract v2.
         .route("/agents/:did/appraisal", post(agent_state::appraise_agent))
         // Guardian enrollment (owner). A Guardian may only quarantine and appraise.
-        .route("/guardians", post(guardian::enroll_guardian))
+        .route(
+            "/guardians",
+            get(guardian::list_guardians)
+                .layer(costly_limit)
+                .post(guardian::enroll_guardian),
+        )
         .route(
             "/guardians/:guardian_id",
             axum::routing::delete(guardian::revoke_guardian),
@@ -1246,9 +1306,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // did:webvh passport resolution. did.json is a legacy did:web view
         // (resolvable today); did.jsonl is the signed verifiable-history log
         // (populated when the `webvh` feature signs one).
-        .route("/handles/:label/did.json", get(webvh::handle_did_json))
-        .route("/dids/:id/did.json", get(webvh::well_known_did_json))
-        .route("/dids/:id/did.jsonl", get(webvh::well_known_did_jsonl))
+        .route(
+            "/handles/:label/did.json",
+            get(webvh::handle_did_json).layer(public_read_limit.clone()),
+        )
+        .route(
+            "/dids/:id/did.json",
+            get(webvh::well_known_did_json).layer(public_read_limit.clone()),
+        )
+        .route(
+            "/dids/:id/did.jsonl",
+            get(webvh::well_known_did_jsonl).layer(public_read_limit),
+        )
         .layer(Extension(app_state))
         .layer(Extension(oidc_config))
         .layer(Extension(oidc_code_store))
@@ -1434,31 +1503,60 @@ async fn serve_tcp(
                     match tokio::time::timeout(edge::TLS_HANDSHAKE_TIMEOUT, tls.accept(stream))
                         .await
                     {
-                        Ok(Ok(stream)) => serve_connection(stream, peer, app).await,
+                        Ok(Ok(stream)) => {
+                            serve_connection(stream, peer, app, edge::CONNECTION_IDLE_TIMEOUT).await
+                        }
                         Ok(Err(err)) => debug!("TLS handshake with {peer} failed: {err}"),
                         Err(_) => debug!("TLS handshake with {peer} timed out"),
                     }
                 }
-                None => serve_connection(stream, peer, app).await,
+                None => serve_connection(stream, peer, app, edge::CONNECTION_IDLE_TIMEOUT).await,
             }
         });
     }
 }
 
-/// Serve one connection's requests, each carrying `peer`.
-async fn serve_connection<I>(io: I, peer: std::net::SocketAddr, app: Router)
-where
+/// Serve one connection's requests, each carrying `peer`, until it has been
+/// idle for `idle_limit` ([`edge::CONNECTION_IDLE_TIMEOUT`]). It is closed
+/// gracefully then (HTTP/2: GOAWAY), and dropped if the peer does not let it
+/// close within a request's own deadline.
+async fn serve_connection<I>(
+    io: I,
+    peer: std::net::SocketAddr,
+    app: Router,
+    idle_limit: std::time::Duration,
+) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let activity = edge::ConnectionActivity::new();
+    let requests = activity.clone();
     let hyper_service =
         hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
-            app.clone().call(request)
+            let active = requests.begin();
+            let response = app.clone().call(request);
+            async move {
+                let _active = active;
+                response.await
+            }
         });
-    if let Err(err) = connection_builder()
-        .serve_connection(hyper_util::rt::TokioIo::new(io), hyper_service)
-        .await
-    {
+    let builder = connection_builder();
+    let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(io), hyper_service);
+    tokio::pin!(connection);
+    let ended = tokio::select! {
+        ended = connection.as_mut() => ended,
+        () = activity.idle_for(idle_limit) => {
+            connection.as_mut().graceful_shutdown();
+            match tokio::time::timeout(edge::REQUEST_TIMEOUT, connection).await {
+                Ok(ended) => ended,
+                Err(_) => {
+                    debug!("idle connection from {peer} dropped: it did not close");
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(err) = ended {
         debug!("connection from {peer} ended: {err:?}");
     }
 }
@@ -1681,7 +1779,7 @@ async fn serve_apple_app_site_association(
     Extension(apple_app_site_association): Extension<Arc<RwLock<serde_json::Value>>>,
 ) -> impl IntoResponse {
     let json = apple_app_site_association.read().await;
-    axum::Json(json.clone())
+    (oidc::PUBLIC_METADATA_CACHE, axum::Json(json.clone()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1817,15 +1915,15 @@ async fn handle_oauth_callback(
 ) -> Response {
     debug!(
         "Received OAuth callback for client: {} and provider: {}",
-        client.trim(),
-        provider.trim()
+        edge::loggable(&client),
+        edge::loggable(&provider)
     );
 
     // Validate and parse the client first
     let client = match OAuthClient::from_str(&client) {
         Ok(client) => client,
         Err(e) => {
-            error!("Invalid OAuth client: {}", e);
+            warn!("Invalid OAuth client: {}", edge::loggable(&e.to_string()));
             return no_store_redirect("arkavo://oauth/error?error=invalid_client");
         }
     };
@@ -1834,7 +1932,7 @@ async fn handle_oauth_callback(
     let provider = match OAuthProvider::from_str(&provider) {
         Ok(provider) => provider,
         Err(e) => {
-            error!("Invalid OAuth provider: {}", e);
+            warn!("Invalid OAuth provider: {}", edge::loggable(&e.to_string()));
             return no_store_redirect(&format!(
                 "{}://oauth/error?error=invalid_provider",
                 client.as_scheme()
@@ -1850,7 +1948,7 @@ async fn handle_oauth_callback(
     // forwarded on every redirect below for the app to verify.
     let state = match params.get("state").map(|s| s.as_ref()) {
         Some(state) if !validate_oauth_state(state) => {
-            error!("Invalid OAuth state parameter for {:?}", provider);
+            warn!("Invalid OAuth state parameter for {:?}", provider);
             return no_store_redirect(&provider.get_error_uri("invalid_state", client, None));
         }
         state => state,
@@ -1865,11 +1963,11 @@ async fn handle_oauth_callback(
         _ => {
             // Check for error parameters from OAuth provider
             if let Some(error) = params.get("error").map(|s| s.as_ref()) {
-                error!("OAuth error from provider: {}", error);
+                warn!("OAuth error from provider: {}", edge::loggable(error));
                 return no_store_redirect(&provider.get_error_uri(error, client, state));
             }
 
-            error!("No code provided in OAuth callback for {:?}", provider);
+            warn!("No code provided in OAuth callback for {:?}", provider);
             no_store_redirect(&provider.get_error_uri("no_code", client, state))
         }
     }
@@ -2071,6 +2169,68 @@ mod tests {
         };
         assert_eq!(status(48 * 1024).await, Some(StatusCode::OK));
         assert_ne!(status(65 * 1024).await, Some(StatusCode::OK));
+    }
+
+    /// A client that sends nothing, or stops inside its first line (which
+    /// may still become HTTP/2's preface), is closed at the header deadline.
+    /// hyper-util before 0.1.22 waited for ever to learn the protocol.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_connection_is_closed_at_the_header_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for first in ["", "GET / HT", "PRI * HT"] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let started = tokio::time::Instant::now();
+            tokio::spawn(serve_connection(
+                server,
+                ([127, 0, 0, 1], 1).into(),
+                Router::new(),
+                std::time::Duration::from_secs(86_400),
+            ));
+            client.write_all(first.as_bytes()).await.unwrap();
+            let _ = client.read_to_end(&mut Vec::new()).await;
+            let held = started.elapsed();
+            assert!(
+                held >= edge::HEADER_READ_TIMEOUT
+                    && held <= edge::HEADER_READ_TIMEOUT + std::time::Duration::from_secs(1),
+                "{first:?}: {held:?}"
+            );
+        }
+    }
+
+    /// An HTTP/2 connection that answers every ping but sends no request is
+    /// closed after the idle limit, counted from its last request; one in
+    /// the middle of a request is not.
+    #[tokio::test(start_paused = true)]
+    async fn an_unused_http2_connection_is_closed() {
+        let idle = edge::CONNECTION_IDLE_TIMEOUT;
+        let slow = idle / 2 * 3;
+        let app = Router::new().route(
+            "/slow",
+            get(move || async move {
+                tokio::time::sleep(slow).await;
+                "ok"
+            }),
+        );
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let peer = ([127, 0, 0, 1], 1).into();
+        tokio::spawn(serve_connection(server, peer, app, idle));
+        let (mut requests, connection) = h2::client::handshake(client).await.unwrap();
+        // Driving the connection answers the server's pings.
+        let ended = tokio::spawn(async move {
+            let _ = connection.await;
+            tokio::time::Instant::now()
+        });
+        let request = http::Request::get("http://t/slow").body(()).unwrap();
+        let (response, _) = requests.send_request(request, true).unwrap();
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        let answered = tokio::time::Instant::now();
+
+        let ended = ended.await.unwrap().duration_since(answered);
+        assert!(
+            ended >= idle - std::time::Duration::from_secs(1)
+                && ended <= idle * 2 + std::time::Duration::from_secs(1),
+            "closed {ended:?} after the last request"
+        );
     }
 
     /// Send one HTTP/1.1 request on a fresh connection and read the reply
@@ -2667,7 +2827,15 @@ pub(crate) mod test_helpers {
             game: Arc::default(),
             activity: Arc::default(),
             owner_kas_mints: Arc::default(),
-            apple_unlinks: Arc::default(),
+            apple_unlinks: Arc::new(crate::edge::AccountLimiter::new(
+                crate::constants::APPLE_UNLINKS_PER_MINUTE,
+            )),
+            patreon_links: Arc::new(crate::edge::AccountLimiter::new(
+                crate::constants::PATREON_LINKS_PER_MINUTE,
+            )),
+            refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::REFRESH_SESSIONS_PER_HOUR,
+            )),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             activity_owner_client_ids: Arc::new(vec!["activity-kas".into()]),
             device_key_client_ids: Arc::new(vec!["arks".into()]),

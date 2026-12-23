@@ -563,9 +563,10 @@ async fn a_deleted_owners_route_is_retired_at_once() {
     assert_eq!(
         o.state
             .db_store
-            .retire_owner_kas_routes_of(&o.r.user_id, Utc::now().timestamp())
+            .clear_identity_links_of(&o.r.user_id, Utc::now().timestamp())
             .await
-            .unwrap(),
+            .unwrap()
+            .owner_kas_routes,
         1
     );
     let row = o

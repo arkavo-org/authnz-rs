@@ -73,6 +73,7 @@ fn a_person_carries_the_role_only_while_the_row_holds_it() {
         entitlements: vec![],
         apple_linked: false,
         moderator: true,
+        publishing: None,
     };
     assert_eq!(
         AuthenticatedUser::person(&record).roles,

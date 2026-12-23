@@ -190,59 +190,33 @@ impl DynamoDBStore {
         }))
     }
 
-    /// Revoke every passkey index row of a deleted account, as of `at` (its
-    /// deletion time, so the status route reports one `revokedAt` before and
-    /// after the sweep). The rows stay. Returns how many were marked.
-    pub async fn revoke_passkey_links_of(
+    /// Mark one passkey index row of a deleted account revoked, as of `at`
+    /// (its deletion time, so the status route reports one `revokedAt` before
+    /// and after the sweep). The row stays. `false`: no longer the account's.
+    pub(super) async fn revoke_passkey_link(
         &self,
+        link_pk: &AttributeValue,
         user_id: &Uuid,
         at: i64,
-    ) -> Result<u32, DynamoDBError> {
-        let table = self.identity_links_table.clone();
-        let uid = s(&user_id.to_string());
-        let mut marked = 0;
-        let mut start = None;
-        loop {
-            let page = self
-                .client
-                .scan()
-                .table_name(&table)
-                .filter_expression("user_id = :uid AND provider = :p")
-                .projection_expression("link_pk")
-                .expression_attribute_values(":uid", uid.clone())
-                .expression_attribute_values(":p", s(PASSKEY_PROVIDER))
-                .set_exclusive_start_key(start)
-                .send()
-                .await
-                .map_err(|e| classify(e, &table))?;
-            for item in page.items() {
-                let Some(k) = item.get("link_pk") else {
-                    continue;
-                };
-                let result = self
-                    .client
-                    .update_item()
-                    .table_name(&table)
-                    .key("link_pk", k.clone())
-                    .update_expression("SET revoked_at = if_not_exists(revoked_at, :at)")
-                    .condition_expression("user_id = :uid")
-                    .expression_attribute_values(":uid", uid.clone())
-                    .expression_attribute_values(":at", n(at))
-                    .send()
-                    .await;
-                match result {
-                    Ok(_) => marked += 1,
-                    Err(e) => match classify(e, &table) {
-                        DynamoDBError::ConditionalConflict => {}
-                        other => return Err(other),
-                    },
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => start = Some(k),
-                None => break,
-            }
+    ) -> Result<bool, DynamoDBError> {
+        let table = &self.identity_links_table;
+        let result = self
+            .client
+            .update_item()
+            .table_name(table)
+            .key("link_pk", link_pk.clone())
+            .update_expression("SET revoked_at = if_not_exists(revoked_at, :at)")
+            .condition_expression("user_id = :uid")
+            .expression_attribute_values(":uid", s(&user_id.to_string()))
+            .expression_attribute_values(":at", n(at))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e) => match classify(e, table) {
+                DynamoDBError::ConditionalConflict => Ok(false),
+                other => Err(other),
+            },
         }
-        Ok(marked)
     }
 }
