@@ -293,6 +293,8 @@ pub(crate) async fn sweep(
         .retire_owner_kas_routes_of(uid, deletion.deleted_at)
         .await?;
     let devices = db.delete_device_bindings_of(uid).await?;
+    // Not found by the link step: the registrations item names no account.
+    let moderator_phones = db.remove_moderator_push_of(uid).await?;
     let agents = db.revoke_and_scrub_delegations_of(uid, now).await?;
     let guardians = db.revoke_and_scrub_guardians_of(uid, now).await?;
     // Last: a deletion that stops here holds nothing but the sealed tokens
@@ -300,7 +302,8 @@ pub(crate) async fn sweep(
     let apple_tokens = revoke_apple_tokens(db, apple, uid).await?;
     info!(
         "audit account_deletion outcome=swept user_id={uid} identity_links={links} \
-         passkeys={passkeys} owner_kas_routes={routes} device_bindings={devices} agents={agents} guardians={guardians} \
+         passkeys={passkeys} owner_kas_routes={routes} device_bindings={devices} \
+         moderator_phones={moderator_phones} agents={agents} guardians={guardians} \
          apple_tokens={apple_tokens}"
     );
     Ok(())

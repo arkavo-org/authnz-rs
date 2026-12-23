@@ -490,6 +490,16 @@ with the binding; bindings from before read as unverified.
 - `POST /device-check/assessment-challenge` and `/assessment-token` are
   removed (above); drop `ASSESSMENT_TOKEN_AUDIENCE` from the start script.
 
+#### Moderators' alert phones (0.59.0)
+
+No new table, index or IAM action. The phones are one item in
+`DYNAMODB_IDENTITY_LINKS_TABLE` (`GetItem`, `UpdateItem`), and listing reads
+each moderator's `credentials` row (`GetItem`).
+
+- `MODERATOR_PUSH_CLIENT_IDS`: the service clients that may call
+  `GET`/`DELETE /moderators/push` (production: `owner-kas-relay`). Unset ⇒
+  403.
+
 ### Systemd Service Setup
 
 > **Not the live deployment.** `identity.arkavo.net` runs on macOS, where there
