@@ -7,7 +7,7 @@
 //! one item read consistently is the cheap way to list them all; a scan of
 //! `credentials` is not. The item has no `user_id` attribute, so the deletion
 //! sweep's link step never touches it: the sweep removes an account's
-//! devices with [`DynamoDBStore::update_moderator_push`].
+//! devices with [`DynamoDBStore::remove_moderator_push_of`].
 //!
 //! The item only says which phones registered. Whether an account's phones
 //! are listed is decided at each read from its `credentials` row
