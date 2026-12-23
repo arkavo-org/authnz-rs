@@ -504,16 +504,22 @@ No new table, index or IAM action. `agent_delegations` gains one optional
 attribute, `proved_owner` (String), and existing rows need no change: a
 delegation in force keeps minting and its owner renews it as before.
 
-- `AGENT_OWNER_PROOF`: `log` (the default) or `enforce`; anything else fails
-  startup. Under `log` an authorize without the agent key's agreement is
-  accepted and logged at warn (`authorized without its key's agreement`,
-  target `authnz_rs::agent`). Under `enforce` it becomes a claim that mints
-  nothing until the agent calls `POST /agents/confirm`.
-- Switch to `enforce` only when the agent builds in use agree to their
-  owner, by `proof` in the authorize or by `/agents/claim` and
-  `/agents/confirm`: an older one stays at 403
-  `Forbidden: agent has not confirmed its owner` after a new authorize.
-  Agree the switch with the client teams first.
+- `AGENT_OWNER_PROOF`: `enforce` (the default since 0.61.1; 0.61.0 defaulted
+  to `log`) or `log`; anything else fails startup. Startup prints the mode to
+  stdout, whatever `RUST_LOG` is: `Agent owner proof: Enforce`. Under
+  `enforce` an authorize without the agent key's agreement becomes a claim
+  that mints nothing until the agent calls `POST /agents/confirm`. Under
+  `log` it is accepted and logged at warn (`authorized without its key's
+  agreement`, target `authnz_rs::agent`): for development, or until the
+  agent builds in use agree to their owner. Do not leave it set in
+  production.
+- Under `enforce`, agent builds must agree to their owner, by `proof` in the
+  authorize or by `/agents/claim` and `/agents/confirm`: an older one stays
+  at 403 `Forbidden: agent has not confirmed its owner` after a new
+  authorize. A delegation in force is not affected.
+- **Upgrading to 0.61.1 without the variable** therefore changes what an
+  authorize does. To keep the old behaviour set `AGENT_OWNER_PROOF=log`
+  explicitly, knowing that it accepts an agent without its agreement.
 - 0.60.0 reads a claim that waits as `unassessed` and mints nothing for it.
   But it knows no agreement, so after a rollback every authorize counts as
   under `log`: prefer a fixed release to a rollback.

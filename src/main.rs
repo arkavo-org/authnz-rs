@@ -525,7 +525,7 @@ pub struct AppState {
     /// (`APP_ATTEST_KEY_POLICY`: `log`, the default, or `enforce`).
     pub app_attest_key_policy: app_attest_policy::Mode,
     /// Whether an authorize waits for the agent's key to agree to the owner
-    /// (`AGENT_OWNER_PROOF`: `log`, the default, or `enforce`).
+    /// (`AGENT_OWNER_PROOF`: `enforce`, the default, or `log`).
     pub agent_owner_proof: agent_owner::Mode,
     /// Appraisal lifetimes (`AGENT_OWNER_APPRAISAL_TTL_SECONDS`,
     /// `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS`), validated at startup.
@@ -796,7 +796,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("App Attest key policy: {app_attest_key_policy:?}");
     let agent_owner_proof =
         agent_owner::Mode::parse(env::var("AGENT_OWNER_PROOF").ok().as_deref())?;
-    log::info!("Agent owner proof: {agent_owner_proof:?}");
+    // Printed, not logged: `RUST_LOG` must not hide it.
+    println!("Agent owner proof: {agent_owner_proof:?}");
     if agent_status_client_ids.is_empty() {
         log::warn!(
             "AGENT_STATUS_CLIENT_IDS is empty: GET /agents/:did/status will 403 and the platform will withhold every agent's entitlements"

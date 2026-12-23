@@ -33,20 +33,19 @@ use uuid::Uuid;
 
 /// `AGENT_OWNER_PROOF`: what an authorize the agent's key has not agreed to
 /// becomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// A delegation, as before contract v3, and a log line. The default.
-    #[default]
+    /// A delegation, as before contract v3, and a log line.
     Log,
-    /// A claim that waits for the key to agree.
+    /// A claim that waits for the key to agree. The default.
     Enforce,
 }
 
 impl Mode {
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim) {
-            None | Some("") | Some("log") => Ok(Mode::Log),
-            Some("enforce") => Ok(Mode::Enforce),
+            None | Some("") | Some("enforce") => Ok(Mode::Enforce),
+            Some("log") => Ok(Mode::Log),
             Some(other) => Err(format!(
                 "AGENT_OWNER_PROOF must be log or enforce, not {other:?}"
             )),
@@ -264,11 +263,11 @@ mod tests {
 
     #[test]
     fn owner_proof_mode_is_log_or_enforce() {
-        for log in [None, Some(""), Some(" log ")] {
-            assert_eq!(Mode::parse(log), Ok(Mode::Log), "{log:?}");
+        for enforce in [None, Some(""), Some(" enforce ")] {
+            assert_eq!(Mode::parse(enforce), Ok(Mode::Enforce), "{enforce:?}");
         }
-        assert_eq!(Mode::parse(Some("enforce")), Ok(Mode::Enforce));
-        for bad in ["on", "Enforce", "true"] {
+        assert_eq!(Mode::parse(Some(" log ")), Ok(Mode::Log));
+        for bad in ["on", "Log", "off", "false"] {
             assert!(Mode::parse(Some(bad)).is_err(), "{bad}");
         }
     }

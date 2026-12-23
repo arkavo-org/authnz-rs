@@ -377,7 +377,7 @@ export AGENT_STATUS_CLIENT_IDS=<platform agent_status client_id>   # reads agent
 # export OIDC_CLIENT_PLATFORMSTATUS_REDIRECT_URIS=https://identity.arkavo.net/oauth/unused
 # export AGENT_OWNER_APPRAISAL_TTL_SECONDS=43200     # default 12 h, at most 24 h, from the owner's passkey tap
 # export AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS=900    # default and maximum 15 min
-# export AGENT_OWNER_PROOF=log                       # or enforce: an authorize waits for the agent's key to agree
+# export AGENT_OWNER_PROOF=enforce                   # the default: an authorize waits for the agent's key to agree; or log
 # Without an enrolled Guardian, every agent needs an owner passkey appraisal at
 # least every AGENT_OWNER_APPRAISAL_TTL_SECONDS (12 h by default) or it is
 # suspended and stops minting; renew with POST /agents/{did}/appraisal (no

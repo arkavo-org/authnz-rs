@@ -99,7 +99,7 @@ paths:
   `arkavo-agent-claim\n<did>\n<ts>`) tells the key's holder who claims it.
   Neither route takes another credential; both check the proof before any
   read and share the mint rate limit.
-- `AGENT_OWNER_PROOF` (`Mode`, `log` by default): what an authorize the key
+- `AGENT_OWNER_PROOF` (`Mode`, `enforce` by default): what an authorize the key
   has not agreed to becomes. `log` writes a delegation as before v3 and logs
   it at warn; `enforce` writes a **claim that waits**
   (`AgentTrust::pending`: `unassessed` with an `appraised_until`). A proof
