@@ -145,7 +145,9 @@ pub const OAUTH_LIMIT: RateLimit = RateLimit {
 };
 
 /// Token mints a device or an agent asks for: `POST /game/token` and
-/// `POST /agents/token`. Per-account limits sit behind this one.
+/// `POST /agents/token`, and the two calls an agent makes before its first
+/// one (`POST /agents/claim`, `POST /agents/confirm`). Per-account limits sit
+/// behind this one.
 pub const MINT_LIMIT: RateLimit = RateLimit {
     burst: 60,
     refill: Duration::from_secs(1),

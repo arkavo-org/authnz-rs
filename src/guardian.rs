@@ -1,7 +1,7 @@
 //! Guardians: enrollment (`POST /guardians`), listing (`GET /guardians`),
 //! revocation (`DELETE /guardians/{id}`) and request authentication by
 //! `X-Guardian-Signature`. A Guardian may only latch a quarantine on, or
-//! appraise, its owner's agents. Contract: docs/agent-credentials-contract.md (v2).
+//! appraise, its owner's agents. Contract: docs/agent-credentials-contract.md (v3).
 
 use crate::AppState;
 use crate::agent::{AgentError, db_err};

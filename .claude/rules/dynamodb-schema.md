@@ -351,6 +351,11 @@ paths:
   most recent recovery cleared), recovered_at (Number, never removed: the
   owner may not appraise a recovered key), updated_at (Number). A pre-v2
   `workload_id` attribute is removed by the next authorize.
+- **The key's agreement** (contract v3): proved_owner (String/UUID, the
+  account the agent's key last agreed to act for; absent until it has). It
+  counts only while it equals root_user_id, and no write removes it. A claim
+  that waits for the key is `unassessed` **with** an appraised_until, the one
+  combination no other write leaves; 0.60.0 reads it as `unassessed`.
 - **Reads**: `get_agent_delegation` is `consistent_read(true)` (issuance and
   the status lease must see the latch).
 - **Writes**: every trust-state change is one conditional `UpdateItem` —
@@ -358,7 +363,12 @@ paths:
   owner's own delegation on the `state_version` read (`attribute_not_exists`
   when 0), not quarantined, the same owner, not revoked and not expired; a
   new delegation over a revoked or expired one on the version read, not
-  quarantined, its previous owner, and still revoked or expired; quarantine on
+  quarantined, its previous owner, and still revoked or expired; one over
+  another owner's live delegation the key never agreed to on the version
+  read, not quarantined, that owner, and `proved_owner` still not that owner;
+  the key's agreement (`proved_owner`, and `eligible` with
+  `state_version + 1` when the claim waited) on the owner and version read,
+  not quarantined, not revoked and not expired; quarantine on
   the owner and version read, not quarantined and the incident not being
   the one last cleared; recover on quarantined, the latched incident and the
   version read; appraisal on the version read, not quarantined and a live

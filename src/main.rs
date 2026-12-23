@@ -61,6 +61,9 @@ mod app_attest_policy;
 #[cfg(test)]
 mod age_range_tests;
 mod agent;
+mod agent_owner;
+#[cfg(test)]
+mod agent_owner_tests;
 #[cfg(test)]
 mod agent_plane_tests;
 mod agent_state;
@@ -521,6 +524,9 @@ pub struct AppState {
     /// Whether a failed App Attest key-policy check refuses the attestation
     /// (`APP_ATTEST_KEY_POLICY`: `log`, the default, or `enforce`).
     pub app_attest_key_policy: app_attest_policy::Mode,
+    /// Whether an authorize waits for the agent's key to agree to the owner
+    /// (`AGENT_OWNER_PROOF`: `log`, the default, or `enforce`).
+    pub agent_owner_proof: agent_owner::Mode,
     /// Appraisal lifetimes (`AGENT_OWNER_APPRAISAL_TTL_SECONDS`,
     /// `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS`), validated at startup.
     pub appraisal: agent_state::AppraisalConfig,
@@ -788,6 +794,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_attest_key_policy =
         app_attest_policy::Mode::parse(env::var("APP_ATTEST_KEY_POLICY").ok().as_deref())?;
     log::info!("App Attest key policy: {app_attest_key_policy:?}");
+    let agent_owner_proof =
+        agent_owner::Mode::parse(env::var("AGENT_OWNER_PROOF").ok().as_deref())?;
+    log::info!("Agent owner proof: {agent_owner_proof:?}");
     if agent_status_client_ids.is_empty() {
         log::warn!(
             "AGENT_STATUS_CLIENT_IDS is empty: GET /agents/:did/status will 403 and the platform will withhold every agent's entitlements"
@@ -911,6 +920,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         moderator_push_client_ids: Arc::new(moderator_push_client_ids),
         device_key_lookups: Arc::default(),
         app_attest_key_policy,
+        agent_owner_proof,
         appraisal,
         app_attest_app_id: Arc::new(parse_app_attest_app_ids(
             env::var("APP_ATTEST_APP_ID").ok().as_deref(),
@@ -1279,7 +1289,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/agents/token",
-            post(agent::issue_agent_token).layer(mint_limit),
+            post(agent::issue_agent_token).layer(mint_limit.clone()),
+        )
+        // The agent's key asks who claims it, and agrees to its owner. Contract v3.
+        .route(
+            "/agents/claim",
+            post(agent_owner::read_claim).layer(mint_limit.clone()),
+        )
+        .route(
+            "/agents/confirm",
+            post(agent_owner::confirm_owner).layer(mint_limit),
         )
         // Agent identity quarantine (owner or enrolled Guardian). Contract v2.
         .route(
@@ -2842,6 +2861,7 @@ pub(crate) mod test_helpers {
             moderator_push_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             device_key_lookups: Arc::default(),
             app_attest_key_policy: app_attest_policy::Mode::Log,
+            agent_owner_proof: agent_owner::Mode::Log,
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),

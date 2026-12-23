@@ -157,7 +157,7 @@ DYNAMODB_IDENTITY_LINKS_TABLE=identity_links
 DYNAMODB_AGENT_DELEGATIONS_TABLE=agent_delegations
 DYNAMODB_GUARDIANS_TABLE=guardians
 
-# Agent credentials (docs/agent-credentials-contract.md v2)
+# Agent credentials (docs/agent-credentials-contract.md v3)
 # Agent tokens go to every audience listed here, and only the platform checks
 # agent status, so list exactly these two. Never the KAS
 # (https://kas.arkavo.net) nor "arkavo": either one stops startup.
@@ -380,7 +380,7 @@ enrollment and signed request fails with 503. The agent trust state
 (contract v2) lives on the existing `agent_delegations` rows, so there is no
 other new table; `agent_workloads` is not used (v1 was never deployed;
 delete it if a staging environment created one). See
-[docs/agent-credentials-contract.md](agent-credentials-contract.md) (v2) and
+[docs/agent-credentials-contract.md](agent-credentials-contract.md) (v3) and
 `.claude/rules/dynamodb-schema.md` for the full attribute list.
 
 ```bash
@@ -497,6 +497,26 @@ each moderator's `credentials` row (`GetItem`).
 - `MODERATOR_PUSH_CLIENT_IDS`: the service clients that may call
   `GET`/`DELETE /moderators/push` (production: `owner-kas-relay`). Unset ⇒
   403.
+
+#### The agent key's agreement to its owner (0.61.0)
+
+No new table, index or IAM action. `agent_delegations` gains one optional
+attribute, `proved_owner` (String), and existing rows need no change: a
+delegation in force keeps minting and its owner renews it as before.
+
+- `AGENT_OWNER_PROOF`: `log` (the default) or `enforce`; anything else fails
+  startup. Under `log` an authorize without the agent key's agreement is
+  accepted and logged at warn (`authorized without its key's agreement`,
+  target `authnz_rs::agent`). Under `enforce` it becomes a claim that mints
+  nothing until the agent calls `POST /agents/confirm`.
+- Switch to `enforce` only when the agent builds in use agree to their
+  owner, by `proof` in the authorize or by `/agents/claim` and
+  `/agents/confirm`: an older one stays at 403
+  `Forbidden: agent has not confirmed its owner` after a new authorize.
+  Agree the switch with the client teams first.
+- 0.60.0 reads a claim that waits as `unassessed` and mints nothing for it.
+  But it knows no agreement, so after a rollback every authorize counts as
+  under `log`: prefer a fixed release to a rollback.
 
 ### Systemd Service Setup
 

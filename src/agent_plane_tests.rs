@@ -45,6 +45,8 @@ pub(crate) fn router(state: AppState) -> Router {
             get(crate::agent::generate_agent_challenge),
         )
         .route("/agents/token", post(crate::agent::issue_agent_token))
+        .route("/agents/claim", post(crate::agent_owner::read_claim))
+        .route("/agents/confirm", post(crate::agent_owner::confirm_owner))
         .route(
             "/agents/:did/quarantine",
             post(crate::agent_state::quarantine_agent),
@@ -1674,7 +1676,7 @@ async fn an_expired_delegation_does_not_clear_the_latch() {
 }
 
 #[tokio::test]
-async fn refusal_bodies_are_contract_v2() {
+async fn refusal_bodies_are_contract_v3() {
     let Some(p) = Plane::new().await else { return };
     let (owner, cwt) = p.user(&[READ]).await;
     let auth = ("X-Auth-Token", cwt.as_str());
@@ -1709,7 +1711,7 @@ async fn refusal_bodies_are_contract_v2() {
         StatusCode::OK
     );
 
-    // The texts are pinned in docs/agent-credentials-contract.md v2; edge
+    // The texts are pinned in docs/agent-credentials-contract.md v3; edge
     // matches them byte for byte.
     let refused = |text: &str| (StatusCode::FORBIDDEN, json!(text));
     assert_eq!(
@@ -1763,6 +1765,26 @@ async fn refusal_bodies_are_contract_v2() {
         refused(
             "Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again"
         )
+    );
+    // A claim that waits for the agent's key.
+    let mut enforcing = p.state.clone();
+    enforcing.agent_owner_proof = crate::agent_owner::Mode::Enforce;
+    let waiting = Plane {
+        app: router(enforcing.clone()),
+        state: enforcing,
+        store: p.store.clone(),
+    };
+    let claimed = fresh_agent();
+    assert_eq!(
+        waiting
+            .authorize(auth, authorize_body(&claimed, "kit-1", false))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        waiting.mint(&claimed).await,
+        refused("Forbidden: agent has not confirmed its owner")
     );
 }
 
@@ -2763,6 +2785,18 @@ async fn guardians_get_403_everywhere_but_quarantine_and_appraisal() {
                 json!({"did": did, "challenge": "AA==", "signature": "AA==", "nonce": "n"})
                     .to_string(),
             ),
+        ),
+        (
+            "POST",
+            "/agents/claim".into(),
+            "/agents/claim".into(),
+            Some(json!({"agent_did": did, "proof": "1.AA"}).to_string()),
+        ),
+        (
+            "POST",
+            "/agents/confirm".into(),
+            "/agents/confirm".into(),
+            Some(json!({"agent_did": did, "owner": Uuid::nil(), "proof": "1.AA"}).to_string()),
         ),
         (
             "POST",
