@@ -189,7 +189,8 @@ Under `log` the same calls work on a delegation already in force: the agreement 
 
 While a claim waits:
 
-- `/agents/challenge` and `/agents/token` answer 403 `Forbidden: agent has not confirmed its owner`, as do quarantine, recover and `/appraisal` for the claimant and its Guardians, so a claim leaves no mark on the key. This holds for a revoked or expired claim too.
+- `/agents/challenge` and `/agents/token` answer 403 `Forbidden: agent has not confirmed its owner`, as do quarantine, recover and `/appraisal` for the claimant and its Guardians, so a claim leaves no mark on the key.
+- Once the claim is revoked or expired, quarantine, recover and `/appraisal` still answer that; `/agents/challenge` and `/agents/token` answer 403 `Delegation revoked` or `Delegation expired`, as for any dead delegation.
 - `GET /agents/{did}/status` answers 404.
 - Any account may authorize the DID in its place.
 - Its owner sees it in `GET /agents/delegations` (`"state": "unassessed"`, `"confirmed": false`, `"appraised_until": null`) and may revoke it.
