@@ -451,7 +451,7 @@ the underlying per-item actions on each referenced table:
 | `DYNAMODB_IDENTITY_LINKS_TABLE` | existing `UpdateItem`, `GetItem`, `DeleteItem`, `Scan`, `BatchGetItem`, `PutItem` |
 | `PATREON_KMS_KEY_ID` | existing `kms:Encrypt` and `kms:Decrypt`; new writes pass per-user `EncryptionContext` (`purpose=patreon_tokens, user_id=<uuid>` or `purpose=apple_tokens, user_id=<uuid>`) while `Decrypt` falls back to empty context (still pinning `key_id`) for pre-0.42.1 rows — ensure no key policy or IAM condition restricts `kms:EncryptionContext:*` |
 
-#### Assessment-record tokens (0.57.0)
+#### Registration key bindings (0.57.0)
 
 No new table or index. Two changes to `DYNAMODB_DEVICE_BINDINGS_TABLE`:
 
@@ -462,12 +462,28 @@ No new table or index. Two changes to `DYNAMODB_DEVICE_BINDINGS_TABLE`:
   for the stored item (`ReturnValuesOnConditionCheckFailure`), so an SDK
   retry of the same write succeeds.
 
-`ASSESSMENT_TOKEN_AUDIENCE` (one value; production
-`arks:assessment-records`) turns on `POST /device-check/assessment-challenge`
-and `/assessment-token`; unset, both answer 503. They need `REDIS_URL` and
-`APP_ATTEST_APP_ID` at request time: their challenges have no in-memory
-fallback, so a Redis outage answers 503 on these two routes alone. See
-[assessment-record-token.md](assessment-record-token.md).
+0.57.0 also added `POST /device-check/assessment-challenge` and
+`/assessment-token`, behind `ASSESSMENT_TOKEN_AUDIENCE`. 0.58.0 removed
+both, unused: from then on the setting is not read, and the line can go
+from the start script.
+
+#### App Attest keys for verifiers, the Mac checks (0.58.0)
+
+No new table or index. `device_bindings` gains two optional attributes,
+`key_policy_verified` (Boolean) and `validation_category` (Number), written
+with the binding; bindings from before read as unverified.
+
+- `DEVICE_KEY_CLIENT_IDS`: the service clients that may call
+  `GET /device-keys/:key_id` (production: `arks-media`). Unset ⇒ 403.
+- `APP_ATTEST_KEY_POLICY`: `log` (the default) or `enforce`. Start with
+  `log`, and add `authnz_rs::app_attest_policy=info` to `RUST_LOG` so each
+  attestation's system name and result reach the log. Switch to `enforce`
+  only once the logged names cover every app and device in use: it gates
+  registration and `POST /device-check/attest` in every app.
+- The route reads `device_bindings` (`GetItem`) and `credentials`
+  (`GetItem`), which identity already may.
+- `POST /device-check/assessment-challenge` and `/assessment-token` are
+  removed (above); drop `ASSESSMENT_TOKEN_AUDIENCE` from the start script.
 
 ### Systemd Service Setup
 

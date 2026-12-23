@@ -57,7 +57,7 @@ mod account;
 mod account_tests;
 mod activity;
 mod age_range;
-mod assessment;
+mod app_attest_policy;
 #[cfg(test)]
 mod age_range_tests;
 mod agent;
@@ -77,6 +77,7 @@ mod authn;
 mod creator_access;
 mod db;
 mod device_check;
+mod device_keys;
 mod edge;
 mod entities;
 mod entitlements;
@@ -482,9 +483,6 @@ pub struct AppState {
     /// Activity tokens (`POST /activity/tokens`, #172): the audiences and the
     /// per-account count.
     pub activity: Arc<activity::ActivityTokens>,
-    /// Assessment-record tokens (`POST /device-check/assessment-token`,
-    /// #195): the audience and the per-account counts.
-    pub assessment: Arc<assessment::AssessmentTokens>,
     /// `POST /owner-kas/token` mints per account in the current minute (#146).
     pub owner_kas_mints: Arc<owner_kas::MintLimiter>,
     /// `DELETE /oauth/apple/link` per account per minute (each one scans).
@@ -496,6 +494,14 @@ pub struct AppState {
     /// client_ids whose service CWTs may ask for an account's activity-log
     /// pseudonym (`ACTIVITY_OWNER_CLIENT_IDS`, #172): the KASes. Empty ⇒ 403.
     pub activity_owner_client_ids: Arc<Vec<String>>,
+    /// client_ids whose service CWTs may read App Attest keys
+    /// (`DEVICE_KEY_CLIENT_IDS`, `GET /device-keys/:key_id`): arks. Empty ⇒ 403.
+    pub device_key_client_ids: Arc<Vec<String>>,
+    /// `GET /device-keys/:key_id` per client per minute.
+    pub device_key_lookups: Arc<device_keys::LookupLimiter>,
+    /// Whether a failed App Attest key-policy check refuses the attestation
+    /// (`APP_ATTEST_KEY_POLICY`: `log`, the default, or `enforce`).
+    pub app_attest_key_policy: app_attest_policy::Mode,
     /// Appraisal lifetimes (`AGENT_OWNER_APPRAISAL_TTL_SECONDS`,
     /// `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS`), validated at startup.
     pub appraisal: agent_state::AppraisalConfig,
@@ -728,12 +734,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Activity token audiences (none: off): {}",
         activity.audiences.join(",")
     );
-    taken.extend(activity.audiences.iter().map(String::as_str));
-    let assessment = assessment::AssessmentTokens::parse(
-        env::var("ASSESSMENT_TOKEN_AUDIENCE").ok().as_deref(),
-        &taken,
-    )
-    .map_err(|e| format!("assessment token config: {e}"))?;
 
     let admin_client_ids = parse_id_list(env::var("ADMIN_CLIENT_IDS").ok());
     if admin_client_ids.is_empty() {
@@ -758,6 +758,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::warn!("OWNER_KAS_RELAY_CLIENT_IDS is empty: the owner-KAS relay read will 403");
     }
     let activity_owner_client_ids = parse_id_list(env::var("ACTIVITY_OWNER_CLIENT_IDS").ok());
+    let device_key_client_ids = parse_id_list(env::var("DEVICE_KEY_CLIENT_IDS").ok());
+    if device_key_client_ids.is_empty() {
+        log::warn!("DEVICE_KEY_CLIENT_IDS is empty: GET /device-keys/:key_id will 403");
+    }
+    let app_attest_key_policy =
+        app_attest_policy::Mode::parse(env::var("APP_ATTEST_KEY_POLICY").ok().as_deref())?;
+    log::info!("App Attest key policy: {app_attest_key_policy:?}");
     if agent_status_client_ids.is_empty() {
         log::warn!(
             "AGENT_STATUS_CLIENT_IDS is empty: GET /agents/:did/status will 403 and the platform will withhold every agent's entitlements"
@@ -853,11 +860,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         market: Arc::new(market),
         game: Arc::new(game),
         activity: Arc::new(activity),
-        assessment: Arc::new(assessment),
         owner_kas_mints: Arc::default(),
         apple_unlinks: Arc::default(),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
         activity_owner_client_ids: Arc::new(activity_owner_client_ids),
+        device_key_client_ids: Arc::new(device_key_client_ids),
+        device_key_lookups: Arc::default(),
+        app_attest_key_policy,
         appraisal,
         app_attest_app_id: Arc::new(parse_app_attest_app_ids(
             env::var("APP_ATTEST_APP_ID").ok().as_deref(),
@@ -880,16 +889,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("game token config: {e}"))?;
     app_state
         .activity
-        .refuse_client_ids(client_ids.clone())
-        .map_err(|e| format!("activity token config: {e}"))?;
-    app_state
-        .assessment
         .refuse_client_ids(client_ids)
-        .map_err(|e| format!("assessment token config: {e}"))?;
-    // After APP_ATTEST_APP_ID is read: without it both routes answer 503.
-    app_state
-        .assessment
-        .log_state(!app_state.app_attest_app_id.is_empty());
+        .map_err(|e| format!("activity token config: {e}"))?;
     let oidc_code_store = AuthorizationCodeStore::new(redis_client.clone());
     let oidc_refresh_store = RefreshTokenStore::new(redis_client.clone());
     let apple_jwks_cache = Arc::new(AppleJwksCache::new());
@@ -1114,6 +1115,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // Entity lookup (service CWT required). Spec §2.4.
         .route("/entities/:id", get(entities::get_entity))
+        // App Attest keys for the services that verify their signatures
+        // (arks). Service CWT on DEVICE_KEY_CLIENT_IDS; limited per client,
+        // never per peer. A wildcard, so a key id with a `/` (the standard
+        // alphabet) reaches the handler and is a 400, not the router's 404.
+        .route("/device-keys/*key_id", get(device_keys::get_device_key))
         // Creator-subscription lookup for the platform (#189; service CWT,
         // ENTITY_CLIENT_IDS / ADMIN_CLIENT_IDS). Never rate-limited: one
         // service client speaks for every decision.
@@ -1171,16 +1177,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(generate_assertion_challenge).layer(ceremony_limit.clone()),
         )
         .route("/device-check/assert", post(finish_assertion))
-        // Assessment-record tokens (#195): a challenge per record, then a
-        // 5-minute token for arks naming the record an App Attest key signed.
-        .route(
-            "/device-check/assessment-challenge",
-            post(assessment::challenge_handler).layer(mint_limit.clone()),
-        )
-        .route(
-            "/device-check/assessment-token",
-            post(assessment::token_handler).layer(mint_limit.clone()),
-        )
         // App Attest–bound Declared Age Range assertions: sealed as ML-KEM-1024
         // TDF-CBOR on the device session row, referenced by `arkavo_facts_id`.
         .route(
@@ -2651,11 +2647,13 @@ pub(crate) mod test_helpers {
             market: Arc::new(None),
             game: Arc::default(),
             activity: Arc::default(),
-            assessment: Arc::default(),
             owner_kas_mints: Arc::default(),
             apple_unlinks: Arc::default(),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             activity_owner_client_ids: Arc::new(vec!["activity-kas".into()]),
+            device_key_client_ids: Arc::new(vec!["arks".into()]),
+            device_key_lookups: Arc::default(),
+            app_attest_key_policy: app_attest_policy::Mode::Log,
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::local_only(),

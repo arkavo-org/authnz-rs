@@ -60,8 +60,9 @@ pub enum HandleRowState {
     Issued,
 }
 
-/// A `device_bindings` item: every attribute of `binding`, `app_env` only
-/// when known.
+/// A `device_bindings` item: every attribute of `binding`, `app_env` and
+/// `validation_category` only when known, `key_policy_verified` only when
+/// true.
 fn device_binding_item(
     binding: &crate::device_check::DeviceBinding,
 ) -> std::collections::HashMap<String, AttributeValue> {
@@ -101,6 +102,15 @@ fn device_binding_item(
         item.insert(
             "app_env".to_string(),
             AttributeValue::S(env.as_str().to_string()),
+        );
+    }
+    if binding.key_policy_verified {
+        item.insert("key_policy_verified".to_string(), AttributeValue::Bool(true));
+    }
+    if let Some(category) = binding.validation_category {
+        item.insert(
+            "validation_category".to_string(),
+            AttributeValue::N(category.to_string()),
         );
     }
     item
@@ -2038,6 +2048,34 @@ impl DynamoDBStore {
             .parse::<i64>()
             .map_err(|_| DynamoDBError::Internal("Failed to parse updated_at".into()))?;
 
+        // Optional like `app_env`: absent on every binding written before
+        // the key-policy checks. Anything but `true` reads as unverified, and
+        // an unreadable category as none, never as an error.
+        let key_policy_verified = match item.get("key_policy_verified") {
+            None => false,
+            Some(AttributeValue::Bool(v)) => *v,
+            Some(v) => {
+                warn!(
+                    "Unreadable key_policy_verified on device binding {}: {:?}",
+                    device_id, v
+                );
+                false
+            }
+        };
+        let validation_category = match item.get("validation_category") {
+            None => None,
+            Some(v) => {
+                let parsed = v.as_n().ok().and_then(|n| n.parse::<u32>().ok());
+                if parsed.is_none() {
+                    warn!(
+                        "Unreadable validation_category on device binding {}: {:?}",
+                        device_id, v
+                    );
+                }
+                parsed
+            }
+        };
+
         Ok(crate::device_check::DeviceBinding {
             device_id,
             user_id,
@@ -2045,6 +2083,8 @@ impl DynamoDBStore {
             counter,
             app_id,
             app_env,
+            key_policy_verified,
+            validation_category,
             created_at,
             updated_at,
         })

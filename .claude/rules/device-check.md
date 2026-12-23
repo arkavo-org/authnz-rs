@@ -2,9 +2,8 @@
 paths:
   - "src/device_check.rs"
   - "src/registration_gate_tests.rs"
-  - "src/assessment.rs"
-  - "src/assessment_tests.rs"
-  - "src/assessment_token.rs"
+  - "src/app_attest_policy.rs"
+  - "src/device_keys.rs"
 ---
 
 ## Apple DeviceCheck Implementation Details
@@ -15,7 +14,8 @@ paths:
 - **Replay protection**: Monotonic counter must increment with each assertion
 - **Nonce binding**: Challenge bound to attestation/assertion via SHA256
 - **Device verification**: Proves request comes from genuine Apple device running unmodified app
-- Assertion CWT carries `arkavo_npe = {type: device, class, attestation_expiry, device_id, app_id_hash?, app_env?}` and, when `OIDC_PLATFORM_AUDIENCE` is set, that audience.
+- Assertion CWT carries `arkavo_npe = {type: device, class, attestation_expiry, device_id, app_id_hash?, app_env?, key_policy_verified?}` and, when `OIDC_PLATFORM_AUDIENCE` is set, that audience.
+  `key_policy_verified` is CBOR `true` only on a binding that passed the Mac checks; never `false`.
   `app_id_hash` (lowercase hex `rpIdHash`) only while `APP_ATTEST_APP_ID` accepts it;
   `app_env` (`production`|`development`, from the aaguid) only on bindings attested since #114.
 
@@ -80,7 +80,14 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
     recover until reinstalled. Change it only with the Creator team. A 409
     `counter_stale` there is a plain failure to them (no rebind).
   - Creator's `POST /device-check/attest` always attests a fresh key and
-    treats any non-2xx as non-fatal, so its body is not parsed.
+    treats any non-2xx as non-fatal. **Creator replaces an unusable key once
+    per account and counts these answers as a rejected key** (wire
+    contract, 2026-12-22): 400 plain text starting `Invalid attestation
+    object: `, `Invalid format: `, `Invalid certificate chain: `, `Invalid
+    authenticator data: ` or `Invalid counter: `; 401 with the nonce,
+    `key_id` and aaguid texts; 403 JSON `key_policy_rejected`. `Corrupt
+    Session` means a new challenge, 409 a bound key, anything else no
+    answer. Change none of them without the Creator team.
 - CBOR attestation object parsing ("apple-appattest" format). Apple sends **camelCase** keys
   (`attStmt`, `authData`), so the deserialization structs carry
   `#[serde(rename_all = "camelCase")]` — without it every genuine attestation fails at CBOR
@@ -152,23 +159,55 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
     device attests a new key. `GET /entities/device:<key_id>` carries the
     same two fields (`device_check::device_app_claims`).
 
-## assessment.rs: assessment-record tokens (#195)
+## app_attest_policy.rs: the Mac checks (0.58.0)
 
-Contract: [docs/assessment-record-token.md](docs/assessment-record-token.md).
+Contract: [docs/device-keys.md](docs/device-keys.md), "The Mac checks".
 
-- `POST /device-check/assessment-challenge` and `/assessment-token` take a
-  passkey auth CWT (`agent::verify_passkey_auth_claims`), never a
-  DeviceCheck token. The challenge is in Redis alone
-  (`EphemeralStore::put_new_redis_only` / `take_redis_only`): **no
-  in-memory fallback**, so a Redis outage is 503 on these routes and
-  nothing else. Owner decision 2026-12-07; do not add a fallback.
-- Every stateless check (body, rate limit, live account) comes **before**
-  the challenge is taken; anything after spends it.
-- The App Attest key signs `assessment_token::client_data_hash` (its own
-  context line). The counter is still checked and advanced by
-  compare-and-set: assessment and sign-in assertions share it.
-- A key is usable only when bound to the caller, with an `app_env`, for an
-  accepted app; otherwise 403 `device_not_bound`, refused at the challenge
-  so no assertion is spent.
-- Error bodies are `mint::refuse` JSON; the token is the
-  `assessment_token` purpose-token profile.
+- Read in `verify_attestation_at` **after** the chain check, from the
+  credCert Apple vouches for, on every attestation path. One info line per
+  attestation under the module's target (system, policy result, category,
+  verdict); a deployment logs it only when `RUST_LOG` names
+  `authnz_rs::app_attest_policy`.
+- The system is the OCTET STRING under tag [1026] of `100.8.7`, read by DER
+  structure (high tag numbers, minimal encodings), never by searching for a
+  string: Apple's iOS sample also holds "Internal" under another tag. A
+  repeated tag or malformed SEQUENCE reads as no name; an unprintable one is
+  kept as `0x<hex>`, which matches nothing.
+- `100.8.6` is compared as its whole 72-byte value (`MAC_KEY_POLICY`), only
+  for `macosx`. iOS keys carry the extension with another value: its
+  presence never identifies a Mac.
+- authData is parsed by structure, never by the flags byte: the credential
+  key, at most one extensions map, nothing after. `apple_validation_category_01`
+  (4 bytes, little endian) is recorded, never refused on.
+- `APP_ATTEST_KEY_POLICY=log` (default) refuses nothing; `enforce` refuses a
+  Mac key without Apple's value, a missing or unknown system (only `macosx`
+  and `iphoneos` are known) and malformed authData (`KeyPolicyRefused`:
+  403 JSON `key_policy_rejected` from `POST /device-check/attest`, the
+  preflight's `attestation_invalid`). A Mac key that passes gets
+  the flag in **both** modes. Turning `enforce` on also gates registration
+  in every app: read the logged system names first.
+- `key_policy_verified` and `validation_category` ride `AttestedKey` →
+  `TicketBinding` (`serde(default)`: a ticket an older binary wrote binds
+  unverified) → `DeviceBinding`. A binding written before 0.58.0 can never
+  get the flag: attestations are not kept.
+
+## device_keys.rs: GET /device-keys/:key_id (0.58.0)
+
+Contract: [docs/device-keys.md](docs/device-keys.md).
+
+- For a service that verifies a key's assertions itself (arks). Service CWT
+  on `DEVICE_KEY_CLIENT_IDS`: 401 `unauthorized`, 403 `forbidden`, decided
+  before the path. Then the per-client limit (`LookupLimiter`, 600 a
+  minute; never per peer), then the key id: exactly 43 characters of
+  unpadded base64url naming 32 bytes, else 400 `invalid_request`. The route
+  is a **wildcard** (`/device-keys/*key_id`) so a key id with `/` (the
+  standard alphabet) reaches the handler and is a 400, not the router's
+  404.
+- The binding is read with `get_device_binding` (consistent), then the
+  account with `is_account_live`: a tombstone, pending or complete, is 404,
+  as is no binding. A store fault is 500 `server_error`.
+- 200 `no-store`, camelCase: `keyId`, `publicKey` (standard base64 DER
+  SPKI), `appIdHash` and `appEnv` from `device_app_claims` (the same rule
+  as the token), `keyPolicyVerified` only when true, `validationCategory`
+  when stored. **Never the account.**
+

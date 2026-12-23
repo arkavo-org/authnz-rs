@@ -93,7 +93,7 @@ description is for logs and is not part of this contract.
 | `attest_registration_cap` | 403 | Lifetime cap for this `key_id`. Never clears. | **Permanent.** The only code that may mean "this key is spent". |
 | `app_id_mismatch` | 400 | `rpIdHash` is not in `APP_ATTEST_APP_ID`. Wrong app, or server misconfigured. | **Retryable.** Not the user's fault. |
 | `app_id_not_configured` | 503 | `APP_ATTEST_APP_ID` unset; the gate refuses to admit anything. | **Retryable.** Server misconfiguration. |
-| `attestation_invalid` | 400 | Attestation failed verification. | **Retryable.** |
+| `attestation_invalid` | 400 | Attestation failed verification. With `APP_ATTEST_KEY_POLICY=enforce` (0.58.0, off by default), also a Mac key without Apple's Mac key policy, or a certificate naming no known system (`docs/device-keys.md`; `POST /device-check/attest` answers 403 `key_policy_rejected` instead). | **Retryable.** |
 | `session_invalid` | 400 | No challenge in session — cookie dropped, or already consumed. | **Retryable** from call 1. |
 | `attest_unavailable` | 503 | Backing store unreachable. | **Retryable.** |
 
@@ -202,8 +202,7 @@ The ticket lives in the session for **600 seconds** and is spent by exactly one 
   `key_id`.
 - **The ticket's key is bound to the new account** (0.57.0, #195): `POST /register` writes its
   `device_bindings` row (counter 0) in the transaction that creates the account, so the key serves
-  DeviceCheck sign-in assertions and assessment records (`docs/assessment-record-token.md`) at
-  once. Do not attest it again: `POST /device-check/attest` for a key that already has a binding,
+  DeviceCheck sign-in assertions at once. Do not attest it again: `POST /device-check/attest` for a key that already has a binding,
   for any account, is **409** `{"error":"key_already_bound"}` (before 0.57.0 the same account could
   re-attest, which reset the counter, and the 409 was plain text for another account only). A ticket
   from before 0.57.0, or a key bound already, creates the account unbound; it binds a new key on its

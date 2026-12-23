@@ -110,6 +110,16 @@ pub struct DeviceBinding {
     /// again.
     #[serde(default)]
     pub app_env: Option<AppEnv>,
+    /// Whether the key passed the Mac checks when it was attested
+    /// (`app_attest_policy`): it names macOS and carries Apple's Mac key
+    /// policy. False on every binding written before they existed: the
+    /// attestation is not kept, so such a key can never be checked.
+    #[serde(default)]
+    pub key_policy_verified: bool,
+    /// The attestation's `apple_validation_category_01`. `None` when absent
+    /// or on a binding written before it was stored.
+    #[serde(default)]
+    pub validation_category: Option<u32>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -187,6 +197,9 @@ pub struct AttestedKey {
     pub rp_id_hash_str: String,
     pub counter: u32,
     pub app_env: AppEnv,
+    /// The key passed the Mac checks (`app_attest_policy::Findings::verdict`).
+    pub key_policy_verified: bool,
+    pub validation_category: Option<u32>,
 }
 
 /// How strictly [`verify_attestation`] treats the app-id configuration.
@@ -198,6 +211,9 @@ pub struct VerifyOptions<'a> {
     /// When true, an empty `expected_app_ids` is an error rather than a
     /// warning. The registration gate sets this; the bound-device path does not.
     pub require_app_id: bool,
+    /// Whether a failed key-policy check refuses (`APP_ATTEST_KEY_POLICY`).
+    /// The same on every path.
+    pub key_policy: crate::app_attest_policy::Mode,
 }
 
 /// Verify an App Attest attestation and return the attested key.
@@ -360,6 +376,20 @@ pub fn verify_attestation_at(
     // structural, rpIdHash, aaguid, key_id, and nonce check passes.
     validate_certificate_chain_at(&attestation.att_stmt.x5c, now)?;
 
+    // Read only from a certificate Apple's chain vouches for. Logged on every
+    // attestation; refused only when enforcing.
+    let findings =
+        crate::app_attest_policy::Findings::of(&attestation.att_stmt.x5c[0], &attestation.auth_data);
+    let verdict = findings.verdict();
+    findings.log(key_id, &auth_data.rp_id_hash_str, &verdict, opts.key_policy);
+    let key_policy_verified = match verdict {
+        Ok(verified) => verified,
+        Err(reason) if opts.key_policy == crate::app_attest_policy::Mode::Enforce => {
+            return Err(DeviceCheckError::KeyPolicyRefused(reason.into()));
+        }
+        Err(_) => false,
+    };
+
     // Extract public key from verified leaf certificate
     let public_key = extract_public_key_from_cert(&attestation.att_stmt.x5c[0])?;
 
@@ -369,6 +399,8 @@ pub fn verify_attestation_at(
         rp_id_hash_str: auth_data.rp_id_hash_str,
         counter: auth_data.counter,
         app_env,
+        key_policy_verified,
+        validation_category: findings.validation_category,
     })
 }
 
@@ -410,6 +442,12 @@ pub struct TicketBinding {
     /// The attested `rpIdHash`, lowercase hex.
     pub app_id: String,
     pub app_env: AppEnv,
+    /// As on [`DeviceBinding`]. Absent from a ticket an older binary wrote:
+    /// that key binds unverified.
+    #[serde(default)]
+    pub key_policy_verified: bool,
+    #[serde(default)]
+    pub validation_category: Option<u32>,
 }
 
 impl TicketBinding {
@@ -419,6 +457,8 @@ impl TicketBinding {
             public_key: attested.public_key.clone(),
             app_id: attested.rp_id_hash_str.clone(),
             app_env: attested.app_env,
+            key_policy_verified: attested.key_policy_verified,
+            validation_category: attested.validation_category,
         }
     }
 
@@ -433,6 +473,8 @@ impl TicketBinding {
             counter: 0,
             app_id: self.app_id.clone(),
             app_env: Some(self.app_env),
+            key_policy_verified: self.key_policy_verified,
+            validation_category: self.validation_category,
             created_at: now,
             updated_at: now,
         }
@@ -511,6 +553,7 @@ pub fn preflight_error_mapping(err: &DeviceCheckError) -> (StatusCode, &'static 
         | DeviceCheckError::NonceMismatch
         | DeviceCheckError::KeyIdMismatch
         | DeviceCheckError::InvalidAaguid(_)
+        | DeviceCheckError::KeyPolicyRefused(_)
         | DeviceCheckError::InvalidAuthenticatorData(_)
         | DeviceCheckError::InvalidCounter(_)
         | DeviceCheckError::InvalidClientData(_)
@@ -669,6 +712,7 @@ pub async fn register_attest(
             // Admission control: unset would admit an attestation from any
             // App Attest-capable app, so this path refuses rather than warns.
             require_app_id: true,
+            key_policy: app_state.app_attest_key_policy,
         },
     )?;
 
@@ -800,6 +844,7 @@ pub async fn finish_attestation(
             // Legacy bound-device path keeps warn-and-continue on an unset
             // APP_ATTEST_APP_ID; the registration gate (Task 5) passes true.
             require_app_id: false,
+            key_policy: app_state.app_attest_key_policy,
         },
     )?;
 
@@ -1501,6 +1546,7 @@ pub fn mint_assertion_token(
         device_id: Some(binding.device_id.clone()),
         app_id_hash,
         app_env,
+        key_policy_verified: binding.key_policy_verified.then_some(true),
         delegation_id: None,
         depth: None,
         chain: None,
@@ -1650,6 +1696,10 @@ pub enum DeviceCheckError {
 
     #[error("App Attest key is already bound")]
     DeviceBindingConflict,
+
+    /// A key-policy check failed while `APP_ATTEST_KEY_POLICY=enforce`.
+    #[error("App Attest key policy refused: {0}")]
+    KeyPolicyRefused(String),
 }
 
 impl IntoResponse for DeviceCheckError {
@@ -1691,6 +1741,20 @@ impl IntoResponse for DeviceCheckError {
                 StatusCode::UNAUTHORIZED,
                 format!("Invalid App Attest aaguid: {}", err),
             ),
+            // JSON with a stable token, like the 409 below: a client that
+            // replaces a refused key a bounded number of times must tell this
+            // apart from a stale challenge or an outage. Permanent for this
+            // key; `message` is for people, never matched.
+            DeviceCheckError::KeyPolicyRefused(err) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "error": "key_policy_rejected",
+                        "message": format!("App Attest key policy refused: {err}"),
+                    })),
+                )
+                    .into_response();
+            }
             // 503, deliberately not 403: the server cannot decide, which is an
             // operator problem and is retryable. A 403 here would be
             // indistinguishable from a genuine permanent refusal at the first
@@ -2174,6 +2238,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: &[],
                 require_app_id: false,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
         )
         .unwrap_err();
@@ -2195,6 +2260,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: &[],
                 require_app_id: false,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
         )
         .unwrap_err();
@@ -2212,6 +2278,7 @@ mod tests {
         let opts = VerifyOptions {
             expected_app_ids: &ids,
             require_app_id: true,
+            key_policy: crate::app_attest_policy::Mode::Log,
         };
         assert_eq!(opts.expected_app_ids.len(), 2);
         assert!(opts.require_app_id);
@@ -2225,6 +2292,8 @@ mod tests {
             rp_id_hash_str: "ea2d".into(),
             counter: 0,
             app_env: super::AppEnv::Development,
+            key_policy_verified: false,
+            validation_category: None,
         };
         assert_eq!(k.key_id, "k");
         assert_eq!(k.counter, 0);
@@ -2623,6 +2692,8 @@ mod tests {
             counter: 1,
             app_id: "app-id".to_string(),
             app_env: None,
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         };
@@ -2680,6 +2751,8 @@ mod tests {
             counter: 1,
             app_id: "app-id".to_string(),
             app_env: None,
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         };
@@ -2727,6 +2800,8 @@ mod tests {
             counter: ad.counter,
             app_id,
             app_env: None,
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         };
@@ -2764,6 +2839,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: &app_ids,
                 require_app_id: true,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
             ASN1Time::from_timestamp(f["verify_at"].as_i64().unwrap()).unwrap(),
         )
@@ -2949,6 +3025,8 @@ mod tests {
             counter: ad.counter,
             app_id: key.rp_id_hash_str.clone(),
             app_env: Some(key.app_env),
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         };
@@ -2993,6 +3071,8 @@ mod tests {
             counter: 6,
             app_id: key.rp_id_hash_str.clone(),
             app_env: Some(key.app_env),
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         };
@@ -3035,6 +3115,16 @@ mod tests {
             npe.app_id_hash.as_deref(),
             Some(key.rp_id_hash_str.as_str())
         );
+
+        // The Mac checks: `true` when the binding passed them, else absent,
+        // never `false`.
+        assert_eq!(npe.key_policy_verified, None);
+        binding.key_policy_verified = true;
+        let token = mint_assertion_token(&accepted, &binding, None, now).unwrap();
+        assert_eq!(minted_npe(&token).key_policy_verified, Some(true));
+        let raw = crate::cwt::decode_from_header(&token).unwrap();
+        let needle = [b"\x73key_policy_verified".as_slice(), &[0xf5]].concat();
+        assert!(raw.windows(needle.len()).any(|w| w == needle));
     }
 
     #[tokio::test]
@@ -3167,6 +3257,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: std::slice::from_ref(&app_id),
                 require_app_id: true,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
             fixture_instant(&f),
         )
@@ -3181,6 +3272,91 @@ mod tests {
             attested.app_env.as_str(),
             f["environment"].as_str().unwrap()
         );
+    }
+
+    /// The real Mac attestation (a development-signed build) passes the Mac
+    /// checks with enforcement on: it names `macosx`, carries Apple's exact
+    /// key policy, and reports build category 3.
+    #[test]
+    fn the_real_mac_attestation_passes_the_mac_checks_when_enforcing() {
+        let f = load_fixture();
+        let app_id = f["app_id_hash"].as_str().unwrap().to_string();
+        let attested = verify_attestation_at(
+            f["challenge"].as_str().unwrap(),
+            f["key_id"].as_str().unwrap(),
+            f["attestation_object"].as_str().unwrap(),
+            f["client_data_hash"].as_str().unwrap(),
+            &VerifyOptions {
+                expected_app_ids: std::slice::from_ref(&app_id),
+                require_app_id: true,
+                key_policy: crate::app_attest_policy::Mode::Enforce,
+            },
+            fixture_instant(&f),
+        )
+        .expect("a genuine Mac attestation passes the Mac checks");
+        assert!(attested.key_policy_verified);
+        assert_eq!(attested.validation_category, Some(3));
+        let ticket = TicketBinding::of(&attested);
+        let binding = ticket.device_binding(&attested.key_id, uuid::Uuid::new_v4(), 1);
+        assert!(binding.key_policy_verified);
+        assert_eq!(binding.validation_category, Some(3));
+    }
+
+    /// `POST /device-check/attest`'s refusal when enforcing: 403 JSON with
+    /// its own token, which Creator counts as a rejected key. The preflight
+    /// keeps `attestation_invalid`.
+    #[tokio::test]
+    async fn a_key_policy_refusal_is_403_key_policy_rejected() {
+        let err = DeviceCheckError::KeyPolicyRefused("an unknown system".into());
+        let (status, token, _) = preflight_error_mapping(&err);
+        assert_eq!((status, token), (StatusCode::BAD_REQUEST, "attestation_invalid"));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"], "key_policy_rejected");
+        assert_eq!(body.as_object().unwrap().len(), 2);
+    }
+
+    /// The fixture's credCert with one byte changed, read without its
+    /// signature: what the checks would find on such a certificate.
+    fn findings_with(f: &serde_json::Value, from: &[u8], to: &[u8]) -> crate::app_attest_policy::Findings {
+        let att = fixture_attestation(f);
+        let mut cert = att.att_stmt.x5c[0].clone();
+        let at = cert
+            .windows(from.len())
+            .position(|w| w == from)
+            .expect("the credCert holds the bytes");
+        assert_eq!(cert.windows(from.len()).filter(|w| *w == from).count(), 1);
+        cert[at..at + to.len()].copy_from_slice(to);
+        crate::app_attest_policy::Findings::of(&cert, &att.auth_data)
+    }
+
+    #[test]
+    fn one_byte_off_the_mac_policy_or_the_system_name_fails_the_mac_checks() {
+        use crate::app_attest_policy::{MAC_KEY_POLICY, MacPolicy};
+        let f = load_fixture();
+        let att = fixture_attestation(&f);
+        let real = crate::app_attest_policy::Findings::of(&att.att_stmt.x5c[0], &att.auth_data);
+        assert_eq!(real.system.as_deref(), Some("macosx"));
+        assert_eq!(real.mac_policy, MacPolicy::Match);
+        assert_eq!(real.verdict(), Ok(true));
+
+        let mut policy = MAC_KEY_POLICY.to_vec();
+        *policy.last_mut().unwrap() ^= 0x03;
+        let other_policy = findings_with(&f, &MAC_KEY_POLICY, &policy);
+        assert_eq!(other_policy.mac_policy, MacPolicy::Other);
+        assert!(other_policy.verdict().is_err());
+
+        let renamed = findings_with(&f, b"\x04\x06macosx", b"\x04\x06macosy");
+        assert_eq!(renamed.system.as_deref(), Some("macosy"));
+        assert!(renamed.verdict().is_err());
+        // A name that is not printable is kept as hex, and refused.
+        let unprintable = findings_with(&f, b"\x04\x06macosx", b"\x04\x06ios\x00\x00\x00");
+        assert_eq!(unprintable.system.as_deref(), Some("0x696f73000000"));
+        assert!(unprintable.verdict().is_err());
     }
 
     #[test]
@@ -3209,6 +3385,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: std::slice::from_ref(&app_id),
                 require_app_id: true,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
             fixture_instant(&f),
         )
@@ -3345,6 +3522,7 @@ mod tests {
             &VerifyOptions {
                 expected_app_ids: std::slice::from_ref(&app_id),
                 require_app_id: true,
+                key_policy: crate::app_attest_policy::Mode::Log,
             },
             fixture_instant(f),
         )

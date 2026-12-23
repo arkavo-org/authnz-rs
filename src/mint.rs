@@ -86,21 +86,24 @@ fn conflicts<'a>(aud: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
     others.any(|other| normal(other) == aud)
 }
 
-/// Mints per account in the current minute, in process: (window start, count).
-pub(crate) type MintWindows = HashMap<Uuid, (i64, u32)>;
+/// Requests per key in the current minute, in process: (window start, count).
+pub(crate) type Windows<K> = HashMap<K, (i64, u32)>;
 
-/// Count a mint for `user_id` at `now`, or the seconds until it may mint
-/// again.
-pub(crate) fn admit(
-    windows: &Mutex<MintWindows>,
+/// Mints per account in the current minute.
+pub(crate) type MintWindows = Windows<Uuid>;
+
+/// Count a request for `key` (an account, a service client) at `now`, or the
+/// seconds until it may make one again.
+pub(crate) fn admit<K: Eq + std::hash::Hash + Clone>(
+    windows: &Mutex<Windows<K>>,
     per_minute: u32,
-    user_id: &Uuid,
+    key: &K,
     now: i64,
 ) -> Result<(), u64> {
     const WINDOW: i64 = 60;
     let mut map = windows.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (start, _)| now - *start < WINDOW);
-    let (start, count) = map.entry(*user_id).or_insert((now, 0));
+    let (start, count) = map.entry(key.clone()).or_insert((now, 0));
     if *count >= per_minute {
         return Err((*start + WINDOW - now).max(1) as u64);
     }
