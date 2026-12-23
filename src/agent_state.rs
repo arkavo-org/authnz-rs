@@ -1,10 +1,10 @@
 //! The agent identity's trust state over HTTP. Contract:
-//! docs/agent-credentials-contract.md (v2).
+//! docs/agent-credentials-contract.md (v3).
 
 use crate::AppState;
 use crate::agent::{
-    AgentError, REFUSE_RECOVERED, REFUSE_STALE_ASSERTION, db_err, extract_ed25519_pubkey, is_live,
-    validate_did_key,
+    AgentError, REFUSE_RECOVERED, REFUSE_STALE_ASSERTION, REFUSE_UNCONFIRMED, db_err,
+    extract_ed25519_pubkey, is_live, validate_did_key,
 };
 use crate::constants::{
     AGENT_STATUS_LEASE_SECONDS, AGENTS_DELEGATE_MAX_AUTH_AGE_SECONDS, EVIDENCE_REF_MAX_LEN,
@@ -224,7 +224,9 @@ pub(crate) async fn state_caller(
     })
 }
 
-/// The identity at `did`, which must belong to `owner`.
+/// The identity at `did`, which must belong to `owner`. A claim that waits
+/// for the agent's key is not the claimant's to appraise or latch, live or
+/// not: both would outlast the claim on a key that never agreed to it.
 async fn owned_agent(
     app_state: &AppState,
     did: &str,
@@ -240,6 +242,9 @@ async fn owned_agent(
         return Err(AgentError::Forbidden(
             "agent belongs to a different owner".into(),
         ));
+    }
+    if d.trust.pending() {
+        return Err(AgentError::Forbidden(REFUSE_UNCONFIRMED.into()));
     }
     Ok(d)
 }
@@ -522,8 +527,9 @@ pub async fn appraise_agent(
 /// GET /agents/:did/status — what the platform checks before it lets an
 /// agent token's entitlements through. Served from a strongly consistent
 /// read with a 5-second lease, never from a cache. A revoked or expired
-/// delegation is 404 unless the quarantine latch is set, which is reported
-/// whatever the delegation's liveness.
+/// delegation, or a claim that waits for the agent's key, is 404 unless the
+/// quarantine latch is set, which is reported whatever the delegation's
+/// liveness.
 pub async fn agent_status(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
@@ -547,7 +553,9 @@ pub async fn agent_status(
         .get_agent_delegation(&did)
         .await
         .map_err(db_err)?
-        .filter(|d| d.trust.state == AgentState::Quarantined || is_live(d, now))
+        .filter(|d| {
+            d.trust.state == AgentState::Quarantined || (is_live(d, now) && !d.trust.pending())
+        })
         .ok_or(AgentError::DelegationNotFound)?;
     // An agent of a deleted account is gone with it, whether or not the
     // deletion has revoked its row yet (#88). A quarantine is still reported:

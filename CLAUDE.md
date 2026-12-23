@@ -48,6 +48,7 @@ when unset.
 | `AGENT_DELEGATE_CLIENT_IDS` | OIDC client_ids that may request the `agents:delegate` scope, and whose access tokens `POST /agents/authorize` (and quarantine, recover and appraisal) accept as `Authorization: Bearer` (production: `arkavo-edge`). Empty ⇒ the scope is refused for every client. |
 | `AGENT_STATUS_CLIENT_IDS` | client_ids whose service CWTs may call `GET /agents/:did/status` (intended for the platform entity resolver's `agent_status` client). Empty ⇒ 403, and the platform withholds every agent's entitlements. |
 | `AGENT_OWNER_APPRAISAL_TTL_SECONDS`, `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS` | Appraisal lifetimes: owner default 43200 (12 h), at most 86400; Guardian default and maximum 900. Out of range fails startup. |
+| `AGENT_OWNER_PROOF` | `log` (default) or `enforce`; anything else fails startup. What `POST /agents/authorize` does when the agent's key has not agreed to the owner (`agent_owner.rs`, contract v3). `log` writes the delegation and logs it at warn under `authnz_rs::agent`; `enforce` writes a claim that waits for the agent's `POST /agents/confirm`. A `proof` that is sent is checked in both; renewing a delegation in force needs none. |
 | `MODERATION_CLIENT_IDS` | client_ids whose service CWTs may set, lift and read publishing suspensions (`PUT`/`DELETE`/`GET /admin/users/:id/publishing-suspension`). Empty ⇒ 403. See `docs/creator-publishing-entitlement.md`. |
 | `MODERATOR_ADMIN_CLIENT_IDS` | client_ids whose service CWTs may grant, remove and read the `moderator` role (`PUT`/`DELETE`/`GET /admin/users/:id/moderator`; #182). An operator action: the secret stays on the identity host, and an id also on `MODERATION_CLIENT_IDS` fails startup. Empty ⇒ 403. See `docs/moderator-role.md`. |
 | `OWNER_KAS_RELAY_CLIENT_IDS` | client_ids whose service CWTs may read owner-KAS routes and remove unregistered push tokens (`GET /owner-kas/routes/:id/relay`, `DELETE …/relay/push`; #148). Production: `owner-kas-relay`, the relay's (arkavo-rs) own client, never `arks-media`. Empty ⇒ 403 (startup warns). |
@@ -96,7 +97,7 @@ contract changes only with the teams that build against it.
 | OIDC provider, OAuth bounce | `oidc.rs`, `main.rs` | `oidc.md` | `docs/pep-service-clients.md` |
 | Apple sign-in (link-only) | `apple_signin.rs`, `apple_tokens.rs`, `identity.rs` | `federated-signin.md` | |
 | Patreon link and snapshot | `patreon.rs` | `patreon.md` | |
-| Agent delegation, trust state, Guardians | `agent.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
+| Agent delegation, the key's agreement, trust state, Guardians | `agent.rs`, `agent_owner.rs`, `agent_state.rs`, `guardian.rs` | `agents.md` | `docs/agent-credentials-contract.md` |
 | App Attest / DeviceCheck | `device_check.rs`, `app_attest_policy.rs`, `device_keys.rs` | `device-check.md` | `docs/app-attest-preflight-contract.md`, `docs/device-keys.md` |
 | Creator subscriptions (a viewer subscribes to a creator) | `creator_access.rs`, `app_store.rs` | `entitlements.md` | `docs/creator-access-purchase.md` |
 | Derived entitlements, App Store, market, entity view | `publishing.rs`, `app_store.rs`, `market.rs`, `market/`, `entities.rs`, `entitlements.rs` | `entitlements.md` | `docs/creator-publishing-entitlement.md`, `docs/online-play-entitlement.md` |

@@ -1,6 +1,8 @@
 ---
 paths:
   - "src/agent.rs"
+  - "src/agent_owner.rs"
+  - "src/agent_owner_tests.rs"
   - "src/agent_state.rs"
   - "src/guardian.rs"
   - "src/agent_plane_tests.rs"
@@ -25,9 +27,11 @@ paths:
   `AGENT_OWNER_APPRAISAL_TTL_SECONDS` (`owner_appraisal_deadline`; 403 once
   past), with `plan_authorize` deciding the `state_version` (a swarm change
   bumps it). Refused while the key is quarantined or once it has been
-  recovered; 409 while another owner's delegation of the DID is live. The
+  recovered; 409 while another owner's delegation of the DID is live, unless
+  the key never agreed to it (`agent_owner.rs`, below). The
   agent quota applies only when authorize adds a delegation.
-  Response `{success, message, agent, state, state_version, appraised_until}`.
+  Response `{success, message, agent, state, state_version, appraised_until,
+  confirmed}`.
 - **The market request entitlement**
   `https://arkavo.net/attr/market/value/request`
   (`constants::ENTITLEMENT_MARKET_REQUEST`): an agent holding it may ask
@@ -82,7 +86,39 @@ paths:
 - Extracted from PR #23; agent→agent delegation, per-agent OAuth clients
   (#50) and the ERS surface (#48) are follow-ups
 - Wire contract for all of this and the endpoints below:
-  [docs/agent-credentials-contract.md](docs/agent-credentials-contract.md) (v2).
+  [docs/agent-credentials-contract.md](docs/agent-credentials-contract.md)
+  (v3, proposed).
+
+## agent_owner.rs: The agent key's agreement to its owner
+
+- The agent's key signs `arkavo-agent-owner\n<owner uuid>\n<did>\n<ts>`
+  (`owner_message`), sent as `<ts>.<sig>`, ±300 s, `verify_strict`: as
+  `proof` in the authorize when the agent knows its owner by then, else
+  afterwards to `POST /agents/confirm`. `POST /agents/claim` (its own context,
+  `arkavo-agent-claim\n<did>\n<ts>`) tells the key's holder who claims it.
+  Neither route takes another credential; both check the proof before any
+  read and share the mint rate limit.
+- `AGENT_OWNER_PROOF` (`Mode`, `log` by default): what an authorize the key
+  has not agreed to becomes. `log` writes a delegation as before v3 and logs
+  it at warn; `enforce` writes a **claim that waits**
+  (`AgentTrust::pending`: `unassessed` with an `appraised_until`). A proof
+  that is sent is always checked: 400 on authorize (Edge reads 401 there as
+  "the owner's sign-in was refused"), 401 on the two agent routes.
+- **A claim that waits is nobody's agent.** It mints nothing, answers 404 to
+  the status route and `GET /entities`, gives way to any other owner, and
+  `agent_state::owned_agent` refuses to quarantine, recover or appraise it,
+  live or not: each would mark a key that never agreed. A new route that
+  acts on an owned agent goes through `owned_agent`; a new reader of the row
+  decides what `pending()` means for it.
+- `proved_owner` on the row is the account the key last agreed to, never a
+  flag: a write that changes the owner without knowing the attribute then
+  leaves no agreement standing. `AgentDelegation::owner_proved` compares it
+  with the owner.
+- `plan_authorize` decides: renewing a delegation in force needs no
+  agreement (rows from before v3 keep working); a live delegation the key
+  never agreed to gives way only to a request that carries a proof
+  (`AuthorizeOver::Unproved`), one it agreed to stands. No proof lifts the
+  quarantine latch or a recovery.
 
 ## agent_state.rs: The agent identity's trust state (quarantine, recovery, appraisal, status)
 
@@ -109,12 +145,13 @@ paths:
   recovered key); clamps `appraised_until` to that; 403 for quarantined,
   revoked, expired, another owner's agent, a stale owner assertion, or a
   Guardian whose key is the agent's own.
-- The 403 bodies in the contract's "Refusal bodies" table are part of v2
+- The 403 bodies in the contract's "Refusal bodies" table are part of v3
   (`agent::REFUSE_*`, `AgentError::{WorkloadQuarantined, DelegationRevoked}`);
-  `agent_plane_tests::refusal_bodies_are_contract_v2` pins them.
+  `agent_plane_tests::refusal_bodies_are_contract_v3` pins them.
 - `GET /agents/:did/status`: service CWT from `AGENT_STATUS_CLIENT_IDS`;
   `valid_until = now + 5`, capped at `appraised_until` while eligible; 404 for
-  an unknown, revoked or expired delegation unless quarantined.
+  an unknown, revoked or expired delegation unless quarantined, and for a
+  claim that waits for the agent's key.
 - `AppraisalConfig` parses the two appraisal lifetimes at startup.
 
 ## guardian.rs: Minimal Guardian enrollment and revocation

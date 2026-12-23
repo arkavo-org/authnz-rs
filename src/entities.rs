@@ -110,10 +110,12 @@ pub async fn get_entity(
             }
         }
         EntityId::Agent(did) => {
+            // A claim that waits for the agent's key is nobody's agent yet.
             let d = db
                 .get_agent_delegation(&did)
                 .await
                 .map_err(|e| EntityError::Database(Box::new(e)))?
+                .filter(|d| !d.trust.pending())
                 .ok_or(EntityError::NotFound)?;
             let owner_live = db
                 .is_account_live(&d.root_user_id)

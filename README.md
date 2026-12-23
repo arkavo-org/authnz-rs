@@ -368,7 +368,7 @@ export AGENT_AUTHORIZED_ACTORS=https://kg.arkavo.net
 export AGENT_TOKEN_MINUTES=15   # hard cap 15
 export ADMIN_CLIENT_IDS=catalog-node
 
-# Agent credentials, appraisal and quarantine (docs/agent-credentials-contract.md v2).
+# Agent credentials, appraisal and quarantine (docs/agent-credentials-contract.md v3).
 export AGENT_DELEGATE_CLIENT_IDS=arkavo-edge        # may request agents:delegate
 export AGENT_STATUS_CLIENT_IDS=<platform agent_status client_id>   # reads agent status
 # ... and register that client (client_credentials; the redirect URI is unused):
@@ -377,6 +377,7 @@ export AGENT_STATUS_CLIENT_IDS=<platform agent_status client_id>   # reads agent
 # export OIDC_CLIENT_PLATFORMSTATUS_REDIRECT_URIS=https://identity.arkavo.net/oauth/unused
 # export AGENT_OWNER_APPRAISAL_TTL_SECONDS=43200     # default 12 h, at most 24 h, from the owner's passkey tap
 # export AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS=900    # default and maximum 15 min
+# export AGENT_OWNER_PROOF=log                       # or enforce: an authorize waits for the agent's key to agree
 # Without an enrolled Guardian, every agent needs an owner passkey appraisal at
 # least every AGENT_OWNER_APPRAISAL_TTL_SECONDS (12 h by default) or it is
 # suspended and stops minting; renew with POST /agents/{did}/appraisal (no

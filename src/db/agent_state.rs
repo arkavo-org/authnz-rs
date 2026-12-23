@@ -94,6 +94,11 @@ pub struct AgentTrust {
     /// When the owner last recovered this identity. Never removed: the owner
     /// may not appraise a key that has been quarantined and recovered.
     pub recovered_at: Option<i64>,
+    /// The account the agent's key last agreed to act for, by a signature
+    /// naming it (`agent_owner`). The account rather than a flag, so a write
+    /// that changes the owner and does not know this attribute (a release
+    /// before 0.61.0) never leaves the agreement standing for the new one.
+    pub proved_owner: Option<Uuid>,
 }
 
 impl AgentTrust {
@@ -110,6 +115,22 @@ impl AgentTrust {
 
     pub fn recovered(&self) -> bool {
         self.recovered_at.is_some()
+    }
+
+    /// Whether the row is a claim that waits for the agent's key to agree to
+    /// its owner: `unassessed`, yet holding the appraisal it starts with once
+    /// confirmed. No other row looks like this (a recovery removes the
+    /// appraisal, a pre-v2 row never had one), so there is no marker of its
+    /// own to go stale, and a release before 0.61.0 reads it as `unassessed`.
+    pub fn pending(&self) -> bool {
+        self.state == AgentState::Unassessed && self.appraised_until.is_some()
+    }
+}
+
+impl AgentDelegation {
+    /// Whether the agent's key has agreed to act for the row's owner.
+    pub fn owner_proved(&self) -> bool {
+        self.trust.proved_owner == Some(self.root_user_id)
     }
 }
 
@@ -159,6 +180,10 @@ pub enum AuthorizeOver {
     /// and still dead, so a renewal that landed after the read (keeping the
     /// version) is never taken over.
     Dead { owner: Uuid },
+    /// Another owner's delegation, live or not, that the agent's key never
+    /// agreed to: the row must still be that owner's and still not agreed
+    /// to, so an agreement that landed after the read stands.
+    Unproved { owner: Uuid },
 }
 
 /// An authorize: the owner's bootstrap appraisal written over the row read
@@ -173,6 +198,11 @@ pub struct AuthorizeWrite<'a> {
     pub new_version: u64,
     pub appraised_until: i64,
     pub appraised_by: &'a str,
+    /// Store a claim that waits for the agent's key ([`AgentTrust::pending`])
+    /// instead of an `eligible` identity.
+    pub pending: bool,
+    /// The agent's key agreed to this owner: record it.
+    pub proved: bool,
     pub now: i64,
 }
 
@@ -249,6 +279,9 @@ pub(super) fn trust_from_item(item: &Item) -> Result<AgentTrust, DynamoDBError> 
         quarantined_at: int("quarantined_at")?,
         last_cleared_incident: text("last_cleared_incident"),
         recovered_at: int("recovered_at")?,
+        proved_owner: text("proved_owner")
+            .map(|id| Uuid::parse_str(&id))
+            .transpose()?,
     })
 }
 
@@ -280,12 +313,16 @@ fn trust_item(t: &AgentTrust) -> Item {
             item.insert(key.into(), n(v));
         }
     }
+    if let Some(owner) = t.proved_owner {
+        item.insert("proved_owner".into(), s(&owner.to_string()));
+    }
     item
 }
 
 impl DynamoDBStore {
     /// Write an authorize: the delegation fields, the swarm, and the owner's
-    /// appraisal (`eligible` until `appraised_until`), conditional on the row
+    /// appraisal (`eligible` until `appraised_until`, or the same appraisal
+    /// waiting on an `unassessed` row when `w.pending`), conditional on the row
     /// still carrying `read_version`, not being quarantined, and still being
     /// what the caller found (`w.over`, judged at `w.now`). Clears
     /// `revoked_at`, a pending challenge, the evidence of the appraisal it
@@ -295,6 +332,11 @@ impl DynamoDBStore {
         let d = w.delegation;
         let list =
             |v: &[String]| AttributeValue::L(v.iter().cloned().map(AttributeValue::S).collect());
+        let state = if w.pending {
+            AgentState::Unassessed
+        } else {
+            AgentState::Eligible
+        };
         let mut set = vec![
             "delegator_type = :dt",
             "delegator_id = :di",
@@ -305,7 +347,7 @@ impl DynamoDBStore {
             "#chain = :chain",
             "created_at = :created",
             "short_lived = :sl",
-            "#st = :eligible",
+            "#st = :state",
             "state_version = :nv",
             "appraised_until = :au",
             "appraised_by = :ab",
@@ -338,11 +380,14 @@ impl DynamoDBStore {
             .expression_attribute_values(":chain", list(&d.chain))
             .expression_attribute_values(":created", n(d.created_at))
             .expression_attribute_values(":sl", AttributeValue::Bool(d.short_lived))
-            .expression_attribute_values(":eligible", s(AgentState::Eligible.as_str()))
+            .expression_attribute_values(":state", s(state.as_str()))
             .expression_attribute_values(":nv", n(w.new_version))
             .expression_attribute_values(":au", n(w.appraised_until))
             .expression_attribute_values(":ab", s(w.appraised_by))
             .expression_attribute_values(":now", n(w.now));
+        if w.proved {
+            set.push("proved_owner = :root");
+        }
         match &d.delegator_username {
             Some(u) => {
                 set.push("delegator_username = :du");
@@ -395,6 +440,16 @@ impl DynamoDBStore {
                     version_condition(w.read_version)
                 )
             }
+            // Recording an agreement keeps the version, so the condition
+            // names it: one that landed since the read is never written over.
+            AuthorizeOver::Unproved { owner } => {
+                req = req.expression_attribute_values(":old", s(&owner.to_string()));
+                format!(
+                    "{} AND {unlatched} AND root_user_id = :old \
+                     AND (attribute_not_exists(proved_owner) OR proved_owner <> :old)",
+                    version_condition(w.read_version)
+                )
+            }
         };
         req.update_expression(format!(
             "SET {} REMOVE {}",
@@ -406,6 +461,58 @@ impl DynamoDBStore {
         .await
         .map_err(|e| classify(e, &self.agent_delegations_table))?;
         Ok(())
+    }
+
+    /// Record that the agent's key agreed to act for `owner`, conditional on
+    /// the row still being that owner's live, unlatched delegation at
+    /// `read_version`. `pending` is whether it was a claim waiting for this
+    /// ([`AgentTrust::pending`]): that one becomes `eligible` until the
+    /// appraisal it holds ends, `state_version + 1`. Any other row keeps its
+    /// state and version. `ConditionalConflict` when the row changed.
+    pub async fn confirm_agent_owner(
+        &self,
+        agent_did: &str,
+        owner: Uuid,
+        read_version: u64,
+        pending: bool,
+        now: i64,
+    ) -> Result<AgentDelegation, DynamoDBError> {
+        let mut set = "SET proved_owner = :owner, updated_at = :now".to_string();
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(&self.agent_delegations_table)
+            .key("agent_did", s(agent_did))
+            .condition_expression(format!(
+                "attribute_exists(agent_did) AND root_user_id = :owner AND {} \
+                 AND (attribute_not_exists(#st) OR #st <> :q) \
+                 AND attribute_not_exists(revoked_at) \
+                 AND (attribute_not_exists(expires_at) OR expires_at >= :now)",
+                version_condition(read_version)
+            ))
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":owner", s(&owner.to_string()))
+            .expression_attribute_values(":q", s(AgentState::Quarantined.as_str()))
+            .expression_attribute_values(":now", n(now))
+            .return_values(ReturnValue::AllNew);
+        if pending {
+            set.push_str(", #st = :eligible, state_version = :nv");
+            req = req
+                .expression_attribute_values(":eligible", s(AgentState::Eligible.as_str()))
+                .expression_attribute_values(":nv", n(read_version + 1));
+        }
+        if read_version > 0 {
+            req = req.expression_attribute_values(":rv", n(read_version));
+        }
+        let out = req
+            .update_expression(set)
+            .send()
+            .await
+            .map_err(|e| classify(e, &self.agent_delegations_table))?;
+        let item = out
+            .attributes
+            .ok_or_else(|| DynamoDBError::Internal("confirm returned no attributes".into()))?;
+        DynamoDBStore::item_to_agent_delegation(&item)
     }
 
     /// Latch a quarantine: any unlatched state → `quarantined`,
@@ -727,6 +834,8 @@ pub(crate) mod tests {
             new_version: new,
             appraised_until: 1_790_043_200,
             appraised_by: "owner:x",
+            pending: false,
+            proved: false,
             now: 1_790_000_000,
         }
     }
@@ -776,6 +885,7 @@ pub(crate) mod tests {
             quarantined_at: Some(1_790_000_100),
             last_cleared_incident: Some("inc-0".into()),
             recovered_at: Some(1_789_000_000),
+            proved_owner: Some(Uuid::from_u128(7)),
         };
         assert_eq!(trust_from_item(&trust_item(&t)).unwrap(), t);
         assert_eq!(
@@ -1244,6 +1354,108 @@ pub(crate) mod tests {
         store.authorize_agent(takeover).await.unwrap();
         let got = store.get_agent_delegation(&did).await.unwrap().unwrap();
         assert_eq!((got.root_user_id, got.trust.state_version), (b, 8));
+    }
+
+    /// Taking over a delegation the key never agreed to, and recording an
+    /// agreement, both keep to the row they read: whichever lands first wins.
+    #[tokio::test]
+    async fn an_agreement_and_a_takeover_never_cross() {
+        let Some(store) = local_store() else { return };
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = 1_790_000_000;
+        let row = |state: AgentState| {
+            let mut d = delegation(&unique_did("O"), a);
+            d.trust = AgentTrust {
+                state,
+                ..eligible_at(3)
+            };
+            d
+        };
+        let takeover = |theirs: &AgentDelegation| {
+            let store = &store;
+            let theirs = AgentDelegation {
+                root_user_id: b,
+                ..theirs.clone()
+            };
+            async move {
+                let over = AuthorizeOver::Unproved { owner: a };
+                store
+                    .authorize_agent(AuthorizeWrite {
+                        proved: true,
+                        ..write(&theirs, 3, 4, SwarmWrite::Clear, over)
+                    })
+                    .await
+            }
+        };
+
+        // The agreement lands first, without moving the version.
+        let agreed = row(AgentState::Eligible);
+        store.put_agent_row(&agreed).await.unwrap();
+        let got = store
+            .confirm_agent_owner(&agreed.agent_did, a, 3, false, now)
+            .await
+            .unwrap();
+        assert_eq!(got.trust.state_version, 3);
+        assert!(got.owner_proved());
+        assert!(conflict(takeover(&agreed).await), "it stands");
+
+        // The takeover lands first.
+        let taken = row(AgentState::Eligible);
+        store.put_agent_row(&taken).await.unwrap();
+        takeover(&taken).await.unwrap();
+        assert!(conflict(
+            store
+                .confirm_agent_owner(&taken.agent_did, a, 3, false, now)
+                .await
+        ));
+        let got = store
+            .get_agent_delegation(&taken.agent_did)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.root_user_id, got.trust.proved_owner), (b, Some(b)));
+
+        // A waiting claim becomes eligible, one version on; a stale read, a
+        // revoked, expired or latched row takes no agreement.
+        let waiting = row(AgentState::Unassessed);
+        assert!(waiting.trust.pending());
+        store.put_agent_row(&waiting).await.unwrap();
+        assert!(conflict(
+            store
+                .confirm_agent_owner(&waiting.agent_did, a, 2, true, now)
+                .await
+        ));
+        let got = store
+            .confirm_agent_owner(&waiting.agent_did, a, 3, true, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            (got.trust.state, got.trust.state_version),
+            (AgentState::Eligible, 4)
+        );
+        assert_eq!(got.trust.appraised_until, waiting.trust.appraised_until);
+        for refused in [
+            AgentDelegation {
+                revoked_at: Some(now - 1),
+                ..row(AgentState::Unassessed)
+            },
+            AgentDelegation {
+                expires_at: Some(now - 1),
+                ..row(AgentState::Unassessed)
+            },
+            row(AgentState::Quarantined),
+        ] {
+            store.put_agent_row(&refused).await.unwrap();
+            assert!(conflict(
+                store
+                    .confirm_agent_owner(&refused.agent_did, a, 3, false, now)
+                    .await
+            ));
+        }
+        // Nor does a takeover lift a latch.
+        let latched = row(AgentState::Quarantined);
+        store.put_agent_row(&latched).await.unwrap();
+        assert!(conflict(takeover(&latched).await));
     }
 
     #[tokio::test]

@@ -337,6 +337,11 @@ pub const GUARDIAN_APPRAISAL_MAX_SECONDS: i64 = 15 * 60;
 /// token that has not expired yet.
 pub const RECOVERY_TOKEN_MAX_AGE_SECONDS: i64 = 300;
 
+/// Allowed distance (seconds) between now and the time in a signature by which
+/// an agent's key agrees to an owner or asks who claims it (`agent_owner`).
+/// The agent signs right before it sends, so this only absorbs clocks.
+pub const AGENT_OWNER_PROOF_MAX_AGE_SECONDS: u64 = 300;
+
 /// Maximum age (seconds) of the passkey assertion that enrolls a Guardian,
 /// which outlives the token that enrolled it.
 pub const GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS: i64 = 300;
