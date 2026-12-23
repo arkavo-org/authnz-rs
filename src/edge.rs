@@ -3,7 +3,8 @@
 //!
 //! - connections: a total under the open-file limit, which the process
 //!   raises at boot, and a peer's share of it ([`tcp_connection_cap`]);
-//! - time: TLS handshake, request header and whole-request deadlines;
+//! - time: TLS handshake, request header and whole-request deadlines, and
+//!   how long a connection may sit idle ([`ConnectionActivity`]);
 //! - memory: request body caps ([`MAX_REQUEST_BODY_BYTES`]);
 //! - rate: per-peer token buckets on the unauthenticated routes that make the
 //!   server hold state or sign ([`PeerRateLimiter`]);
@@ -58,6 +59,13 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// connection as it closes loses that request, so this stays well above a
 /// few seconds (hyper's default, which applied only with a timer).
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A connection with no request in progress for this long is closed, on every
+/// protocol. HTTP/1.1 closes sooner ([`HEADER_READ_TIMEOUT`]); this is for
+/// an HTTP/2 or HTTP/3 connection, which a client can keep alive with pings
+/// and never use. Above the idle time after which common clients (Go, hyper)
+/// drop a pooled connection themselves (90 s).
+pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// HTTP/2 and HTTP/3 streams open at once on one connection.
 pub const MAX_CONCURRENT_STREAMS: u32 = 64;
@@ -128,7 +136,7 @@ pub const NAME_CHECK_LIMIT: RateLimit = RateLimit {
     refill: Duration::from_secs(1),
 };
 
-/// `GET /oauth/authorize` and `POST /oauth/token`. A relying party's
+/// `GET /oauth/authorize`, `POST /oauth/token` and `POST /oauth/revoke`. A relying party's
 /// backend exchanges and refreshes for all its users from one address, so
 /// this is the most generous.
 pub const OAUTH_LIMIT: RateLimit = RateLimit {
@@ -142,6 +150,152 @@ pub const MINT_LIMIT: RateLimit = RateLimit {
     burst: 60,
     refill: Duration::from_secs(1),
 };
+
+/// Public reads that need no token: the DID documents and logs, and a
+/// passkey's status. Most arrive through a CDN or from a node, so many
+/// people can share one peer.
+pub const PUBLIC_READ_LIMIT: RateLimit = RateLimit {
+    burst: 300,
+    refill: Duration::from_millis(100),
+};
+
+/// `POST /app-store/notifications`: anybody can post one, and each costs a
+/// certificate-chain check. Apple sends from few addresses, in bursts, and
+/// repeats a refused one hours later.
+pub const NOTIFICATION_LIMIT: RateLimit = RateLimit {
+    burst: 300,
+    refill: Duration::from_millis(100),
+};
+
+/// Signed-in requests that cost far more than they ask:
+/// `POST /oauth/patreon/link` (several Patreon and KMS calls; behind it,
+/// [`AccountLimiter`] bounds one account from many addresses) and
+/// `GET /guardians` (a table scan).
+pub const COSTLY_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    refill: Duration::from_secs(6),
+};
+
+/// Text a caller chose, fit for a log line: control characters escaped, so
+/// it cannot forge another line, and cut to a length that names it.
+pub fn loggable(text: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let mut shown: String = text.chars().take(MAX_CHARS).collect();
+    let cut = shown.len() < text.len();
+    shown = shown.escape_debug().to_string();
+    if cut {
+        shown.push('…');
+    }
+    shown
+}
+
+/// The peer's address, for a log line only: "unknown" for an in-process
+/// request (tests). From the socket, so a client cannot choose it.
+pub struct Peer(Option<IpAddr>);
+
+#[axum::async_trait]
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip().to_canonical()),
+        ))
+    }
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ip) => write!(f, "{ip}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+/// Calls per account in the current minute or hour, in process.
+pub struct AccountLimiter {
+    limit: u32,
+    window: i64,
+    windows: Mutex<HashMap<uuid::Uuid, (i64, u32)>>,
+}
+
+impl AccountLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            limit: per_minute,
+            window: 60,
+            windows: Mutex::default(),
+        }
+    }
+
+    pub fn per_hour(limit: u32) -> Self {
+        Self {
+            limit,
+            window: 3600,
+            windows: Mutex::default(),
+        }
+    }
+
+    /// Count a call for `user_id` at `now`, or the seconds until the next.
+    pub fn admit(&self, user_id: &uuid::Uuid, now: i64) -> Result<(), u64> {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (start, _)| now - *start < self.window);
+        let (start, count) = map.entry(*user_id).or_insert((now, 0));
+        if *count >= self.limit {
+            return Err((*start + self.window - now).max(1) as u64);
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+/// The requests in progress on one connection, to tell when it is idle.
+pub struct ConnectionActivity(Mutex<(usize, tokio::time::Instant)>);
+
+impl ConnectionActivity {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((0, tokio::time::Instant::now()))))
+    }
+
+    /// A request in progress until the guard is dropped.
+    pub fn begin(self: &Arc<Self>) -> ActiveRequest {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        ActiveRequest(self.clone())
+    }
+
+    /// Resolves once no request has been in progress for `limit`.
+    pub async fn idle_for(&self, limit: Duration) {
+        loop {
+            let now = tokio::time::Instant::now();
+            let due = {
+                let (open, since) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if open > 0 { now + limit } else { since + limit }
+            };
+            if due <= now {
+                return;
+            }
+            tokio::time::sleep_until(due).await;
+        }
+    }
+}
+
+/// See [`ConnectionActivity::begin`].
+pub struct ActiveRequest(Arc<ConnectionActivity>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 -= 1;
+        state.1 = tokio::time::Instant::now();
+    }
+}
 
 struct Bucket {
     tokens: f64,
@@ -252,7 +406,12 @@ pub async fn limit_peer(
 /// just as when the client goes away.
 pub async fn request_timeout(request: Request, next: Next) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    // The route, never the path: a deletion id in one is a bearer secret.
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("(no route)", |p| p.as_str())
+        .to_owned();
     match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
@@ -498,6 +657,18 @@ pub async fn accept_failed(err: &std::io::Error) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logged_input_stays_on_one_short_line() {
+        assert_eq!(super::loggable("did:key:z6Mk"), "did:key:z6Mk");
+        assert_eq!(
+            super::loggable("a\naudit account_deletion"),
+            "a\\naudit account_deletion"
+        );
+        let long = super::loggable(&"é".repeat(60_000));
+        assert_eq!(long.chars().count(), 101);
+        assert!(long.ends_with('…'));
+    }
+
     use super::*;
     use axum::Router;
     use axum::body::Body;

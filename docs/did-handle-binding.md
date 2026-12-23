@@ -30,6 +30,9 @@ Handles are permanent; usernames are display labels. Handles are never reassigne
 `https://<label>.arkavo.social/.well-known/did.json` to this origin endpoint.
 Its cache key must include the rewritten label path. Keep the edge TTL short
 (the deployment specifies 60 seconds, maximum 300) so deletion propagates.
+From 0.60.0 the origin sends `Cache-Control: public, max-age=60` on the
+documents and logs it serves (not on errors), and limits each peer to bursts
+of 300 requests, 10 a second after that (429 with `Retry-After`).
 
 UUID paths resolve by account primary key. Legacy name paths resolve through
 permanent handle ownership and must exactly match the path in the stored DID.

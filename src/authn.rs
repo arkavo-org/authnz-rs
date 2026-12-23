@@ -1046,7 +1046,10 @@ pub async fn finish_register(
                         record.entitlements,
                     );
                     (
-                        Some(crate::oidc::arkavo_user_claims(&app_state, &patreon, &user).await),
+                        Some(
+                            crate::oidc::registration_user_claims(&app_state, &patreon, &user)
+                                .await,
+                        ),
                         Some(record.handle),
                         Some(record.apple_linked),
                     )
@@ -1390,7 +1393,7 @@ async fn finish_discoverable_authentication(
 
     let record = app_state
         .db_store
-        .get_user_by_id(&user_id)
+        .get_user_for_mint(&user_id)
         .await
         .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
 
@@ -1419,7 +1422,7 @@ async fn finish_discoverable_authentication(
             Ok(Some(RegistrationMark::Stored) | None) => {
                 let record = app_state
                     .db_store
-                    .get_user_by_id(&user_id)
+                    .get_user_for_mint(&user_id)
                     .await
                     .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
                 // A finish that has not put its marker yet (its request still
@@ -1508,7 +1511,7 @@ async fn finish_account_authentication(
 ) -> Result<(StatusCode, Json<AuthResponse>), WebauthnError> {
     let record = app_state
         .db_store
-        .get_user_by_id(&user_id)
+        .get_user_for_mint(&user_id)
         .await
         .map_err(|e| WebauthnError::DynamoDBOperationError(Box::new(e)))?;
 
@@ -1780,7 +1783,8 @@ pub(crate) struct AuthenticatedAccount {
     pub token_can_publish: bool,
 }
 
-/// Authenticate a request by its `X-Auth-Token` CWT and check the account
+/// Authenticate a request by its passkey auth CWT in `X-Auth-Token` (never
+/// the registration CWT, [`verify_passkey_sign_in`]) and check the account
 /// behind it still exists: the CWT outlives a deleted account (#88). Any
 /// token failure (missing, unreadable, expired or forged, or a `sub` that is
 /// not a UUID) and a deleted account are a 401, which tells a client to sign
@@ -1794,7 +1798,7 @@ pub(crate) async fn authenticated_live_account(
         .get("X-Auth-Token")
         .and_then(|v| v.to_str().ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let claims = verify_inbound_account_token(app_state, token).map_err(|e| {
+    let claims = verify_passkey_sign_in(app_state, token).map_err(|e| {
         warn!("X-Auth-Token rejected: {e}");
         StatusCode::UNAUTHORIZED
     })?;
@@ -1821,6 +1825,25 @@ pub(crate) async fn authenticated_live_account(
     })
 }
 
+/// [`verify_inbound_account_token`] for a route that needs a signed-in
+/// person: only the CWT of `POST /authenticate` or `POST /session/refresh`
+/// passes. The registration CWT has the same audience and lasts ~99 years, so
+/// a leaked one would be a sign-in for life; it opens a session within 300 s
+/// of the registration (`session::open_session`), and nothing else.
+pub(crate) fn verify_passkey_sign_in(
+    app_state: &AppState,
+    token: &str,
+) -> Result<crate::cwt::ArkavoClaims, WebauthnError> {
+    let claims = verify_inbound_account_token(app_state, token)?;
+    if crate::oidc::webauthn_auth_time(&claims).is_none() {
+        return Err(WebauthnError::InvalidToken);
+    }
+    Ok(claims)
+}
+
+/// An `aud` `arkavo` CWT of this server: a passkey auth CWT **or** the
+/// ~99-year registration CWT. A route that acts for a signed-in person uses
+/// [`verify_passkey_sign_in`].
 pub fn verify_inbound_account_token(
     app_state: &AppState,
     token: &str,
@@ -2025,7 +2048,11 @@ impl IntoResponse for WebauthnError {
                     DynamoDBError::TableNotExists(table) => {
                         format!("Service setup incomplete: {} table not configured", table)
                     }
-                    _ => format!("Database operation failed: {}", err),
+                    // The details are for the log, never for the caller.
+                    err => {
+                        error!("Database operation failed: {err}");
+                        "Database operation failed".to_string()
+                    }
                 },
             ),
             // A client fault (#193): 400, the text unchanged.
@@ -2033,18 +2060,18 @@ impl IntoResponse for WebauthnError {
                 StatusCode::BAD_REQUEST,
                 "Handle must start with the username".to_string(),
             ),
-            WebauthnError::UserCreationFailed(reason) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to create user: {}", reason),
-            ),
+            WebauthnError::UserCreationFailed(reason) => (StatusCode::INTERNAL_SERVER_ERROR, {
+                error!("Failed to create user: {reason}");
+                "Failed to create user".to_string()
+            }),
             WebauthnError::WebAuthnError(err) => (
                 StatusCode::BAD_REQUEST,
                 format!("WebAuthn operation failed: {}", err),
             ),
-            WebauthnError::SessionError(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Session operation failed: {}", err),
-            ),
+            WebauthnError::SessionError(err) => (StatusCode::INTERNAL_SERVER_ERROR, {
+                error!("Session operation failed: {err}");
+                "Session operation failed".to_string()
+            }),
             // A client fault (#193): 400, the text unchanged.
             WebauthnError::InvalidDID(err) => (
                 StatusCode::BAD_REQUEST,
@@ -2823,6 +2850,7 @@ mod tests {
                 entitlements: vec![],
                 apple_linked: false,
                 moderator: false,
+                publishing: None,
             })
         };
         let held = NameStatus::Held(user());

@@ -934,9 +934,17 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|e| classify(e, &self.credentials_table))?;
-        let Some(item) = out.item.filter(|i| !account::is_tombstone(i)) else {
-            return Ok(None);
-        };
+        out.item
+            .filter(|i| !account::is_tombstone(i))
+            .map(|item| PublishingState::from_item(&item))
+            .transpose()
+    }
+}
+
+impl PublishingState {
+    /// Read from a `credentials` item that holds the row's `publishing`,
+    /// `app_store` and `market_links` attributes, if it has them.
+    pub(super) fn from_item(item: &super::agent_state::Item) -> Result<Self, DynamoDBError> {
         let suspension = match item.get(publishing::ATTR) {
             Some(v) => Some(publishing::from_attr(v)?),
             None => None,
@@ -955,11 +963,11 @@ impl DynamoDBStore {
         }
         // Stable order for callers and tests.
         app_store.sort_by(|a, b| a.original_transaction_id.cmp(&b.original_transaction_id));
-        Ok(Some(PublishingState {
+        Ok(Self {
             suspension,
             app_store,
-            market_links: super::market::links_from_item(&item)?,
-        }))
+            market_links: super::market::links_from_item(item)?,
+        })
     }
 }
 
@@ -1577,7 +1585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_identity_links_of_removes_appstore_links() {
+    async fn clear_identity_links_of_removes_appstore_links() {
         let Some(store) = local_store() else { return };
         let id = user(&store, "asd").await;
         let other = user(&store, "asd-other").await;
@@ -1587,7 +1595,10 @@ mod tests {
         }
         store.bind_app_store_link(&t3, &other).await.unwrap();
 
-        assert_eq!(store.delete_identity_links_of(&id).await.unwrap(), 2);
+        assert_eq!(
+            store.clear_identity_links_of(&id, 1).await.unwrap().deleted,
+            2
+        );
         assert_eq!(store.app_store_link_owner(&t1).await.unwrap(), None);
         assert_eq!(store.app_store_link_owner(&t2).await.unwrap(), None);
         // Another account's link stays.

@@ -42,7 +42,11 @@ paths:
   delegation. The market's contract: arkavo-com/market
   `docs/market-identity-interface.md`, "Requests: the tokens identity
   issues".
-- `GET /agents/delegations`, `DELETE /agents/delegations/:did` (cascade).
+- A `did:key` is refused by length before it is decoded
+  (`ED25519_BASE58_LEN`), as base58 decoding is not linear in its input.
+  Keep the check on any new route that takes a DID.
+- `GET /agents/delegations`, `DELETE /agents/delegations/:did` (cascade,
+  over the owner's delegations by `root_user_id-index`, never a scan).
   The DELETE takes the owner's passkey auth CWT or, from 0.37.0, an
   `agents:delegate` Bearer token under quarantine's rule (allowlisted
   client, `auth_time` within 3600 s): revoking only removes power, so an
@@ -115,13 +119,18 @@ paths:
 
 ## guardian.rs: Minimal Guardian enrollment and revocation
 
-- `POST /guardians` (owner, passkey auth CWT): registers a 32-byte Ed25519 key
+- `POST /guardians` (owner, passkey auth CWT whose assertion is at most
+  `GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS` = 300 s old, else 401, like
+  recovery: a Guardian can quarantine and appraise every agent of its
+  owner): registers a 32-byte Ed25519 key
   (weak keys refused), proving possession of it — `proof` is that key's
   signature over an enrollment message naming the owner (400 if missing,
   malformed, or not a valid signature by that key for that owner).
   `guardian_id` is a UUID derived from the key's SHA-256, so a key enrolls at
   most once, ever, under any owner (409), and a revoked key can never
   re-enroll with a fresh id.
+- `GET /guardians` (owner, passkey auth CWT): the owner's Guardians, revoked
+  ones included.
 - `DELETE /guardians/:id` (owner who enrolled it, passkey auth CWT only): 204
   (idempotent on an already-revoked Guardian), 403 belongs to another owner,
   404 unknown or non-canonical id. Revocation is a marker, never a delete.

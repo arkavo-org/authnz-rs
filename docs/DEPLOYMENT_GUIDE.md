@@ -259,14 +259,11 @@ identities bound to their account ("which providers have I linked?"). Add it
 when that endpoint ships — no rows need backfilling, GSI population happens
 asynchronously on the existing data.
 
-**Audit log → X-Forwarded-For trust**: `/oauth/apple/link` records the
-originating client IP in its audit log by reading `X-Forwarded-For`. The
-deployment **must** put a reverse proxy (HAProxy, nginx) in front of
-authnz-rs that strips any client-supplied `X-Forwarded-For` header and
-prepends the real peer address. If clients can reach authnz-rs directly,
-they can forge this header and poison the audit log. The audit value is
-not used for any authorization decision — it is operator-correlation
-only — but log integrity still matters for incident response.
+**Audit log peer address**: from 0.60.0 the audit lines of
+`/oauth/apple/link`, `/oauth/patreon/link` and the unlinks name the peer of
+the connection. `X-Forwarded-For` is ignored: a client that reaches
+authnz-rs directly could write anything in it. Behind a reverse proxy the
+lines name the proxy; correlate with the proxy's own log.
 
 #### Sign in with Apple tokens (0.17.0)
 
@@ -345,8 +342,9 @@ No new table, IAM grant or environment variable. `POST /session` writes an
 `DeleteItem`, which that table already needs). Each row carries
 `expires_at` (unix seconds, the session's 24 h deadline), so enabling
 DynamoDB TTL on that attribute later removes sessions that simply stop
-renewing; until then they are deleted when a renewal is refused, and by the
-account-deletion sweep. Only rows with `expires_at` are affected:
+renewing; until then ended sessions stay (retired, unusable) until the
+account-deletion sweep. Without it the table, which account deletion scans,
+only grows. Only rows with `expires_at` are affected:
 
 ```bash
 aws dynamodb update-time-to-live --table-name prod-identity-links \

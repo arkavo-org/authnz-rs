@@ -75,6 +75,17 @@ pub struct AccountDeletion {
     pub handle: Option<String>,
 }
 
+/// What [`DynamoDBStore::clear_identity_links_of`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClearedLinks {
+    /// Rows deleted.
+    pub deleted: u32,
+    /// Passkey index rows marked revoked.
+    pub passkeys: u32,
+    /// Owner-KAS routes newly retired.
+    pub owner_kas_routes: u32,
+}
+
 /// Outcome of [`DynamoDBStore::tombstone_account`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tombstoned {
@@ -117,7 +128,19 @@ impl DynamoDBStore {
     /// Does this account exist (and is it not deleted)? Every path that acts
     /// on a token alone checks this: the account's tokens outlive it.
     pub async fn is_account_live(&self, user_id: &Uuid) -> Result<bool, DynamoDBError> {
-        Ok(self.get_user_by_id(user_id).await?.is_some())
+        // Consistent, as in `get_user_by_id`; two attributes instead of the
+        // whole row with its passkeys and DID log.
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .projection_expression("user_id, deleted_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?;
+        Ok(out.item.is_some_and(|item| !is_tombstone(&item)))
     }
 
     /// Delete the account: replace its row with a tombstone, conditional on
@@ -381,36 +404,12 @@ impl DynamoDBStore {
         }
     }
 
-    /// Delete every row of `table` whose `user_id` attribute is this account
-    /// and that meets `also` (a condition expression), if given.
-    /// `identity_links` and `device_bindings` have no index on `user_id`, so
-    /// this is a paginated scan; each delete is conditional on the row still
-    /// naming the account. `skip` (a filter expression and its values)
-    /// leaves rows out of both the scan and the deletes. Returns how many
-    /// rows were removed.
-    async fn delete_rows_owned_by(
-        &self,
-        table: &str,
-        key: &str,
-        user_id: &Uuid,
-        also: Option<&str>,
-        skip: Option<(&str, Vec<(&str, AttributeValue)>)>,
-    ) -> Result<u32, DynamoDBError> {
-        let mut filter = "user_id = :uid".to_string();
-        if let Some((f, _)) = skip {
-            filter = format!("{filter} AND {f}");
-        }
-        let condition = match also {
-            Some(c) => format!("{filter} AND {c}"),
-            None => filter.clone(),
-        };
+    /// Remove every App Attest device binding of the account.
+    /// `device_bindings` has no index on `user_id`, so this is a paginated
+    /// scan; each delete is conditional on the row still naming the account.
+    pub async fn delete_device_bindings_of(&self, user_id: &Uuid) -> Result<u32, DynamoDBError> {
+        let table = &self.device_bindings_table;
         let uid = s(&user_id.to_string());
-        let mut values = HashMap::from([(":uid".to_string(), uid.clone())]);
-        if let Some((_, skip_values)) = skip {
-            for (name, v) in skip_values {
-                values.insert(name.to_string(), v);
-            }
-        }
         let mut removed = 0;
         let mut start = None;
         loop {
@@ -419,23 +418,24 @@ impl DynamoDBStore {
                 .scan()
                 .table_name(table)
                 .consistent_read(true)
-                .filter_expression(&filter)
-                .projection_expression("#k")
-                .expression_attribute_names("#k", key)
-                .set_expression_attribute_values(Some(values.clone()))
+                .filter_expression("user_id = :uid")
+                .projection_expression("device_id")
+                .expression_attribute_values(":uid", uid.clone())
                 .set_exclusive_start_key(start)
                 .send()
                 .await
                 .map_err(|e| classify(e, table))?;
             for item in page.items() {
-                let Some(k) = item.get(key) else { continue };
+                let Some(k) = item.get("device_id") else {
+                    continue;
+                };
                 let result = self
                     .client
                     .delete_item()
                     .table_name(table)
-                    .key(key, k.clone())
-                    .condition_expression(&condition)
-                    .set_expression_attribute_values(Some(values.clone()))
+                    .key("device_id", k.clone())
+                    .condition_expression("user_id = :uid")
+                    .expression_attribute_values(":uid", uid.clone())
                     .send()
                     .await;
                 match result {
@@ -454,32 +454,108 @@ impl DynamoDBStore {
         Ok(removed)
     }
 
-    /// Remove every Apple, Google and Patreon identity link of the account,
-    /// except an Apple link that holds a token (`db::apple_tokens`): that one
-    /// stays until Apple has revoked the token, and the sweep's last step
-    /// deletes it. Passkey index rows (`db::passkeys`) are never deleted:
-    /// [`Self::revoke_passkey_links_of`] marks them revoked. Nor are owner-KAS
-    /// routes: [`Self::retire_owner_kas_routes_of`] retires them (#148).
-    pub async fn delete_identity_links_of(&self, user_id: &Uuid) -> Result<u32, DynamoDBError> {
-        let table = self.identity_links_table.clone();
-        self.delete_rows_owned_by(
-            &table,
-            "link_pk",
-            user_id,
-            Some(super::apple_tokens::HOLDS_NO_TOKEN),
-            Some((
-                super::passkeys::NOT_KEPT_LINK,
-                super::passkeys::not_kept_link_values(),
-            )),
-        )
-        .await
+    /// Clear the account's `identity_links` rows in **one** paginated,
+    /// consistent scan (the table has no `user_id` index):
+    ///
+    /// - a passkey index row (`db::passkeys`) is kept and marked revoked as
+    ///   of `at`, the deletion time;
+    /// - an owner-KAS route is kept and retired as of `at` (#148): a freed
+    ///   route id could be claimed by a recipient of the owner's files;
+    /// - an Apple link that holds a token (`db::apple_tokens`) stays until
+    ///   Apple has revoked the token: the sweep's last step deletes it;
+    /// - every other row (Apple, Google, Patreon, App Store, market and
+    ///   session rows) is deleted.
+    ///
+    /// Each write is conditional on the row still naming the account and
+    /// still being of its kind, so a stale page never touches another
+    /// account's row. Idempotent.
+    pub async fn clear_identity_links_of(
+        &self,
+        user_id: &Uuid,
+        at: i64,
+    ) -> Result<ClearedLinks, DynamoDBError> {
+        let table = &self.identity_links_table;
+        let uid = s(&user_id.to_string());
+        let mut cleared = ClearedLinks::default();
+        let mut start = None;
+        loop {
+            let page = self
+                .client
+                .scan()
+                .table_name(table)
+                .consistent_read(true)
+                .filter_expression("user_id = :uid")
+                .projection_expression("link_pk, provider, subject")
+                .expression_attribute_values(":uid", uid.clone())
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|e| classify(e, table))?;
+            for item in page.items() {
+                let Some(pk) = item.get("link_pk") else {
+                    continue;
+                };
+                let text = |k: &str| item.get(k).and_then(|v| v.as_s().ok());
+                match text("provider").map(String::as_str) {
+                    Some(super::passkeys::PASSKEY_PROVIDER) => {
+                        if self.revoke_passkey_link(pk, user_id, at).await? {
+                            cleared.passkeys += 1;
+                        }
+                    }
+                    Some(super::owner_kas::ROUTE_PROVIDER) => {
+                        let Some(route_id) = text("subject") else {
+                            continue;
+                        };
+                        if self.retire_owner_kas_route(user_id, route_id, at).await?
+                            == super::owner_kas::RouteWrite::Done
+                        {
+                            cleared.owner_kas_routes += 1;
+                        }
+                    }
+                    _ => {
+                        if self.delete_plain_link(pk, &uid).await? {
+                            cleared.deleted += 1;
+                        }
+                    }
+                }
+            }
+            match page.last_evaluated_key {
+                Some(k) => start = Some(k),
+                None => break,
+            }
+        }
+        Ok(cleared)
     }
 
-    /// Remove every App Attest device binding of the account.
-    pub async fn delete_device_bindings_of(&self, user_id: &Uuid) -> Result<u32, DynamoDBError> {
-        let table = self.device_bindings_table.clone();
-        self.delete_rows_owned_by(&table, "device_id", user_id, None, None)
-            .await
+    /// Delete one link row of the account, unless it is one deletion keeps
+    /// or one that holds an Apple token. `false`: left alone.
+    async fn delete_plain_link(
+        &self,
+        pk: &AttributeValue,
+        uid: &AttributeValue,
+    ) -> Result<bool, DynamoDBError> {
+        let table = &self.identity_links_table;
+        let mut delete = self
+            .client
+            .delete_item()
+            .table_name(table)
+            .key("link_pk", pk.clone())
+            .condition_expression(format!(
+                "user_id = :uid AND {} AND {}",
+                super::passkeys::NOT_KEPT_LINK,
+                super::apple_tokens::HOLDS_NO_TOKEN,
+            ))
+            .expression_attribute_values(":uid", uid.clone());
+        for (name, v) in super::passkeys::not_kept_link_values() {
+            delete = delete.expression_attribute_values(name, v);
+        }
+        match delete.send().await {
+            Ok(_) => Ok(true),
+            Err(e) => match classify(e, table) {
+                DynamoDBError::ConditionalConflict => Ok(false),
+                other => Err(other),
+            },
+        }
     }
 
     /// Revoke every agent delegation rooted at the account (and, through the

@@ -1628,7 +1628,7 @@ mod transactions_route {
             .tombstone_account(&first, &format!("{first}.test"), None, 1_700_000_000)
             .await
             .unwrap();
-        h.store.delete_identity_links_of(&first).await.unwrap();
+        h.store.clear_identity_links_of(&first, 1).await.unwrap();
 
         let by_second =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": second.to_string() }));
@@ -2684,7 +2684,14 @@ mod notifications_route {
         );
 
         // Swept: the link is gone, and the token names a dead account.
-        assert_eq!(h.store.delete_identity_links_of(&id).await.unwrap(), 1);
+        assert_eq!(
+            h.store
+                .clear_identity_links_of(&id, 1)
+                .await
+                .unwrap()
+                .deleted,
+            1
+        );
         let status = h
             .deliver(
                 "DID_RENEW",

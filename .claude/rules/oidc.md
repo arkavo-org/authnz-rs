@@ -9,9 +9,14 @@ paths:
 ## oidc.rs: OpenID Connect (OIDC) Provider endpoints
 
 - `/.well-known/openid-configuration`: Discovery document
-- `/.well-known/jwks.json`: JWKS (advertises the EC P-256 signing key as a JWK)
+- `/.well-known/jwks.json`: JWKS (advertises the EC P-256 signing key as a JWK).
+  It and the discovery document answer `Cache-Control: public, max-age=600`,
+  like `cose-keys` (`PUBLIC_METADATA_CACHE`)
 - `/oauth/authorize`: Authorization endpoint (code flow with PKCE)
 - `/oauth/token`: Token endpoint (issues access_token CWT + id_token JWT, both ES256-signed)
+- `POST /oauth/revoke` (RFC 7009): the client authenticates as at the token
+  endpoint; revoking a refresh token ends its whole session. 200 for an
+  unknown token or another client's, which stays; 503 when the store is down
 - `/oauth/userinfo`: UserInfo endpoint. Takes only an access token whose
   `aud` names a registered OIDC client (#146); any other identity CWT is 401
 - Issues OpenTDF-compatible claims: `iss`, `sub` (always `arkavo:UUID`),
@@ -21,8 +26,40 @@ paths:
   `arkavo_entitlements`
 - Authorization codes and refresh tokens use Redis (`GETDEL` single-use) when
   connected, failing closed on Redis write/read errors rather than splitting
-  across Redis and local memory; local memory fallback is used only when Redis
-  is unconfigured/disconnected.
+  across Redis and local memory; local memory is used only when `REDIS_URL`
+  is unset. With it set, an unreachable Redis is 503
+  `temporarily_unavailable`, never `invalid_grant`, on which a client throws
+  its session away. That includes a token held in local memory whose
+  session is not (`RefreshTokenStore::unless_offline`).
+- **Refresh sessions** (0.60.0, `oidc::RefreshSession`; RFC 9700):
+  - One record per session, `authnz:eph:oidc-refresh-session:<id>`, beside
+    its current token's `oidc:refresh:<sha256>`: **two keys, however often the
+    token rotates**. A token starts with its session's id (16 bytes, then 32
+    of secret), so a spent one still names its session. Never add a key per
+    rotation.
+  - The session is good while its record exists; ending it deletes the record
+    and the current token. A rotation overwrites the record only if it is
+    still there (`SET … XX`), so it never revives an ended session.
+  - A session lasts `REFRESH_SESSION_MAX_SECONDS` (30 days) from the code
+    exchange, however often its token rotates; then `invalid_grant`.
+  - The grant is peek → checks → mint → store the new token → record the
+    rotation → `GETDEL` the old one. A failure before the take leaves the old
+    token good; whoever loses the take gets `invalid_grant` and its new token
+    is removed.
+  - A spent token used again within `REFRESH_REUSE_GRACE_SECONDS` (60) is
+    refused and the session goes on (two processes sharing one token file, a
+    retry after a lost reply). Later than that it is theft: the session ends.
+  - An account opens at most `REFRESH_SESSIONS_PER_HOUR` (10):
+    `/oauth/authorize` with `offline_access` answers 429 `rate_limited` with
+    `Retry-After` past that.
+  - Tokens from before 0.60.0 name no session; they get one at their next
+    refresh, and it counts from `session_created_at`.
+- **Redis access** (production's ACL user allows nothing else): commands
+  `GET`, `SET` (with `EX`, `NX`, `XX`), `GETDEL`, `DEL`, keys under
+  `authnz:`, `oidc:` and `patreon:`. A new command or prefix fails closed
+  there: agree it with devsecops first.
+  `oidc::tests::a_refresh_session_over_redis` runs against
+  `AUTHNZ_TEST_REDIS_URL`.
 - Confidential clients authenticate via `client_secret` (HTTP Basic or form
   body; Basic checks raw secret first, then RFC 6749 form-decoded). PKCE (S256)
   is required for public clients and also enforced for confidential clients
@@ -33,6 +70,7 @@ paths:
   than `webauthn`, an `id_token` parameter or an `X-Apple-Id-Token` header is
   refused with `invalid_request` (`only passkey sign-in is supported`) on the
   redirect URI, before any account lookup, even alongside a passkey CWT.
+  The ~99-year registration CWT is not a sign-in: `login_required`.
   Apple and Google sign-in here were removed so no token or refresh record
   holds an email address; Google sign-in went entirely.
 - The token endpoint refuses any code or refresh record whose `idp` is not

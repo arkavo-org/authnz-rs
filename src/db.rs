@@ -41,8 +41,9 @@ pub use moderator::{ModeratorGrant, ModeratorRecord, ModeratorRemoval, Moderator
 pub use moderator_push::ModeratorPushDevice;
 pub use owner_kas::{OwnerKasRoute, RouteWrite};
 pub use passkeys::PasskeyLinked;
+#[cfg(test)]
 pub(crate) use patreon_links::PATREON_PROVIDER;
-pub use patreon_links::PatreonLinkRef;
+pub use patreon_links::PatreonLinkWrite;
 pub use publishing::{PublishingSuspension, SuspensionLift, SuspensionSet};
 pub use session::{Session, SessionOpened};
 
@@ -151,6 +152,12 @@ pub struct UserCredentials {
     /// the role; a registration, DeviceCheck or agent token never does.
     #[serde(default)]
     pub moderator: bool,
+    /// What the derived entitlements are decided from, when the row was read
+    /// for a mint ([`DynamoDBStore::get_user_for_mint`]); `None` otherwise,
+    /// and when it could not be read, so the mint reads it itself and fails
+    /// closed. Never serialized.
+    #[serde(skip)]
+    pub publishing: Option<PublishingState>,
 }
 
 /// Delegation of a human (PE) or agent to an agent NPE identified by did:key.
@@ -359,6 +366,22 @@ pub struct DynamoDBStore {
     default_entitlements: Vec<String>,
 }
 
+/// The AWS settings of every client: the ambient environment, with a deadline
+/// the SDK does not set for an answer (it bounds only the connect). Without
+/// one, a DynamoDB or KMS that accepts a request and never answers holds the
+/// caller to its own 60 s deadline.
+pub(crate) async fn aws_config() -> aws_config::SdkConfig {
+    aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .timeout_config(
+            aws_config::timeout::TimeoutConfig::builder()
+                .operation_attempt_timeout(std::time::Duration::from_secs(5))
+                .operation_timeout(std::time::Duration::from_secs(20))
+                .build(),
+        )
+        .load()
+        .await
+}
+
 impl DynamoDBStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -372,7 +395,7 @@ impl DynamoDBStore {
         guardians_table: String,
         default_entitlements: Vec<String>,
     ) -> Result<Self, DynamoDBError> {
-        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let config = aws_config().await;
         Ok(Self::with_client(
             Client::new(&config),
             credentials_table,
@@ -465,47 +488,6 @@ impl DynamoDBStore {
                     error!("Unknown error writing to patreon_tokens table: {:?}", err);
                     Err(DynamoDBError::SdkError(err.to_string()))
                 }
-            },
-        }
-    }
-
-    /// Conditionally persist a new/relinked Patreon token bundle, requiring
-    /// that the `patreon_tokens` row still matches `expected_previous` (absent
-    /// if `None`, or the same `(patreon_user_id, linked_at)` if `Some`).
-    /// Prevents concurrent relinks from overwriting each other and permanently
-    /// orphaning `patreon#<pid>` / `patreon-campaign#<cid>` rows.
-    /// Returns `Ok(false)` on a concurrent conflict.
-    pub async fn put_patreon_link_expected(
-        &self,
-        link: &crate::patreon::PatreonLink,
-        expected_previous: Option<&PatreonLinkRef>,
-    ) -> Result<bool, DynamoDBError> {
-        info!(
-            "Persisting Patreon link (conditional). Table: {}, user_id: {}, role: {}",
-            self.patreon_tokens_table, link.user_id, link.role
-        );
-
-        let req = match expected_previous {
-            None => self
-                .patreon_link_put(link)
-                .condition_expression("attribute_not_exists(user_id)"),
-            Some(prev) => self
-                .patreon_link_put(link)
-                .condition_expression(
-                    "attribute_exists(user_id) AND patreon_user_id = :prev_pid AND linked_at = :prev_la",
-                )
-                .expression_attribute_values(
-                    ":prev_pid",
-                    AttributeValue::S(prev.patreon_user_id.clone()),
-                )
-                .expression_attribute_values(":prev_la", AttributeValue::N(prev.linked_at.to_string())),
-        };
-
-        match req.send().await {
-            Ok(_) => Ok(true),
-            Err(err) => match agent_state::classify(err, &self.patreon_tokens_table) {
-                DynamoDBError::ConditionalConflict => Ok(false),
-                other => Err(other),
             },
         }
     }
@@ -1070,6 +1052,7 @@ impl DynamoDBStore {
             entitlements: self.default_entitlements.clone(),
             apple_linked: false,
             moderator: false,
+            publishing: None,
         };
 
         // Try to create user record first
@@ -1240,6 +1223,7 @@ impl DynamoDBStore {
                         entitlements: self.default_entitlements.clone(),
                         apple_linked: false,
                         moderator: false,
+                        publishing: None,
                     });
                 }
                 Err(err) => {
@@ -1358,6 +1342,31 @@ impl DynamoDBStore {
         &self,
         user_id: &Uuid,
     ) -> Result<Option<UserCredentials>, DynamoDBError> {
+        self.live_row(user_id)
+            .await?
+            .map(|item| self.item_to_user_credentials(&item))
+            .transpose()
+    }
+
+    /// [`Self::get_user_by_id`] for a token mint: with the state its derived
+    /// entitlements need, so the mint does not read the same row again.
+    pub async fn get_user_for_mint(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<UserCredentials>, DynamoDBError> {
+        let Some(item) = self.live_row(user_id).await? else {
+            return Ok(None);
+        };
+        let mut user = self.item_to_user_credentials(&item)?;
+        user.publishing = PublishingState::from_item(&item).ok();
+        Ok(Some(user))
+    }
+
+    /// The whole `credentials` row of a live account.
+    async fn live_row(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<std::collections::HashMap<String, AttributeValue>>, DynamoDBError> {
         let result = self
             .client
             .get_item()
@@ -1370,12 +1379,8 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?;
-        match result.item {
-            // A deleted account's tombstone is not an account (#88).
-            Some(item) if account::is_tombstone(&item) => Ok(None),
-            Some(item) => self.item_to_user_credentials(&item).map(Some),
-            None => Ok(None),
-        }
+        // A deleted account's tombstone is not an account (#88).
+        Ok(result.item.filter(|item| !account::is_tombstone(item)))
     }
 
     /// Entitlements for a user. A missing user row yields an empty list
@@ -1631,21 +1636,18 @@ impl DynamoDBStore {
         item: &std::collections::HashMap<String, AttributeValue>,
         default_entitlements: &[String],
     ) -> Result<UserCredentials, DynamoDBError> {
-        log::debug!("Parsing item: {:?}", item);
         let user_id = Uuid::parse_str(
             item.get("user_id")
                 .ok_or_else(|| DynamoDBError::Internal("No user_id found".into()))?
                 .as_s()
                 .map_err(|_| DynamoDBError::Internal("Invalid user_id format".into()))?,
         )?;
-        log::debug!("Parsed user_id: {}", user_id);
         let username = item
             .get("username")
             .ok_or_else(|| DynamoDBError::Internal("No username found".into()))?
             .as_s()
             .map_err(|_| DynamoDBError::Internal("Invalid username format".into()))?
             .to_string();
-        log::debug!("Parsed username: {}", username);
         let handle = match item.get("handle").and_then(|av| av.as_s().ok()) {
             Some(h) => h.clone(),
             None => handle_for_new_account(&username),
@@ -1673,14 +1675,12 @@ impl DynamoDBStore {
         } else {
             Vec::new()
         };
-        log::debug!("Parsed credentials: {:?}", credentials);
         let did = item
             .get("did")
             .ok_or_else(|| DynamoDBError::Internal("No DID found".into()))?
             .as_s()
             .map_err(|_| DynamoDBError::Internal("Invalid DID format".into()))?
             .to_string();
-        log::debug!("Parsed DID: {}", did);
         let entitlements = match item.get("entitlements") {
             None => default_entitlements.to_vec(),
             Some(av) => match av.as_l() {
@@ -1725,6 +1725,7 @@ impl DynamoDBStore {
             entitlements,
             apple_linked: item.contains_key(apple_tokens::APPLE_LINKED_AT),
             moderator: moderator::is_moderator_item(item, &user_id),
+            publishing: None,
         })
     }
 
@@ -1754,6 +1755,30 @@ impl DynamoDBStore {
             .await
             .map_err(|e| agent_state::classify(e, &self.credentials_table))?;
         Ok(())
+    }
+
+    /// The did:webvh log of a live account, in one read: `None` when the
+    /// account does not exist, was deleted, or has no log.
+    pub async fn get_live_webvh_log(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<String>, DynamoDBError> {
+        let resp = self
+            .client
+            .get_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", AttributeValue::S(user_id.to_string()))
+            .projection_expression("webvh_log, deleted_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?;
+        Ok(resp
+            .item()
+            .filter(|item| !account::is_tombstone(item))
+            .and_then(|item| item.get("webvh_log"))
+            .and_then(|v| v.as_s().ok())
+            .cloned())
     }
 
     /// Read a user's persisted did:webvh log, if any.
@@ -2578,29 +2603,39 @@ impl DynamoDBStore {
         Ok(())
     }
 
-    /// Cascade: revoke every active delegation whose chain contains `did`.
+    /// Cascade: revoke every active delegation of `root_user_id` whose chain
+    /// contains `did`.
     ///
-    /// Paginates the table scan (`LastEvaluatedKey`) so a large table cannot
-    /// silently drop descendants. Agent→agent is out of v1 scope (`chain` is
-    /// empty for depth-0 rows) so this is typically a no-op.
-    pub async fn revoke_delegations_with_chain(&self, did: &str) -> Result<u32, DynamoDBError> {
+    /// A delegation chained under `did` has the same root user, so this reads
+    /// that user's rows from `root_user_id-index` and never scans the table.
+    /// Paginated, so a large account cannot silently drop descendants.
+    /// Agent→agent is out of v1 scope (`chain` is empty for depth-0 rows), so
+    /// today this revokes nothing.
+    pub async fn revoke_delegations_with_chain(
+        &self,
+        root_user_id: &Uuid,
+        did: &str,
+    ) -> Result<u32, DynamoDBError> {
         let mut exclusive_start = None;
         let mut revoked = 0u32;
         loop {
-            let mut scan = self
+            let result = self
                 .client
-                .scan()
+                .query()
                 .table_name(&self.agent_delegations_table)
+                .index_name("root_user_id-index")
+                .key_condition_expression("root_user_id = :root")
                 .filter_expression("contains(#chain, :did) AND attribute_not_exists(revoked_at)")
                 .expression_attribute_names("#chain", "chain")
-                .expression_attribute_values(":did", AttributeValue::S(did.to_string()));
-            if let Some(key) = exclusive_start {
-                scan = scan.set_exclusive_start_key(Some(key));
-            }
-            let result = scan.send().await.map_err(|err| {
-                error!("Failed to scan delegations for chain {}: {:?}", did, err);
-                DynamoDBError::from(err)
-            })?;
+                .expression_attribute_values(":root", AttributeValue::S(root_user_id.to_string()))
+                .expression_attribute_values(":did", AttributeValue::S(did.to_string()))
+                .set_exclusive_start_key(exclusive_start)
+                .send()
+                .await
+                .map_err(|err| {
+                    error!("Failed to query delegations for a chain cascade: {err:?}");
+                    DynamoDBError::from(err)
+                })?;
 
             for item in result.items.unwrap_or_default() {
                 if let Some(agent_did_av) = item.get("agent_did")
@@ -3223,6 +3258,7 @@ pub(crate) mod tests {
                 .collect(),
             apple_linked: false,
             moderator: false,
+            publishing: None,
         };
 
         assert_eq!(user.username, "testuser");
@@ -3244,6 +3280,7 @@ pub(crate) mod tests {
                 .collect(),
             apple_linked: false,
             moderator: false,
+            publishing: None,
         };
 
         // Serialize to JSON

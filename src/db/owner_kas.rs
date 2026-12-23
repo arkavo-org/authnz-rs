@@ -8,9 +8,9 @@
 //! recipient could register it and receive later requests for the old
 //! owner's files. So both set `retired_at` and remove the bundle and the
 //! push token, keeping `user_id`; a retired row takes no further write.
-//! The account-deletion sweep's link step skips these rows (as it skips
-//! passkey index rows) and [`DynamoDBStore::retire_owner_kas_routes_of`]
-//! retires them.
+//! The account-deletion sweep's link step
+//! ([`DynamoDBStore::clear_identity_links_of`]) retires these rows instead of
+//! deleting them, as it revokes passkey index rows.
 
 use super::agent_state::{classify, n, s};
 use super::{DynamoDBError, DynamoDBStore};
@@ -267,46 +267,6 @@ impl DynamoDBStore {
             },
         }
     }
-
-    /// Retire every route of a deleted account, as of `at`. The rows stay.
-    /// Returns how many were retired.
-    pub async fn retire_owner_kas_routes_of(
-        &self,
-        user_id: &Uuid,
-        at: i64,
-    ) -> Result<u32, DynamoDBError> {
-        let table = self.identity_links_table.clone();
-        let uid = s(&user_id.to_string());
-        let mut retired = 0;
-        let mut start = None;
-        loop {
-            let page = self
-                .client
-                .scan()
-                .table_name(&table)
-                .filter_expression("user_id = :uid AND provider = :p")
-                .projection_expression("subject")
-                .expression_attribute_values(":uid", uid.clone())
-                .expression_attribute_values(":p", s(ROUTE_PROVIDER))
-                .set_exclusive_start_key(start)
-                .send()
-                .await
-                .map_err(|e| classify(e, &table))?;
-            for item in page.items() {
-                let Some(route_id) = item.get("subject").and_then(|v| v.as_s().ok()) else {
-                    continue;
-                };
-                if self.retire_owner_kas_route(user_id, route_id, at).await? == RouteWrite::Done {
-                    retired += 1;
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => start = Some(k),
-                None => break,
-            }
-        }
-        Ok(retired)
-    }
 }
 
 #[cfg(test)]
@@ -467,10 +427,8 @@ mod tests {
             .await
             .unwrap();
 
-        store.delete_identity_links_of(&a).await.unwrap();
-        assert!(store.get_owner_kas_route(&r1).await.unwrap().is_some());
-
-        assert_eq!(store.retire_owner_kas_routes_of(&a, 50).await.unwrap(), 2);
+        let cleared = store.clear_identity_links_of(&a, 50).await.unwrap();
+        assert_eq!((cleared.owner_kas_routes, cleared.deleted), (2, 0));
         for r in [&r1, &r2] {
             let got = store.get_owner_kas_route(r).await.unwrap().unwrap();
             assert_eq!(

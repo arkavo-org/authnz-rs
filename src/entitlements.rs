@@ -14,7 +14,7 @@ use axum::{
     response::IntoResponse,
 };
 use chrono::Utc;
-use log::warn;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -177,21 +177,33 @@ pub(crate) fn is_admin_client(sub: &str, allow: &[String]) -> bool {
     allow.iter().any(|a| a == id || a == sub)
 }
 
-/// PUT /admin/users/:id/entitlements
+/// What replacing `before` with `after` adds and removes.
+fn changes<'a>(before: &'a [String], after: &'a [String]) -> (Vec<&'a str>, Vec<&'a str>) {
+    let missing_from = |have: &'a [String], from: &'a [String]| {
+        have.iter()
+            .filter(|f| !from.contains(f))
+            .map(String::as_str)
+            .collect()
+    };
+    (missing_from(after, before), missing_from(before, after))
+}
+
+/// PUT /admin/users/:id/entitlements. Every change leaves an audit line.
 pub async fn put_user_entitlements(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
     Path(user_id): Path<Uuid>,
     Json(req): Json<PutEntitlementsRequest>,
 ) -> Result<impl IntoResponse, EntitlementError> {
-    require_service_cwt(&app_state, &headers)?;
+    let caller = require_service_cwt(&app_state, &headers)?;
     validate_fqns(&req.entitlements)?;
-    app_state
+    let before = app_state
         .db_store
         .get_user_by_id(&user_id)
         .await
         .map_err(|e| EntitlementError::Database(Box::new(e)))?
-        .ok_or(EntitlementError::UserNotFound)?;
+        .ok_or(EntitlementError::UserNotFound)?
+        .entitlements;
     app_state
         .db_store
         .put_user_entitlements(&user_id, &req.entitlements)
@@ -203,6 +215,13 @@ pub async fn put_user_entitlements(
             DynamoDBError::ConditionalConflict => EntitlementError::UserNotFound,
             other => EntitlementError::Database(Box::new(other)),
         })?;
+    let (added, removed) = changes(&before, &req.entitlements);
+    info!(
+        "audit entitlements outcome=replaced user_id={user_id} by={} added=[{}] removed=[{}]",
+        caller.sub,
+        added.join(","),
+        removed.join(",")
+    );
     Ok(Json(PutEntitlementsResponse {
         user_id,
         entitlements: req.entitlements,
@@ -248,7 +267,11 @@ impl IntoResponse for EntitlementError {
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Service setup incomplete: {} table not configured", table),
                 ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+                // The details are for the log, never for the caller.
+                e => {
+                    log::error!("storage failure: {e}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Database error".into())
+                }
             },
         };
         (status, body).into_response()
@@ -605,5 +628,13 @@ mod tests {
         assert!(crate::constants::is_never_stored(
             "https://arkavo.net:443/attr/market/value/request"
         ));
+    }
+
+    #[test]
+    fn an_audit_line_names_what_changed() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (before, after) = (list(&["a", "b"]), list(&["b", "c", "d"]));
+        assert_eq!(changes(&before, &after), (vec!["c", "d"], vec!["a"]));
+        assert_eq!(changes(&after, &after), (vec![], vec![]));
     }
 }

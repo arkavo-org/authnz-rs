@@ -52,7 +52,6 @@ use crate::AppState;
 use crate::apple_tokens::{AppleTokens, apple_link_key};
 use crate::constants::{
     APPLE_ISSUER, APPLE_JWKS_CACHE_TTL_SECONDS, APPLE_JWKS_HTTP_TIMEOUT_SECS, APPLE_JWKS_URL,
-    APPLE_UNLINKS_PER_MINUTE,
 };
 use crate::oidc::AuthenticatedUser;
 use axum::Json;
@@ -215,7 +214,15 @@ impl AppleSigninError {
 
 impl IntoResponse for AppleSigninError {
     fn into_response(self) -> Response {
-        let mut response = (self.status(), self.to_string()).into_response();
+        // The details are for the log, never for the caller.
+        let body = match &self {
+            AppleSigninError::SessionError(e) => {
+                error!("Apple sign-in session error: {e}");
+                "session error".to_string()
+            }
+            other => other.to_string(),
+        };
+        let mut response = (self.status(), body).into_response();
         if let AppleSigninError::RateLimited(after) = self {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -223,29 +230,6 @@ impl IntoResponse for AppleSigninError {
             );
         }
         response
-    }
-}
-
-/// Unlinks per account in the current minute, in process
-/// ([`APPLE_UNLINKS_PER_MINUTE`]): each one scans `identity_links`.
-#[derive(Default)]
-pub struct UnlinkLimiter {
-    windows: std::sync::Mutex<std::collections::HashMap<Uuid, (i64, u32)>>,
-}
-
-impl UnlinkLimiter {
-    /// Count an unlink for `user_id` at `now`, or the seconds until it may
-    /// unlink again.
-    pub(crate) fn admit(&self, user_id: &Uuid, now: i64) -> Result<(), u64> {
-        const WINDOW: i64 = 60;
-        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (start, _)| now - *start < WINDOW);
-        let (start, count) = map.entry(*user_id).or_insert((now, 0));
-        if *count >= APPLE_UNLINKS_PER_MINUTE {
-            return Err((*start + WINDOW - now).max(1) as u64);
-        }
-        *count += 1;
-        Ok(())
     }
 }
 
@@ -636,6 +620,7 @@ pub async fn resolve_apple_user(
         roles: vec!["user".to_string()],
         entitlements: account.entitlements.clone(),
         auth_time: None,
+        publishing: None,
     })
 }
 
@@ -877,10 +862,11 @@ pub async fn apple_link_handler(
     Extension(cache): Extension<Arc<AppleJwksCache>>,
     Extension(apple_tokens): Extension<AppleTokens>,
     session: Session,
+    peer: crate::edge::Peer,
     headers: HeaderMap,
     Json(req): Json<AppleIdTokenRequest>,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
+    let client_ip = peer.to_string();
 
     // 1. Caller must be authenticated. The CWT's `sub` is the arkavo user_id
     //    we'll bind the Apple identity to.
@@ -1412,20 +1398,6 @@ async fn unlink_apple(
     Ok(unlinked_count)
 }
 
-/// Sanitize the first `X-Forwarded-For` value strictly as an `IpAddr` for log
-/// correlation only. Never trusted for security decisions, and refusing
-/// non-IP strings prevents newline / `key=value` audit log injection.
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 /// Extract the authenticated arkavo user_id from the inbound `X-Auth-Token`
 /// CWT header, requiring a passkey auth CWT (never a ~99-year registration
 /// CWT). Renewed session passkey CWTs are accepted so Creator and mobile apps
@@ -1870,31 +1842,6 @@ mod tests {
         let prefix = subject_prefix(sub);
         assert_eq!(prefix, "αβγδεζηθ");
         assert_eq!(prefix.chars().count(), 8);
-    }
-
-    #[test]
-    fn test_client_ip_uses_first_xff_value() {
-        use axum::http::HeaderValue;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.7, 10.0.0.1, 10.0.0.2"),
-        );
-        assert_eq!(client_ip_from_headers(&headers), "203.0.113.7");
-    }
-
-    #[test]
-    fn test_client_ip_falls_back_to_unknown() {
-        let headers = HeaderMap::new();
-        assert_eq!(client_ip_from_headers(&headers), "unknown");
-    }
-
-    #[test]
-    fn test_client_ip_ignores_empty_xff() {
-        use axum::http::HeaderValue;
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static(""));
-        assert_eq!(client_ip_from_headers(&headers), "unknown");
     }
 
     #[tokio::test]

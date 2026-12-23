@@ -219,6 +219,71 @@ impl EphemeralStore {
         Ok(())
     }
 
+    /// What [`Self::put_keyed`] does while Redis is offline.
+    #[cfg(test)]
+    pub(crate) fn hold_locally<T: Serialize>(&self, namespace: &str, id: &str, value: &T) {
+        let expires_at = Utc::now().timestamp() + 60;
+        let envelope = StoredEnvelope {
+            expires_at,
+            payload: value,
+        };
+        let json = serde_json::to_string(&envelope).unwrap();
+        self.insert_local(Self::key(namespace, id), json, expires_at);
+    }
+
+    /// Overwrite `id` only while it is present: `false` when it is not, so a
+    /// value deleted meanwhile is never brought back. One held in the local
+    /// fallback moves to Redis when connected.
+    pub async fn replace<T: Serialize>(
+        &self,
+        namespace: &str,
+        id: &str,
+        value: &T,
+        ttl_secs: i64,
+    ) -> Result<bool, String> {
+        let now = Utc::now().timestamp();
+        let expires_at = now.saturating_add(ttl_secs);
+        let json = serde_json::to_string(&StoredEnvelope {
+            expires_at,
+            payload: value,
+        })
+        .map_err(|e| format!("serialize failed: {e}"))?;
+        let key = Self::key(namespace, id);
+
+        let held = {
+            let mut map = self.lock_local();
+            let held = map.remove(&key).filter(|entry| entry.expires_at >= now);
+            if !self.redis.is_connected() {
+                if held.is_some() {
+                    map.insert(key, LocalEntry { json, expires_at });
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            held
+        };
+        let only_present = held.is_none().then_some(fred::types::SetOptions::XX);
+        let written: Result<Option<String>, _> = self
+            .redis
+            .set(
+                &key,
+                json,
+                Some(fred::types::Expiration::EX(ttl_secs.max(1))),
+                only_present,
+                false,
+            )
+            .await;
+        match written {
+            Ok(written) => Ok(written.is_some()),
+            Err(e) => {
+                if let Some(entry) = held {
+                    self.lock_local().insert(key, entry);
+                }
+                Err(format!("Redis SET XX failed ({namespace}): {e}"))
+            }
+        }
+    }
+
     /// Read `id` without consuming it. Returns `None` if absent or expired.
     pub async fn peek<T: DeserializeOwned>(
         &self,

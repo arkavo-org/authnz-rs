@@ -326,7 +326,7 @@ mod tests {
         store.link_market_purchase(&cs, &a).await.unwrap();
         tombstone(&store, &a).await;
         assert!(store.get_publishing_state(&a).await.unwrap().is_none());
-        store.delete_identity_links_of(&a).await.unwrap();
+        store.clear_identity_links_of(&a, 1).await.unwrap();
         assert_eq!(store.market_link_owner(&cs).await.unwrap(), None);
         assert_eq!(
             store.link_market_purchase(&cs, &b).await.unwrap(),

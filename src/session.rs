@@ -406,7 +406,11 @@ pub async fn refresh_session(
     if now >= session.last_renewed_at + SESSION_IDLE_LIMIT_SECONDS {
         return Err(end(&app_state, &session, Ended::Idle).await?);
     }
-    let Some(record) = app_state.db_store.get_user_by_id(&session.user_id).await? else {
+    let Some(record) = app_state
+        .db_store
+        .get_user_for_mint(&session.user_id)
+        .await?
+    else {
         return Err(end(&app_state, &session, Ended::AccountDeleted).await?);
     };
 

@@ -7,14 +7,23 @@
 //! the literal provider `apple`.
 //!
 //! `expires_at` (= `assertion_at + SESSION_MAX_SECONDS`) is written so that
-//! enabling a DynamoDB TTL on the table later needs no code change; until
-//! then an ended session is deleted when a renewal is refused.
+//! enabling a DynamoDB TTL on the table later needs no code change. An ended
+//! session is retired (`ended_at`), not deleted: the token that opened it
+//! must not open it again.
+//!
+//! The SDK retries a write whose reply it lost, and the retry then fails the
+//! write's own condition. The credential hash is random per call, so a row
+//! that already holds it is this call's own write, not another caller's:
+//! read as a conflict, it would end the session of an honest client.
 
 use super::age_range;
 use super::agent_state::{classify, n, s};
 use super::{DynamoDBError, DynamoDBStore};
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::primitives::Blob;
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -71,6 +80,20 @@ fn bytes(item: &HashMap<String, AttributeValue>, k: &str) -> Result<Vec<u8>, Dyn
         .ok_or_else(|| DynamoDBError::Internal(format!("session row has no {k}")))
 }
 
+/// Whether the row a condition refused is live and already holds the
+/// credential this call was writing.
+fn holds_credential(
+    item: Option<&HashMap<String, AttributeValue>>,
+    generation: u64,
+    hash: &[u8],
+) -> bool {
+    item.is_some_and(|item| {
+        !item.contains_key("ended_at")
+            && num(item, "generation").ok() == i64::try_from(generation).ok()
+            && bytes(item, "credential_hash").is_ok_and(|stored| stored == hash)
+    })
+}
+
 impl DynamoDBStore {
     /// Write a new session row. Never overwrites one.
     pub async fn open_session(
@@ -104,10 +127,17 @@ impl DynamoDBStore {
                 n(session.assertion_at + crate::constants::SESSION_MAX_SECONDS),
             )
             .condition_expression("attribute_not_exists(link_pk)")
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
             .send()
             .await;
         match result {
             Ok(_) => Ok(SessionOpened::Opened),
+            Err(SdkError::ServiceError(e))
+                if matches!(e.err(), PutItemError::ConditionalCheckFailedException(refused)
+                    if holds_credential(refused.item(), session.generation, &session.credential_hash)) =>
+            {
+                Ok(SessionOpened::Opened)
+            }
             Err(e) => match classify(e, table) {
                 DynamoDBError::ConditionalConflict => Ok(SessionOpened::Exists),
                 other => Err(other),
@@ -184,13 +214,20 @@ impl DynamoDBStore {
             .expression_attribute_values(":next", n(from_generation + 1))
             .expression_attribute_values(":old", AttributeValue::B(Blob::new(from_hash.to_vec())))
             .expression_attribute_values(":new", AttributeValue::B(Blob::new(new_hash.to_vec())))
-            .expression_attribute_values(":now", n(now));
+            .expression_attribute_values(":now", n(now))
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
         if age_range_rev != 0 {
             update = update.expression_attribute_values(":rev", n(age_range_rev));
         }
         let result = update.send().await;
         match result {
             Ok(_) => Ok(true),
+            Err(SdkError::ServiceError(e))
+                if matches!(e.err(), UpdateItemError::ConditionalCheckFailedException(refused)
+                    if holds_credential(refused.item(), from_generation + 1, new_hash)) =>
+            {
+                Ok(true)
+            }
             Err(e) => match classify(e, table) {
                 DynamoDBError::ConditionalConflict => Ok(false),
                 other => Err(other),
@@ -241,5 +278,71 @@ impl DynamoDBStore {
             .await
             .map(|_| ())
             .map_err(|e| classify(e, table))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::local_store;
+    use super::*;
+
+    /// The same write twice is what the SDK sends when the first reply is
+    /// lost: it succeeded. Another caller's write is a conflict.
+    #[tokio::test]
+    async fn a_write_retried_after_a_lost_reply_is_not_a_conflict() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let session = Session {
+            session_id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            public_key: vec![4; 65],
+            assertion_at: now,
+            last_renewed_at: now,
+            generation: 1,
+            credential_hash: vec![1; 32],
+            age_range_tdf: None,
+            age_range_rev: 0,
+        };
+        let id = session.session_id;
+        for _ in 0..2 {
+            assert_eq!(
+                store.open_session(&session, now).await.unwrap(),
+                SessionOpened::Opened
+            );
+        }
+        let another = Session {
+            credential_hash: vec![9; 32],
+            ..session.clone()
+        };
+        assert_eq!(
+            store.open_session(&another, now).await.unwrap(),
+            SessionOpened::Exists
+        );
+
+        let store = &store;
+        let rotate = |new: [u8; 32]| async move {
+            store
+                .rotate_session(&id, 1, &[1; 32], &new, 0, now)
+                .await
+                .unwrap()
+        };
+        assert!(rotate([2; 32]).await);
+        assert!(rotate([2; 32]).await);
+        assert!(!rotate([3; 32]).await);
+        let stored = store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (stored.generation, stored.credential_hash),
+            (2, vec![2; 32])
+        );
+
+        // An ended session stays ended.
+        store.retire_session(&id, now, "test").await.unwrap();
+        assert!(!rotate([2; 32]).await);
+        assert_eq!(
+            store.open_session(&session, now).await.unwrap(),
+            SessionOpened::Exists
+        );
     }
 }
