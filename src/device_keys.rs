@@ -207,8 +207,13 @@ mod tests {
         }
 
         let arks = service_cwt(&state, CLIENT);
-        let padded = STANDARD.encode(Uuid::new_v4().as_bytes().repeat(2));
-        for bad in ["not-a-key", padded.trim_end_matches('='), &key[..42]] {
+        // 0xfb bytes encode as "+/v7…" in the standard alphabet, so the
+        // 43 characters always hold `+` and `/`: never valid base64url.
+        let standard = STANDARD.encode([0xfb; 32]);
+        let standard = standard.trim_end_matches('=');
+        assert_eq!(standard.len(), 43);
+        assert!(standard.contains('/') && standard.contains('+'));
+        for bad in ["not-a-key", standard, &key[..42]] {
             let (st, cache, body) = get_key(&state, bad, Some(&arks)).await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
             assert_eq!(body, json!({ "error": "invalid_request" }));
