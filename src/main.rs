@@ -78,6 +78,7 @@ mod creator_access;
 mod db;
 mod device_check;
 mod device_keys;
+mod moderator_push;
 mod edge;
 mod entities;
 mod entitlements;
@@ -497,6 +498,9 @@ pub struct AppState {
     /// client_ids whose service CWTs may read App Attest keys
     /// (`DEVICE_KEY_CLIENT_IDS`, `GET /device-keys/:key_id`): arks. Empty ⇒ 403.
     pub device_key_client_ids: Arc<Vec<String>>,
+    /// `MODERATOR_PUSH_CLIENT_IDS`: service clients that may read and prune
+    /// moderators' alert phones (`GET`/`DELETE /moderators/push`).
+    pub moderator_push_client_ids: Arc<Vec<String>>,
     /// `GET /device-keys/:key_id` per client per minute.
     pub device_key_lookups: Arc<device_keys::LookupLimiter>,
     /// Whether a failed App Attest key-policy check refuses the attestation
@@ -762,6 +766,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if device_key_client_ids.is_empty() {
         log::warn!("DEVICE_KEY_CLIENT_IDS is empty: GET /device-keys/:key_id will 403");
     }
+    let moderator_push_client_ids = parse_id_list(env::var("MODERATOR_PUSH_CLIENT_IDS").ok());
+    if moderator_push_client_ids.is_empty() {
+        log::warn!("MODERATOR_PUSH_CLIENT_IDS is empty: /moderators/push will 403");
+    }
     let app_attest_key_policy =
         app_attest_policy::Mode::parse(env::var("APP_ATTEST_KEY_POLICY").ok().as_deref())?;
     log::info!("App Attest key policy: {app_attest_key_policy:?}");
@@ -865,6 +873,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
         activity_owner_client_ids: Arc::new(activity_owner_client_ids),
         device_key_client_ids: Arc::new(device_key_client_ids),
+        moderator_push_client_ids: Arc::new(moderator_push_client_ids),
         device_key_lookups: Arc::default(),
         app_attest_key_policy,
         appraisal,
@@ -1075,6 +1084,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/owner-kas/routes/:route_id/push",
             put(owner_kas_routes::put_push).delete(owner_kas_routes::delete_push),
+        )
+        // Moderators' phones for report alerts: the app's own, then the
+        // service read and prune (docs/moderator-push.md).
+        .route(
+            "/me/moderator-push",
+            put(moderator_push::put_own).delete(moderator_push::delete_own),
+        )
+        .route(
+            "/moderators/push",
+            get(moderator_push::list).delete(moderator_push::unregister),
         )
         .route(
             "/owner-kas/routes/:route_id/relay",
@@ -2652,6 +2671,7 @@ pub(crate) mod test_helpers {
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             activity_owner_client_ids: Arc::new(vec!["activity-kas".into()]),
             device_key_client_ids: Arc::new(vec!["arks".into()]),
+            moderator_push_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             device_key_lookups: Arc::default(),
             app_attest_key_policy: app_attest_policy::Mode::Log,
             appraisal: crate::agent_state::AppraisalConfig::default(),

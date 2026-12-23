@@ -293,6 +293,17 @@ paths:
     account. The sweep's link step skips these rows (`NOT_KEPT_LINK`, like
     passkey rows), and `retire_owner_kas_routes_of` retires them.
   - **Reads:** `get_owner_kas_route`, consistent. No sign-in path reads it.
+- **Moderators' alert phones** (0.59.0; `db/moderator_push.rs`): **one
+  item**, `link_pk = moderator-push#devices`, `provider = moderator-push`,
+  `devices` (List of Map `{user_id S, apns_token S, environment S,
+  registered_at N}`, oldest first) and `rev` (N). Every write is a
+  read-modify-write: one `UpdateItem` `SET provider, devices, rev = rev + 1`
+  on `rev = :rev` (`attribute_not_exists(link_pk)` for the first), retried
+  from a fresh read up to 5 times. Read with one consistent `GetItem`; an
+  unreadable entry is left out and dropped by the next write. **No
+  `user_id` attribute**, so the sweep's link step never matches it; the
+  sweep calls `remove_moderator_push_of`. The item says only who
+  registered: listing reads each account's role from `credentials`.
 - **Patreon campaign owner** (#128; `db/patreon_campaigns.rs`): `link_pk =
   patreon-campaign#<campaign id>`, `provider = patreon-campaign`, `subject` =
   the campaign id, `user_id` (the owning account), `linked_at`. One account

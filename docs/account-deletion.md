@@ -91,6 +91,9 @@ credential (128 random bits), so keep it private.
   that encrypted them. Patreon has no token-revocation endpoint, so the
   authorization also remains listed on the person's Patreon account until
   they remove Arkavo under Patreon's connected apps.
+- The phones a moderator registered for report alerts
+  ([moderator-push.md](moderator-push.md)) are erased. They stop being
+  listed at once, with the deletion request.
 - Guardians the account set up are revoked, and the labels of its agents and
   Guardians and the owner's username are erased. The revoked records stay,
   holding only the agent's or Guardian's public key, so those keys can never

@@ -182,6 +182,26 @@ impl DynamoDBStore {
         Ok(Some((item.get(ATTR).cloned(), state_from_item(&item)?)))
     }
 
+    /// Whether the account holds the role now: a live row whose record is
+    /// readable and not removed. Strongly consistent; fails closed.
+    pub async fn holds_moderator_role(&self, user_id: &Uuid) -> Result<bool, DynamoDBError> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .projection_expression("user_id, deleted_at, #m")
+            .expression_attribute_names("#m", ATTR)
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| classify(e, &self.credentials_table))?;
+        Ok(out
+            .item
+            .filter(|i| !super::account::is_tombstone(i))
+            .is_some_and(|i| is_moderator_item(&i, user_id)))
+    }
+
     /// The account's role state. `Ok(None)` when there is no live row.
     /// Strongly consistent.
     pub async fn get_moderator(

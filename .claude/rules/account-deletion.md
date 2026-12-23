@@ -46,7 +46,9 @@ paths:
   Apple link holding a token is left for the last step) and the
   Patreon token row (Patreon has no revocation endpoint), revokes (never
   deletes) the passkey index rows (#104), retires (never deletes) the
-  owner-KAS routes (#148), invalidates the
+  owner-KAS routes (#148), erases the moderator's alert phones from the
+  one `moderator-push#devices` item (0.59.0; no `user_id` on it, so the
+  link step can't), invalidates the
   Patreon cache, revokes agent delegations (+ chain cascade; also done in the
   request itself) and Guardians and blanks their `name` / `delegator_username`
   (rows stay: a revoked or

@@ -208,6 +208,8 @@ pub async fn delete_moderator(
         ),
         ModeratorRemoval::UserNotFound => return Err(ModeratorError::UserNotFound),
     }
+    // The phones registered for report alerts go with the role.
+    crate::moderator_push::forget_on_role_removal(&app_state, &user_id).await;
     let state = app_state
         .db_store
         .get_moderator(&user_id)
