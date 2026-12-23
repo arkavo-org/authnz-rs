@@ -90,7 +90,9 @@ path (`POST /device-check/attest` and the registration preflight):
   `POST /device-check/attest` answers **403**
   `{"error":"key_policy_rejected","message":"…"}`: permanent for that key,
   and `message` is for people, never to be matched. The registration
-  preflight answers its retryable `attestation_invalid` (400).
+  preflight answers its retryable `attestation_invalid` (400). A
+  deployment switches to `enforce` only once every client build in use
+  handles that answer.
 
 A key passes the Mac checks in either mode. Keys bound before 0.58.0 never
 carry the flag: their attestations were not kept, so they cannot be checked.

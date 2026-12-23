@@ -186,6 +186,13 @@ Contract: [docs/device-keys.md](docs/device-keys.md), "The Mac checks".
   preflight's `attestation_invalid`). A Mac key that passes gets
   the flag in **both** modes. Turning `enforce` on also gates registration
   in every app: read the logged system names first.
+- **Before switching to `enforce`** (wire condition, Creator team,
+  2026-12-22), besides the two weeks of logs: a Creator build that handles
+  403 `key_policy_rejected` must be out and the older 2.0 TestFlight builds
+  gone. An older signed-in build on a Mac that fails keeps the refused key,
+  gets `Device Not Found` on its next publish, drops it and attests another
+  the next day: one unresettable key a day. Ask the Creator session before
+  enforcing.
 - `key_policy_verified` and `validation_category` ride `AttestedKey` →
   `TicketBinding` (`serde(default)`: a ticket an older binary wrote binds
   unverified) → `DeviceBinding`. A binding written before 0.58.0 can never

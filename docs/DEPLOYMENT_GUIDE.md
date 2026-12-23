@@ -478,8 +478,13 @@ with the binding; bindings from before read as unverified.
 - `APP_ATTEST_KEY_POLICY`: `log` (the default) or `enforce`. Start with
   `log`, and add `authnz_rs::app_attest_policy=info` to `RUST_LOG` so each
   attestation's system name and result reach the log. Switch to `enforce`
-  only once the logged names cover every app and device in use: it gates
-  registration and `POST /device-check/attest` in every app.
+  only when both hold: the logged names cover every app and device in use
+  (it gates registration and `POST /device-check/attest` in every app),
+  **and** every client build still in use handles 403
+  `key_policy_rejected`. A client that only rebinds on the assert route's
+  `Device Not Found` keeps a refused key and attests a new one each time
+  it rebinds, spending keys it cannot reset. Agree the switch with the
+  client teams first.
 - The route reads `device_bindings` (`GetItem`) and `credentials`
   (`GetItem`), which identity already may.
 - `POST /device-check/assessment-challenge` and `/assessment-token` are
