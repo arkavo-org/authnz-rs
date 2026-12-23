@@ -175,6 +175,9 @@ canonical form as above.
 - `404 {"error": "unknown_credential", …}`: no attestation was ever issued for
   this credential (so no pointer can cite it).
 - `400 {"error": "invalid_credential_id", …}`
+- `429 {"error": "rate_limited"}` with `Retry-After` (seconds): the caller's
+  address made more than 300 requests at once or more than 10 a second after
+  that. It says nothing about the credential: ask again after `Retry-After`.
 - `Cache-Control: no-store` on every answer: the node checks it on write to
   refuse a revoked passkey, which a cache would defeat.
 

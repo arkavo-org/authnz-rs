@@ -382,9 +382,9 @@ paths:
 - **Writes**: enrollment is `attribute_not_exists(guardian_id)` (one key, one
   row, forever); revocation and the signature-clock advance are conditional
   updates keyed on `guardian_id` and (for revocation) `owner`.
-- **Reads**: `get_guardian`; `list_guardians_of` (`GET /guardians` and the
-  deletion sweep) scans, as the table has no `owner` index and holds a
-  handful of rows.
+- **Reads**: `get_guardian`; `list_guardians_of` (`GET /guardians`) scans, as
+  the table has no `owner` index and holds a handful of rows. The deletion
+  sweep has its own scan (`revoke_and_scrub_guardians_of`).
 
 ### patreon_tokens table
 - **Primary Key**: user_id (String/UUID) - One row per arkavo user; re-link
