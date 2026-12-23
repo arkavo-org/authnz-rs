@@ -160,6 +160,11 @@ paths:
     attestation's aaguid. Absent on bindings written before #114; read as
     absent (never an error) when missing or unreadable, so the token carries
     no `app_env`
+  - key_policy_verified (Boolean, optional; 0.58.0) - present, `true`, only
+    when the key passed the Mac checks at attest (`app_attest_policy`).
+    Anything else reads as unverified, never an error
+  - validation_category (Number, optional; 0.58.0) - the attestation's
+    `apple_validation_category_01`. Unreadable reads as absent
   - created_at (Number) - Unix timestamp
   - updated_at (Number) - Unix timestamp (updated on each assertion)
 

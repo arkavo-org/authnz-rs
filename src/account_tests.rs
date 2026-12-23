@@ -77,6 +77,8 @@ fn binding(device_id: &str, user_id: Uuid) -> DeviceBinding {
         counter: 0,
         app_id: "app".into(),
         app_env: Some(crate::device_check::AppEnv::Production),
+        key_policy_verified: false,
+        validation_category: None,
         created_at: 1,
         updated_at: 1,
     }
