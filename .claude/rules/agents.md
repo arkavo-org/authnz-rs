@@ -28,7 +28,8 @@ paths:
   past), with `plan_authorize` deciding the `state_version` (a swarm change
   bumps it). Refused while the key is quarantined or once it has been
   recovered; 409 while another owner's delegation of the DID is live, unless
-  the key never agreed to it (`agent_owner.rs`, below). The
+  it is a claim that waits, or the request's `proof` takes over one the key
+  never agreed to (`agent_owner.rs`, below). The
   agent quota applies only when authorize adds a delegation.
   Response `{success, message, agent, state, state_version, appraised_until,
   confirmed}`.

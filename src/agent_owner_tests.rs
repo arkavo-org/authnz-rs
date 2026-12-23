@@ -763,3 +763,77 @@ async fn a_deleted_owners_claim_cannot_be_confirmed() {
     assert_eq!(p.confirm(&a, gone).await.0, StatusCode::NOT_FOUND);
     assert!(p.trust(&did_key(&a)).await.pending());
 }
+
+/// The platform refuses an agent whose `state_version` is below the highest
+/// it has seen for the DID, so no way a DID changes hands may lower it.
+#[tokio::test]
+async fn the_version_never_goes_down_whoever_claims_the_key() {
+    let Some(mut p) = Plane::enforcing().await else {
+        return;
+    };
+    for same_owner in [true, false] {
+        for end in ["revoked", "expired", "account deleted"] {
+            if same_owner && end == "account deleted" {
+                continue; // That owner is gone.
+            }
+            let case = format!("{end}, same owner: {same_owner}");
+            let (first, firsts) = p.user(&[READ]).await;
+            let (other, others) = p.user(&[READ]).await;
+            let (_, passer_by) = p.user(&[READ]).await;
+            let a = fresh_agent();
+            let did = did_key(&a);
+
+            // A delegation from before the rule, some versions old.
+            p.set_mode(Mode::Log);
+            for swarm in ["kit-1", "kit-2", "kit-3"] {
+                let body = authorize_body(&a, swarm, false);
+                assert_eq!(p.authorize_as(&firsts, body).await.0, OK, "{case}");
+            }
+            let mut seen = p.state_version(&did).await;
+            assert_eq!(p.minted_for(&a).await, (first.to_string(), seen));
+            p.set_mode(Mode::Enforce);
+            match end {
+                "revoked" => assert_eq!(p.revoke(&firsts, &a).await, StatusCode::NO_CONTENT),
+                "expired" => p.expire(&a).await,
+                _ => {
+                    let now = Utc::now().timestamp();
+                    let deletion = format!("{first}.{}", "a".repeat(32));
+                    p.store
+                        .tombstone_account(&first, &deletion, None, now)
+                        .await
+                        .unwrap();
+                    // Twice, as the sweep repeats.
+                    for now in [now, now + 1] {
+                        let swept = p.store.revoke_and_scrub_delegations_of(&first, now).await;
+                        assert_eq!(swept.unwrap(), 1, "{case}");
+                    }
+                }
+            }
+            let ended = p.state_version(&did).await;
+            assert!(ended >= seen, "{case}: {ended} after {seen}");
+            seen = ended;
+
+            // Claimed, claimed over by another account, claimed back.
+            let (owner, cwt) = if same_owner {
+                (first, &firsts)
+            } else {
+                (other, &others)
+            };
+            for claimant in [cwt, &passer_by, cwt] {
+                let (st, answer) = p.authorize_as(claimant, body(&a)).await;
+                assert_eq!((st, &answer["confirmed"]), (OK, &json!(false)), "{case}");
+                let version = p.state_version(&did).await;
+                assert!(version > seen, "{case}: {version} after {seen}");
+                seen = version;
+            }
+            let (st, answer) = p.confirm(&a, owner).await;
+            assert_eq!((st, &answer["confirmed"]), (OK, &json!(true)), "{case}");
+            let version = p.state_version(&did).await;
+            assert!(version > seen, "{case}: {version} after {seen}");
+            // What the token says is what the platform is told.
+            assert_eq!(p.minted_for(&a).await, (owner.to_string(), version));
+            let (_, status) = p.status_of(&a).await;
+            assert_eq!(status["state_version"], json!(version), "{case}");
+        }
+    }
+}
