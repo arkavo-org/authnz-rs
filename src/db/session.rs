@@ -230,7 +230,18 @@ impl DynamoDBStore {
             }
             Err(e) => match classify(e, table) {
                 DynamoDBError::ConditionalConflict => Ok(false),
-                other => Err(other),
+                // The write may have been applied and only its reply lost.
+                // An error would leave the client with a spent credential,
+                // and its retry would end the session as reuse.
+                other => match self.get_session(session_id).await {
+                    Ok(Some(now))
+                        if now.generation == from_generation + 1
+                            && now.credential_hash == new_hash =>
+                    {
+                        Ok(true)
+                    }
+                    _ => Err(other),
+                },
             },
         }
     }
@@ -283,8 +294,63 @@ impl DynamoDBStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::local_store;
+    use super::super::Tombstoned;
+    use super::super::tests::{local_store, local_store_losing_write_replies};
     use super::*;
+
+    /// A write whose every reply was lost is read back: a renewal that took
+    /// effect, and a deletion, are reported as done.
+    #[tokio::test]
+    async fn a_write_whose_reply_never_comes_is_read_back() {
+        let (Some(store), Some(lossy)) = (local_store(), local_store_losing_write_replies().await)
+        else {
+            return;
+        };
+        let now = chrono::Utc::now().timestamp();
+        let session = Session {
+            session_id: Uuid::new_v4(),
+            user_id: Uuid::new_v4(),
+            public_key: vec![4; 65],
+            assertion_at: now,
+            last_renewed_at: now,
+            generation: 1,
+            credential_hash: vec![1; 32],
+            age_range_tdf: None,
+            age_range_rev: 0,
+        };
+        store.open_session(&session, now).await.unwrap();
+        let id = session.session_id;
+        assert!(
+            lossy
+                .rotate_session(&id, 1, &[1; 32], &[2; 32], 0, now)
+                .await
+                .unwrap()
+        );
+        // Not this caller's credential: still an error, never a success.
+        lossy
+            .rotate_session(&id, 1, &[1; 32], &[3; 32], 0, now)
+            .await
+            .unwrap_err();
+
+        let name = format!("lr-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let user = store
+            .create_user(&name, "did:key:z6Mklr")
+            .await
+            .unwrap()
+            .user_id;
+        let mine = format!("{user}.mine");
+        match lossy.tombstone_account(&user, &mine, None, now).await {
+            Ok(Tombstoned::AlreadyDeleted(d)) => assert_eq!(d.deletion_id, mine),
+            other => panic!("{other:?}"),
+        }
+        let other = format!("{user}.other");
+        assert!(
+            lossy
+                .tombstone_account(&user, &other, None, now)
+                .await
+                .is_err()
+        );
+    }
 
     /// The same write twice is what the SDK sends when the first reply is
     /// lost: it succeeded. Another caller's write is a conflict.

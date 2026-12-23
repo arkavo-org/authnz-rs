@@ -1402,13 +1402,15 @@ impl DynamoDBStore {
         &self,
         user_id: &Uuid,
         entitlements: &[String],
-    ) -> Result<(), DynamoDBError> {
-        self.client
+    ) -> Result<Vec<String>, DynamoDBError> {
+        let replaced = self
+            .client
             .update_item()
             .table_name(&self.credentials_table)
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .condition_expression(account::LIVE_ROW)
             .update_expression("SET entitlements = :e")
+            .return_values(aws_sdk_dynamodb::types::ReturnValue::UpdatedOld)
             .expression_attribute_values(
                 ":e",
                 AttributeValue::L(
@@ -1421,11 +1423,8 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|err| {
-                // The condition failing means the user row is gone. The
-                // handler checked it existed a moment earlier, so this is the
-                // narrow race between that read and this write -- report it
-                // as the 404 the handler already knows how to render, not a
-                // 500 that reads like the service is broken.
+                // The condition failing means there is no live account: the
+                // handler's 404.
                 if let SdkError::ServiceError(ref se) = err
                     && se.err().meta().code() == Some("ConditionalCheckFailedException")
                 {
@@ -1434,7 +1433,15 @@ impl DynamoDBStore {
                 error!("Failed to put entitlements for {}: {:?}", user_id, err);
                 DynamoDBError::SdkError(err.to_string())
             })?;
-        Ok(())
+        let before = replaced
+            .attributes
+            .and_then(|mut a| a.remove("entitlements"));
+        let before = before.as_ref().and_then(|v| v.as_l().ok());
+        Ok(before
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_s().ok().cloned())
+            .collect())
     }
 
     /// Append a passkey to a user's credential list.
@@ -2659,67 +2666,6 @@ impl DynamoDBStore {
         Ok(revoked)
     }
 
-    /// Cascade for a batch of revoked ancestor DIDs in a single paginated scan
-    /// of `agent_delegations` (instead of one full-table scan per DID).
-    pub(crate) async fn revoke_delegations_with_chains(
-        &self,
-        dids: &std::collections::HashSet<String>,
-    ) -> Result<u32, DynamoDBError> {
-        if dids.is_empty() {
-            return Ok(0);
-        }
-        let mut exclusive_start = None;
-        let mut revoked = 0u32;
-        loop {
-            let mut scan = self
-                .client
-                .scan()
-                .table_name(&self.agent_delegations_table)
-                .filter_expression(
-                    "attribute_not_exists(revoked_at) AND attribute_exists(#chain) AND size(#chain) > :zero",
-                )
-                .projection_expression("agent_did, #chain")
-                .expression_attribute_names("#chain", "chain")
-                .expression_attribute_values(":zero", AttributeValue::N("0".into()));
-            if let Some(key) = exclusive_start {
-                scan = scan.set_exclusive_start_key(Some(key));
-            }
-            let result = scan.send().await.map_err(|err| {
-                error!("Failed to scan delegations for chain cascade: {:?}", err);
-                DynamoDBError::from(err)
-            })?;
-
-            for item in result.items.unwrap_or_default() {
-                let matches_chain = item
-                    .get("chain")
-                    .and_then(|av| av.as_l().ok())
-                    .is_some_and(|list| {
-                        list.iter()
-                            .filter_map(|av| av.as_s().ok())
-                            .any(|entry| dids.contains(entry))
-                    });
-                if !matches_chain {
-                    continue;
-                }
-                if let Some(agent_did) = item.get("agent_did").and_then(|av| av.as_s().ok()) {
-                    match self.revoke_delegation(agent_did).await {
-                        Ok(()) => revoked += 1,
-                        Err(DynamoDBError::ConditionalConflict) => {}
-                        Err(err) => {
-                            error!("Cascade revoke failed for {}: {:?}", agent_did, err);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            match result.last_evaluated_key {
-                Some(k) => exclusive_start = Some(k),
-                None => break,
-            }
-        }
-        Ok(revoked)
-    }
-
     /// Store a pending challenge on the delegation row (replaces any prior one),
     /// only while the identity may be issued a token at `issued_at`: stored
     /// `eligible` with `appraised_until` after it, not revoked, and not past
@@ -3418,6 +3364,49 @@ pub(crate) mod tests {
         // dedicated variable mirrors `AUTHNZ_TEST_BASE_URL` in
         // `tests/agent_flow.rs` and nothing else touches it.
         let endpoint = std::env::var("AUTHNZ_TEST_DYNAMODB_ENDPOINT").ok()?;
+        Some(store_at(endpoint, credentials_table))
+    }
+
+    /// [`local_store`] behind a proxy that applies every write and loses the
+    /// reply: the caller gets a 500. Reads are answered.
+    pub(crate) async fn local_store_losing_write_replies() -> Option<DynamoDBStore> {
+        use axum::http::{HeaderMap, StatusCode};
+        let endpoint = std::env::var("AUTHNZ_TEST_DYNAMODB_ENDPOINT").ok()?;
+        let http = crate::pq_tls::http_client_builder().build().unwrap();
+        let forward = move |headers: HeaderMap, body: axum::body::Bytes| {
+            let mut request = http.post(&endpoint).body(body);
+            for (name, value) in &headers {
+                if name != "host" && name != "content-length" {
+                    request = request.header(name, value);
+                }
+            }
+            async move {
+                let reply = request.send().await.unwrap();
+                let read = headers["x-amz-target"]
+                    .to_str()
+                    .unwrap()
+                    .ends_with(".GetItem");
+                let status = if read {
+                    reply.status()
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                let body = if read {
+                    reply.bytes().await.unwrap()
+                } else {
+                    Default::default()
+                };
+                (status, body)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(forward);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Some(store_at(format!("http://{address}"), "credentials"))
+    }
+
+    fn store_at(endpoint: String, credentials_table: &str) -> DynamoDBStore {
         // Credentials and region are pinned, NOT read from the environment:
         // other tests in this process mutate AWS_* vars, and DynamoDB Local
         // keys its table namespace off them. These must match
@@ -3434,7 +3423,7 @@ pub(crate) mod tests {
             ))
             .endpoint_url(endpoint)
             .build();
-        Some(DynamoDBStore::with_client(
+        DynamoDBStore::with_client(
             Client::from_conf(conf),
             credentials_table.into(),
             "handles".into(),
@@ -3445,7 +3434,7 @@ pub(crate) mod tests {
             "device_attest_keys".into(),
             "guardians".into(),
             vec!["https://arkavo.ai/attr/tdf/value/decrypt".to_string()],
-        ))
+        )
     }
 
     #[tokio::test]

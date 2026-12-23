@@ -630,6 +630,9 @@ pub enum PatreonError {
     Db(String),
     #[error("Patreon identity already linked to a different arkavo user")]
     LinkConflict,
+    /// Another link or unlink of the same account landed first.
+    #[error("the account's Patreon link changed meanwhile")]
+    Superseded,
     #[allow(dead_code)]
     #[error("Internal error: {0}")]
     Internal(String),
@@ -638,7 +641,9 @@ pub enum PatreonError {
 impl IntoResponse for PatreonError {
     fn into_response(self) -> Response {
         let status = match &self {
-            PatreonError::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+            PatreonError::NotConfigured | PatreonError::Superseded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             PatreonError::InvalidRedirectUri | PatreonError::InvalidGrant => {
                 StatusCode::BAD_REQUEST
             }
@@ -669,6 +674,7 @@ impl IntoResponse for PatreonError {
             PatreonError::LinkConflict => {
                 "Patreon identity already linked to a different arkavo user"
             }
+            PatreonError::Superseded => "the account's Patreon link changed meanwhile; link again",
             PatreonError::Api(_) => "upstream Patreon request failed",
             PatreonError::Unauthorized => "Patreon rejected the access token",
             PatreonError::Kms(_) | PatreonError::Crypto(_) | PatreonError::Db(_) => {
@@ -753,7 +759,8 @@ pub struct LinkResponse {
 /// - 429 with `Retry-After` after [`PATREON_LINKS_PER_MINUTE`] links of one
 ///   account in a minute.
 /// - 502 if Patreon's token / identity endpoint rejects the exchange.
-/// - 503 if Patreon support is not configured on this deployment.
+/// - 503 if Patreon support is not configured on this deployment, or if the
+///   account's link changed meanwhile. The code is spent: start again.
 pub async fn patreon_link_handler(
     Extension(app_state): Extension<AppState>,
     Extension(state): Extension<PatreonState>,
@@ -900,7 +907,7 @@ pub async fn patreon_link_handler(
         }
         Ok(crate::db::PatreonLinkWrite::Superseded) => {
             warn!("Concurrent Patreon relink or unlink of user {user_id}; aborting link");
-            return PatreonError::LinkConflict.into_response();
+            return PatreonError::Superseded.into_response();
         }
         Err(e) => {
             error!("Failed to write the Patreon link of user {user_id}: {e}");
@@ -911,6 +918,18 @@ pub async fn patreon_link_handler(
     // The campaign it owns, for its patrons' `creator_sub` (#128). A
     // campaign the replaced link owned was given up above.
     record_campaign_owner(&app_state, user_id, None, link.campaign_id.as_deref()).await;
+    // Unlinked or relinked meanwhile: this link's campaign is not the
+    // account's to hold any more.
+    if let Some(cid) = link.campaign_id.as_deref()
+        && let Ok(current) = app_state.db_store.get_patreon_link_ref(&user_id).await
+        && current.and_then(|c| c.campaign_id).as_deref() != Some(cid)
+        && let Err(e) = app_state
+            .db_store
+            .delete_patreon_campaign_owner(cid, &user_id)
+            .await
+    {
+        warn!("Failed to give up Patreon campaign {cid} for user {user_id}: {e}");
+    }
 
     // Invalidate any cached materialization so the next access-token mint
     // picks up the freshly-linked memberships.
@@ -1724,6 +1743,16 @@ async fn link_is_still_current(app_state: &AppState, link: &PatreonLink) -> bool
     )
 }
 
+/// Mark `link` as giving no snapshot for now. A relink or unlink clears the
+/// mark once it is written, so one that was written meanwhile is looked for
+/// after marking.
+async fn remember_unavailable(app_state: &AppState, state: &PatreonState, link: &PatreonLink) {
+    state.cache.mark_unavailable(link.user_id).await;
+    if !link_is_still_current(app_state, link).await {
+        state.cache.invalidate(link.user_id).await;
+    }
+}
+
 /// The Patreon half of materialization: query, persist any rotated tokens,
 /// cache. A creator whose transient query fails gets (and caches, for
 /// [`PATREON_FAILURE_CACHE_TTL_SECONDS`]) its fallback snapshot, only while
@@ -1760,7 +1789,7 @@ async fn materialize_link(
                 return None;
             }
             let Some(fallback) = failure.fallback.map(|f| *f) else {
-                state.cache.mark_unavailable(user_id).await;
+                remember_unavailable(app_state, state, link).await;
                 return None;
             };
             state.cache.put_if_absent(user_id, &fallback).await;
@@ -2028,8 +2057,12 @@ pub async fn materialize_for_user_resolved(
                     fallback
                 }
                 // A snapshot the background work caches is read before this.
+                // Not awaited: the mint is past its deadline.
                 None => {
-                    state.cache.mark_unavailable(user_id).await;
+                    let (app, patreon) = (app_state.clone(), state.clone());
+                    tokio::spawn(async move {
+                        remember_unavailable(&app, &patreon, &link_for_check).await;
+                    });
                     None
                 }
             }

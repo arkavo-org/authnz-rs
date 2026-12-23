@@ -56,8 +56,8 @@ paths:
   owner-KAS routes (#148), erases the moderator's alert phones from the
   one `moderator-push#devices` item (0.59.0; no `user_id` on it, so the
   link step can't), invalidates the
-  Patreon cache, revokes agent delegations (+ chain cascade; also done in the
-  request itself) and Guardians and blanks their `name` / `delegator_username`
+  Patreon cache, revokes agent delegations (all have the account as root,
+  chained ones too; also done in the request itself) and Guardians and blanks their `name` / `delegator_username`
   (rows stay: a revoked or
   recovered key must never come back fresh). **Last**, it revokes the
   account's Sign in with Apple refresh tokens (the `token_*` attributes of

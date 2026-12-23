@@ -1218,8 +1218,6 @@ fn subject_prefix(sub: &str) -> &str {
     }
 }
 
-/// Extract the originating client IP for audit logs.
-///
 /// `DELETE /oauth/apple/link`: unlink every Apple ID from the signed-in
 /// account, without deleting the account.
 ///
@@ -1254,6 +1252,7 @@ fn subject_prefix(sub: &str) -> &str {
 pub async fn apple_unlink_handler(
     Extension(app_state): Extension<AppState>,
     Extension(apple_tokens): Extension<AppleTokens>,
+    client_ip: crate::edge::Peer,
     headers: HeaderMap,
 ) -> Response {
     let user_id = match extract_passkey_auth_user_id(&app_state, &headers) {
@@ -1270,7 +1269,9 @@ pub async fn apple_unlink_handler(
     }
     let now = Utc::now().timestamp();
     if let Err(after) = app_state.apple_unlinks.admit(&user_id, now) {
-        warn!("audit identity_unlink outcome=rate_limited user_id={user_id} provider=apple");
+        warn!(
+            "audit identity_unlink outcome=rate_limited user_id={user_id} provider=apple client_ip={client_ip}"
+        );
         return AppleSigninError::RateLimited(after).into_response();
     }
     // Before the scan: a link marked from here on may outlive this unlink,
@@ -1293,18 +1294,22 @@ pub async fn apple_unlink_handler(
     }
     match unlinked {
         Ok(0) => {
-            info!("audit identity_unlink outcome=not_linked user_id={user_id} provider=apple");
+            info!(
+                "audit identity_unlink outcome=not_linked user_id={user_id} provider=apple client_ip={client_ip}"
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(links) => {
             // A count only: a link key holds the full Apple `sub`.
             info!(
-                "audit identity_unlink outcome=unlinked user_id={user_id} provider=apple links={links}"
+                "audit identity_unlink outcome=unlinked user_id={user_id} provider=apple client_ip={client_ip} links={links}"
             );
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {
-            error!("audit identity_unlink outcome=failed user_id={user_id} provider=apple: {e}");
+            error!(
+                "audit identity_unlink outcome=failed user_id={user_id} provider=apple client_ip={client_ip}: {e}"
+            );
             e.into_response()
         }
     }

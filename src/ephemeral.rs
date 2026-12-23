@@ -86,6 +86,8 @@ pub struct EphemeralStore {
     /// ceremony entries and never evicts unexpired markers.
     consumed: Arc<Mutex<HashMap<String, i64>>>,
     max_consumed_entries: usize,
+    /// See [`Self::requiring_redis`].
+    requires_redis: bool,
 }
 
 impl std::fmt::Debug for EphemeralStore {
@@ -109,7 +111,23 @@ impl EphemeralStore {
             max_local_entries: max_local_entries.max(1),
             consumed: Arc::new(Mutex::new(HashMap::new())),
             max_consumed_entries: MAX_CONSUMED_LOCAL_ENTRIES.min(max_local_entries.max(1) * 4),
+            requires_redis: false,
         }
+    }
+
+    /// With `true`, [`Self::put_keyed`], [`Self::replace`],
+    /// [`Self::peek_either`] and [`Self::take`] are errors while Redis is
+    /// offline, and nothing is held in local memory.
+    pub(crate) fn requiring_redis(mut self, required: bool) -> Self {
+        self.requires_redis = required;
+        self
+    }
+
+    fn offline(&self, namespace: &str) -> Result<(), String> {
+        if self.requires_redis {
+            return Err(format!("Redis is offline ({namespace})"));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -123,6 +141,7 @@ impl EphemeralStore {
             max_local_entries: MAX_EPHEMERAL_LOCAL_ENTRIES,
             consumed: Arc::new(Mutex::new(HashMap::new())),
             max_consumed_entries: max_consumed_entries.max(1),
+            requires_redis: false,
         }
     }
 
@@ -215,6 +234,7 @@ impl EphemeralStore {
             self.lock_local().remove(&key);
             return Ok(());
         }
+        self.offline(namespace)?;
         self.insert_local(key, json, expires_at);
         Ok(())
     }
@@ -231,9 +251,9 @@ impl EphemeralStore {
         self.insert_local(Self::key(namespace, id), json, expires_at);
     }
 
-    /// Overwrite `id` only while it is present: `false` when it is not, so a
-    /// value deleted meanwhile is never brought back. One held in the local
-    /// fallback moves to Redis when connected.
+    /// Overwrite `id`, in the store that holds it, only while it is present:
+    /// `false` when it is not, so a value deleted meanwhile is never brought
+    /// back.
     pub async fn replace<T: Serialize>(
         &self,
         namespace: &str,
@@ -250,38 +270,28 @@ impl EphemeralStore {
         .map_err(|e| format!("serialize failed: {e}"))?;
         let key = Self::key(namespace, id);
 
-        let held = {
-            let mut map = self.lock_local();
-            let held = map.remove(&key).filter(|entry| entry.expires_at >= now);
-            if !self.redis.is_connected() {
-                if held.is_some() {
-                    map.insert(key, LocalEntry { json, expires_at });
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
-            held
-        };
-        let only_present = held.is_none().then_some(fred::types::SetOptions::XX);
-        let written: Result<Option<String>, _> = self
+        if let Some(held) = self.lock_local().get_mut(&key)
+            && held.expires_at >= now
+        {
+            *held = LocalEntry { json, expires_at };
+            return Ok(true);
+        }
+        if !self.redis.is_connected() {
+            self.offline(namespace)?;
+            return Ok(false);
+        }
+        let written: Option<String> = self
             .redis
             .set(
                 &key,
                 json,
                 Some(fred::types::Expiration::EX(ttl_secs.max(1))),
-                only_present,
+                Some(fred::types::SetOptions::XX),
                 false,
             )
-            .await;
-        match written {
-            Ok(written) => Ok(written.is_some()),
-            Err(e) => {
-                if let Some(entry) = held {
-                    self.lock_local().insert(key, entry);
-                }
-                Err(format!("Redis SET XX failed ({namespace}): {e}"))
-            }
-        }
+            .await
+            .map_err(|e| format!("Redis SET XX failed ({namespace}): {e}"))?;
+        Ok(written.is_some())
     }
 
     /// Read `id` without consuming it. Returns `None` if absent or expired.
@@ -342,6 +352,7 @@ impl EphemeralStore {
             return Ok(Some(env.payload));
         }
         if !self.redis.is_connected() {
+            self.offline(namespace)?;
             return Ok(None);
         }
         let val: Option<String> = self
@@ -368,34 +379,26 @@ impl EphemeralStore {
     ) -> Result<Option<T>, String> {
         let key = Self::key(namespace, id);
         let now = Utc::now().timestamp();
-
-        if self.redis.is_connected() {
-            // Redis GETDEL is the sole authoritative redemption path when
-            // connected, avoiding split-brain double redemption across stores.
-            self.lock_local().remove(&key);
-            let val: Option<String> = self
+        // An item is in one store only, the one in use when it was put, so
+        // whichever holds it redeems it once: the map under its lock, Redis
+        // by GETDEL.
+        let local = self.lock_local().remove(&key).map(|entry| entry.json);
+        let found = match local {
+            Some(json) => Some(json),
+            None if self.redis.is_connected() => self
                 .redis
-                .getdel(&key)
+                .getdel::<Option<String>, _>(&key)
                 .await
-                .map_err(|e| format!("Redis GETDEL failed: {e}"))?;
-            if let Some(json) = val {
-                let env: OwnedEnvelope<T> =
-                    serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
-                return Ok((env.expires_at >= now).then_some(env.payload));
+                .map_err(|e| format!("Redis GETDEL failed: {e}"))?,
+            None => {
+                self.offline(namespace)?;
+                None
             }
-            return Ok(None);
-        }
-
-        let local_hit = self.lock_local().remove(&key);
-        if let Some(entry) = local_hit {
-            if entry.expires_at < now {
-                return Ok(None);
-            }
-            let env: OwnedEnvelope<T> =
-                serde_json::from_str(&entry.json).map_err(|e| format!("deserialize failed: {e}"))?;
-            return Ok((env.expires_at >= now).then_some(env.payload));
-        }
-        Ok(None)
+        };
+        let Some(json) = found else { return Ok(None) };
+        let env: OwnedEnvelope<T> =
+            serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+        Ok((env.expires_at >= now).then_some(env.payload))
     }
 
     /// Delete `id` from both local fallback and Redis (best-effort on Redis).

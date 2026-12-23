@@ -188,7 +188,15 @@ impl DynamoDBStore {
                         None => Err(DynamoDBError::ConditionalConflict),
                     }
                 }
-                other => Err(other),
+                // The write may have been applied and only its reply lost.
+                // Then the account is deleted, and the caller must know, or
+                // nothing schedules its sweep.
+                other => match self.get_account_deletion(user_id).await {
+                    Ok(Some(d)) if d.deletion_id == deletion_id => {
+                        Ok(Tombstoned::AlreadyDeleted(d))
+                    }
+                    _ => Err(other),
+                },
             },
         }
     }
@@ -558,8 +566,8 @@ impl DynamoDBStore {
         }
     }
 
-    /// Revoke every agent delegation rooted at the account (and, through the
-    /// existing cascade, any delegation chained under one), and strip what
+    /// Revoke every agent delegation rooted at the account (one chained under
+    /// another has the same root), and strip what
     /// names the person: the owner's username and the agent's label. The rows
     /// stay, revoked, because a row is the agent key's identity — deleting it
     /// would let a quarantined or recovered key be authorized afresh.
@@ -652,8 +660,6 @@ impl DynamoDBStore {
                 },
             }
         }
-        // One paginated scan across all actually-owned DIDs instead of N scans.
-        self.revoke_delegations_with_chains(&owned_dids).await?;
         Ok(owned_dids.len() as u32)
     }
 

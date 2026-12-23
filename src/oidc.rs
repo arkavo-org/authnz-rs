@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
 use chrono::Utc;
 use fred::interfaces::{ClientLike, KeysInterface};
+use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, Header, encode};
 use log::{debug, error, info, warn};
 use p256::PublicKey;
@@ -249,7 +250,7 @@ pub struct RefreshTokenRecord {
     /// revoking a current one ends every token of it. `None` on records
     /// written before 0.60.0, whose first rotation names them.
     #[serde(default)]
-    pub session_id: Option<String>,
+    pub session_id: Option<Uuid>,
 }
 
 impl RefreshTokenRecord {
@@ -266,8 +267,12 @@ impl RefreshTokenRecord {
 /// is gone is refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RefreshSession {
+    /// The account, for the audit line.
+    account: String,
     client_id: String,
     ends_at: i64,
+    /// What its tokens are made with ([`Self::issue`]).
+    key: String,
     /// Hash of the current token.
     current: String,
     /// Hashes of tokens rotated within [`REFRESH_REUSE_GRACE_SECONDS`], and
@@ -368,6 +373,7 @@ impl AuthorizationCodeStore {
             self.lock_local().remove(&code);
             return Ok(());
         }
+        offline_miss::<()>(self.redis_configured)?;
         log::warn!("Redis is offline; falling back to in-memory AuthorizationCodeStore");
         self.insert_local(code, record);
         Ok(())
@@ -435,6 +441,7 @@ impl RefreshTokenStore {
     /// See [`AuthorizationCodeStore::redis_configured`].
     pub fn redis_configured(mut self, configured: bool) -> Self {
         self.redis_configured = configured;
+        self.sessions = self.sessions.requiring_redis(configured);
         self
     }
 
@@ -488,6 +495,7 @@ impl RefreshTokenStore {
             self.lock_local().remove(&token_hash);
             return Ok(());
         }
+        offline_miss::<()>(self.redis_configured)?;
         log::warn!("Redis is offline; falling back to in-memory RefreshTokenStore");
         self.insert_local(token_hash, record);
         Ok(())
@@ -537,42 +545,61 @@ impl RefreshTokenStore {
         record.expires_at >= Utc::now().timestamp()
     }
 
-    /// Record a session that starts, or a rotation of one from before
-    /// 0.60.0.
-    async fn open_session(&self, id: &str, session: &RefreshSession) -> Result<(), String> {
+    async fn open_session(&self, id: &Uuid, session: &RefreshSession) -> Result<(), String> {
         self.sessions
-            .put_keyed(EPH_NS_REFRESH_SESSION, id, session, session.ttl())
+            .put_keyed(
+                EPH_NS_REFRESH_SESSION,
+                &id.to_string(),
+                session,
+                session.ttl(),
+            )
             .await
     }
 
-    /// The session, `None` once it has ended, or an error when it may be in a
-    /// Redis that is offline.
-    async fn session(&self, id: &str) -> Result<Option<RefreshSession>, String> {
-        let online = self.redis.is_connected();
-        let found = self
+    /// The session, `None` once it has ended.
+    async fn session(&self, id: &Uuid) -> Result<Option<RefreshSession>, String> {
+        let found: Option<RefreshSession> = self
             .sessions
-            .peek_either(EPH_NS_REFRESH_SESSION, id)
+            .peek_either(EPH_NS_REFRESH_SESSION, &id.to_string())
             .await?;
-        self.unless_offline(online, found)
+        Ok(found.filter(|s| s.ttl() > 0))
+    }
+
+    /// The session that issued `token` to `client_id`, if it goes on.
+    async fn session_of(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> Result<Option<(Uuid, RefreshSession)>, String> {
+        let Some((id, bytes)) = refresh_token_parts(token) else {
+            return Ok(None);
+        };
+        Ok(self
+            .session(&id)
+            .await?
+            .filter(|s| s.client_id == client_id && s.issued(&bytes))
+            .map(|s| (id, s)))
     }
 
     /// Record a rotation. `false` when the session ended meanwhile, which
     /// this never undoes.
-    async fn rotate_session(&self, id: &str, session: &RefreshSession) -> Result<bool, String> {
-        let online = self.redis.is_connected();
-        let replaced = self
-            .sessions
-            .replace(EPH_NS_REFRESH_SESSION, id, session, session.ttl())
-            .await?;
-        self.unless_offline(online, replaced.then_some(()))
-            .map(|found| found.is_some())
+    async fn rotate_session(&self, id: &Uuid, session: &RefreshSession) -> Result<bool, String> {
+        self.sessions
+            .replace(
+                EPH_NS_REFRESH_SESSION,
+                &id.to_string(),
+                session,
+                session.ttl(),
+            )
+            .await
     }
 
     /// End a session: no token of it, spent or current, is good any more.
-    async fn end_session(&self, id: &str) -> Result<(), String> {
-        let online = self.redis.is_connected();
-        let ended = self.sessions.take(EPH_NS_REFRESH_SESSION, id).await?;
-        let ended: Option<RefreshSession> = self.unless_offline(online, ended)?;
+    async fn end_session(&self, id: &Uuid) -> Result<(), String> {
+        let ended: Option<RefreshSession> = self
+            .sessions
+            .take(EPH_NS_REFRESH_SESSION, &id.to_string())
+            .await?;
         // Of no use without its session; best effort.
         if let Some(session) = ended
             && let Err(e) = self.take_hash(&session.current).await
@@ -581,20 +608,75 @@ impl RefreshTokenStore {
         }
         Ok(())
     }
-
-    /// `found`, but a miss is an error when Redis was not there to be asked.
-    fn unless_offline<T>(&self, online: bool, found: Option<T>) -> Result<Option<T>, String> {
-        if found.is_none() && !(online && self.redis.is_connected()) {
-            return offline_miss(self.redis_configured);
-        }
-        Ok(found)
-    }
 }
 
 impl RefreshSession {
+    /// The session `record` belongs to, before its first token.
+    fn of(record: &RefreshTokenRecord) -> Self {
+        Self {
+            account: record.arkavo_account_id.clone(),
+            client_id: record.client_id.clone(),
+            ends_at: record.session_ends_at(),
+            key: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            current: String::new(),
+            recent: Vec::new(),
+        }
+    }
+
     fn ttl(&self) -> i64 {
         self.ends_at - Utc::now().timestamp()
     }
+
+    /// A new refresh token of this session, which is `id`: the id, 32 random
+    /// bytes, and an HMAC over both by the session's key. The id lets a spent
+    /// token name its session without a record of its own, and the HMAC
+    /// proves that the session issued it.
+    fn issue(&self, id: &Uuid) -> String {
+        let mut bytes = Vec::with_capacity(REFRESH_TOKEN_BYTES);
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+        let mac = self.mac(&bytes).finalize().into_bytes();
+        bytes.extend_from_slice(&mac[..REFRESH_TOKEN_MAC_BYTES]);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn issued(&self, token: &[u8; REFRESH_TOKEN_BYTES]) -> bool {
+        let (body, mac) = token.split_at(REFRESH_TOKEN_BYTES - REFRESH_TOKEN_MAC_BYTES);
+        self.mac(body).verify_truncated_left(mac).is_ok()
+    }
+
+    fn mac(&self, body: &[u8]) -> Hmac<Sha256> {
+        let mac = Hmac::<Sha256>::new_from_slice(self.key.as_bytes());
+        mac.expect("HMAC accepts a key of any length")
+            .chain_update(body)
+    }
+
+    /// The token hashed `old` is about to be spent.
+    fn note_spent(&mut self, old: String) {
+        // Now, not when the request came: the grace counts from here.
+        let now = Utc::now().timestamp();
+        self.recent
+            .retain(|(_, at)| now - at <= REFRESH_REUSE_GRACE_SECONDS);
+        self.recent.push((old, now));
+    }
+}
+
+const REFRESH_TOKEN_BYTES: usize = 64;
+const REFRESH_TOKEN_MAC_BYTES: usize = 16;
+
+/// The parts of a refresh token; `None` for one from before 0.60.0.
+fn refresh_token_parts(token: &str) -> Option<(Uuid, [u8; REFRESH_TOKEN_BYTES])> {
+    // Before decoding: a caller chose the text.
+    if token.len() != (REFRESH_TOKEN_BYTES * 4).div_ceil(3) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .ok()?;
+    let bytes: [u8; REFRESH_TOKEN_BYTES] = bytes.try_into().ok()?;
+    let id = Uuid::from_slice(&bytes[..16]).ok()?;
+    Some((id, bytes))
 }
 
 impl OidcConfig {
@@ -1134,9 +1216,9 @@ async fn complete_authorization(
     {
         error!("Failed to store authorization code: {}", err);
         return oidc_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Internal server error",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authorization code store unavailable",
         );
     }
 
@@ -1536,40 +1618,35 @@ async fn handle_authorization_code_grant(
         .any(|s| s == "offline_access")
     {
         let session_id = Uuid::new_v4();
-        let r_token = generate_refresh_token(&session_id);
-        let expires_at = now + REFRESH_TOKEN_LIFETIME_SECONDS.min(REFRESH_SESSION_MAX_SECONDS);
         let refresh_record = RefreshTokenRecord {
             subject: record.user.subject.clone(),
             arkavo_account_id: record.user.arkavo_account_id.clone(),
             client_id: record.client_id.clone(),
             scopes: record.scope.clone(),
-            expires_at,
+            expires_at: now + REFRESH_TOKEN_LIFETIME_SECONDS.min(REFRESH_SESSION_MAX_SECONDS),
             created_at: now,
             idp: Some(record.user.idp.clone()),
             auth_time: record.user.auth_time,
             session_created_at: Some(now),
-            session_id: Some(session_id.to_string()),
+            session_id: Some(session_id),
         };
-        let session = RefreshSession {
-            client_id: record.client_id.clone(),
-            ends_at: refresh_record.session_ends_at(),
-            current: refresh_store.hash_token(&r_token),
-            recent: Vec::new(),
-        };
-        let opened = refresh_store
-            .open_session(&session_id.to_string(), &session)
-            .await;
+        let mut session = RefreshSession::of(&refresh_record);
+        let r_token = session.issue(&session_id);
+        session.current = refresh_store.hash_token(&r_token);
+        let opened = refresh_store.open_session(&session_id, &session).await;
         let stored = match opened {
             Ok(()) => refresh_store.insert(&r_token, refresh_record).await,
             Err(e) => Err(e),
         };
-        if let Err(err) = stored {
-            error!("Failed to store refresh token: {}", err);
-            return oidc_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Failed to issue refresh token",
-            );
+        if let Err(e) = stored {
+            // The code goes back, with its own expiry, for a retry.
+            if let Err(e) = refresh_store.end_session(&session_id).await {
+                warn!("authorization_code grant: an unused session was not deleted: {e}");
+            }
+            if let Err(e) = code_store.insert(code.to_string(), record).await {
+                warn!("authorization_code grant: the code was not restored: {e}");
+            }
+            return refresh_store_unavailable("store", &e);
         }
         refresh_token = Some(r_token);
     }
@@ -1883,6 +1960,16 @@ async fn handle_refresh_token_grant(
         if auth_idp != "webauthn" {
             return refuse_for_good(&refresh_store, r_token, PASSKEY_ONLY).await;
         }
+        // Nor does a session no passkey sign-in opened. `/oauth/authorize`
+        // opens none (0.60.0), but older ones are still stored.
+        if record.auth_time.is_none() {
+            return refuse_for_good(
+                &refresh_store,
+                r_token,
+                "session has no passkey sign-in; sign in again",
+            )
+            .await;
+        }
         let (entitlements, moderator, publishing) = match Uuid::parse_str(&record.arkavo_account_id)
         {
             // A DB failure here must NOT silently mint an entitlement-free
@@ -2006,17 +2093,15 @@ async fn handle_refresh_token_grant(
         }
     };
 
-    // Rotate: store the new token, record the rotation, then spend the old
-    // token. In this order no failure leaves the client without a good token,
-    // the new one is no use to anybody until it is returned below, and
-    // whoever finds the old one spent also finds when.
-    let session_uuid = record
-        .session_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .unwrap_or_else(Uuid::new_v4);
-    let session_id = session_uuid.to_string();
-    let new_refresh_token = generate_refresh_token(&session_uuid);
+    // Rotate: store the new token, record that the old one is spent, spend
+    // it, then record the new one. In this order no failure leaves the client
+    // without a good token, the new one is no use to anybody until it is
+    // returned below, whoever finds the old one spent also finds when, and
+    // only the request that spent it names the new one.
+    let opens = session.is_none();
+    let session_id = record.session_id.unwrap_or_else(Uuid::new_v4);
+    let mut session = session.unwrap_or_else(|| RefreshSession::of(&record));
+    let new_refresh_token = session.issue(&session_id);
     let new_refresh_record = RefreshTokenRecord {
         subject: record.subject.clone(),
         arkavo_account_id: record.arkavo_account_id.clone(),
@@ -2027,7 +2112,7 @@ async fn handle_refresh_token_grant(
         idp: Some(id_claims.idp.clone()),
         auth_time: record.auth_time,
         session_created_at: Some(record.session_created_at.unwrap_or(record.created_at)),
-        session_id: Some(session_id.clone()),
+        session_id: Some(session_id),
     };
     if let Err(err) = refresh_store
         .insert(&new_refresh_token, new_refresh_record)
@@ -2035,26 +2120,44 @@ async fn handle_refresh_token_grant(
     {
         return refresh_store_unavailable("store", &err);
     }
-    let mut recent = session.as_ref().map_or_else(Vec::new, |s| s.recent.clone());
-    recent.retain(|(_, at)| now - at <= REFRESH_REUSE_GRACE_SECONDS);
-    recent.push((refresh_store.hash_token(r_token), now));
-    let rotated = RefreshSession {
-        client_id: record.client_id.clone(),
-        ends_at: session_ends_at,
-        current: refresh_store.hash_token(&new_refresh_token),
-        recent,
-    };
-    let recorded = if session.is_some() {
-        refresh_store.rotate_session(&session_id, &rotated).await
+    // Minting can take seconds. Another request may have rotated this token
+    // since it was read, and then the session must not be written from what
+    // was read before: that would undo its rotation.
+    match refresh_store.peek(r_token).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+        }
+        Err(e) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refresh_store_unavailable("read", &e);
+        }
+    }
+    if !opens {
+        session = match refresh_store.session(&session_id).await {
+            Ok(Some(session)) => session,
+            // Ended while this request was under way.
+            Ok(None) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
+            }
+            Err(e) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                return refresh_store_unavailable("session check", &e);
+            }
+        };
+    }
+    session.note_spent(refresh_store.hash_token(r_token));
+    let recorded = if opens {
+        session.current = refresh_store.hash_token(&new_refresh_token);
+        let opened = refresh_store.open_session(&session_id, &session).await;
+        opened.map(|()| true)
     } else {
-        refresh_store
-            .open_session(&session_id, &rotated)
-            .await
-            .map(|()| true)
+        refresh_store.rotate_session(&session_id, &session).await
     };
     match recorded {
         Ok(true) => {}
-        // Ended while this request was under way.
         Ok(false) => {
             discard(&refresh_store, &new_refresh_token).await;
             return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
@@ -2064,16 +2167,40 @@ async fn handle_refresh_token_grant(
             return refresh_store_unavailable("rotation", &e);
         }
     }
-    match refresh_store.take(r_token).await {
+    let spent = refresh_store.take(r_token).await;
+    if !matches!(spent, Ok(Some(_))) {
+        discard(&refresh_store, &new_refresh_token).await;
+        // A session opened for this rotation is nobody's.
+        if opens && let Err(e) = refresh_store.end_session(&session_id).await {
+            warn!("refresh_token grant: an unused session was not deleted: {e}");
+        }
+    }
+    match spent {
         Ok(Some(_)) => {}
         // Another request spent it first.
         Ok(None) => {
-            discard(&refresh_store, &new_refresh_token).await;
             return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
         }
+        // It may have been spent and only the reply lost: put it back, so
+        // that the client can retry with it.
         Err(e) => {
-            discard(&refresh_store, &new_refresh_token).await;
+            if let Err(e) = refresh_store.insert(r_token, record).await {
+                warn!("refresh_token grant: the token was not restored: {e}");
+            }
             return refresh_store_unavailable("spend", &e);
+        }
+    }
+    if !opens {
+        session.current = refresh_store.hash_token(&new_refresh_token);
+        match refresh_store.rotate_session(&session_id, &session).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return refuse_for_good(&refresh_store, &new_refresh_token, INVALID_REFRESH_TOKEN)
+                    .await;
+            }
+            // The new token is good all the same. Only, should the session
+            // end before the next rotation, the token's record stays behind.
+            Err(e) => warn!("refresh_token grant: the new token was not recorded: {e}"),
         }
     }
 
@@ -2134,25 +2261,25 @@ async fn refuse_for_good(store: &RefreshTokenStore, token: &str, why: &str) -> R
 /// holds a copy of it, and nobody can tell which of the two is the client:
 /// the session ends.
 async fn refuse_spent_token(store: &RefreshTokenStore, token: &str, client_id: &str) -> Response {
-    if let Some(id) = session_of(token) {
-        let session = match store.session(&id).await {
-            Ok(session) => session.filter(|s| s.client_id == client_id),
-            Err(e) => return refresh_store_unavailable("session check", &e),
-        };
+    let session = match store.session_of(token, client_id).await {
+        Ok(session) => session,
+        Err(e) => return refresh_store_unavailable("session check", &e),
+    };
+    if let Some((id, session)) = session {
         let hash = store.hash_token(token);
         let now = Utc::now().timestamp();
-        let reused = session.is_some_and(|s| {
-            !s.recent
-                .iter()
-                .any(|(h, at)| *h == hash && now - at <= REFRESH_REUSE_GRACE_SECONDS)
-        });
-        if reused {
+        let in_grace = session
+            .recent
+            .iter()
+            .any(|(h, at)| *h == hash && now - at <= REFRESH_REUSE_GRACE_SECONDS);
+        if !in_grace {
             if let Err(e) = store.end_session(&id).await {
                 return refresh_store_unavailable("session end", &e);
             }
             warn!(
                 "audit oidc_session outcome=ended reason=refresh_token_reused \
-                 client_id={client_id} session={id}"
+                 user_id={} client_id={client_id}",
+                session.account
             );
         }
     }
@@ -2209,15 +2336,10 @@ pub async fn revoke(
         Err(e) => return refresh_store_unavailable("read", &e),
     };
     let session = match &current {
-        Some(record) => record.session_id.clone(),
-        None => match session_of(token) {
-            None => None,
-            Some(id) => match refresh_store.session(&id).await {
-                Ok(session) => session
-                    .filter(|s| s.client_id == client.client_id)
-                    .map(|_| id),
-                Err(e) => return refresh_store_unavailable("session check", &e),
-            },
+        Some(record) => record.session_id,
+        None => match refresh_store.session_of(token, &client.client_id).await {
+            Ok(session) => session.map(|(id, _)| id),
+            Err(e) => return refresh_store_unavailable("session check", &e),
         },
     };
     if current.is_none() && session.is_none() {
@@ -2262,28 +2384,6 @@ fn idp_from_subject(subject: &str) -> &'static str {
     } else {
         "unknown"
     }
-}
-
-/// A refresh token: its session's id, then the secret. The id lets a spent
-/// token name its session without a record of its own.
-fn generate_refresh_token(session_id: &Uuid) -> String {
-    let mut bytes = Vec::with_capacity(48);
-    bytes.extend_from_slice(session_id.as_bytes());
-    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
-    bytes.extend_from_slice(Uuid::new_v4().as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// The session a refresh token names; `None` for one from before 0.60.0.
-fn session_of(token: &str) -> Option<String> {
-    // Before decoding: a caller chose the text.
-    if token.len() != 64 {
-        return None;
-    }
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token)
-        .ok()?;
-    Some(Uuid::from_slice(bytes.get(..16)?).ok()?.to_string())
 }
 
 #[derive(Debug, Serialize)]
@@ -3861,6 +3961,7 @@ pub(crate) mod tests {
                 "expires_at": now + 3600,
                 "created_at": now,
                 "session_created_at": now,
+                "auth_time": now,
             }))
             .expect("a 0.47 refresh record still decodes");
             let store = refresh_store.clone();
@@ -4011,6 +4112,7 @@ pub(crate) mod tests {
                     "expires_at": now + 3600,
                     "created_at": now,
                     "session_created_at": now,
+                    "auth_time": now,
                 }))
                 .unwrap();
                 store.insert(&token, record).await.unwrap();
@@ -4368,34 +4470,27 @@ pub(crate) mod tests {
                 client_id: "rp".into(),
                 scopes: "openid offline_access".into(),
                 idp: Some("webauthn".into()),
-                auth_time: None,
+                auth_time: Some(now - session_age),
                 expires_at: now + 3600,
                 created_at: now,
                 session_created_at: Some(now - session_age),
-                session_id: Some(Uuid::new_v4().to_string()),
+                session_id: Some(Uuid::new_v4()),
             }
         }
 
         async fn issue(&self, session_age: i64) -> String {
             let record = Self::record(session_age);
-            let id = record.session_id.clone().unwrap();
-            let token = generate_refresh_token(&Uuid::parse_str(&id).unwrap());
-            let session = RefreshSession {
-                client_id: record.client_id.clone(),
-                ends_at: record.session_ends_at(),
-                current: self.store.hash_token(&token),
-                recent: Vec::new(),
-            };
+            let id = record.session_id.unwrap();
+            let mut session = RefreshSession::of(&record);
+            let token = session.issue(&id);
+            session.current = self.store.hash_token(&token);
             self.store.open_session(&id, &session).await.unwrap();
             self.store.insert(&token, record).await.unwrap();
             token
         }
 
         async fn session(&self, token: &str) -> Option<RefreshSession> {
-            self.store
-                .session(&session_of(token).unwrap())
-                .await
-                .unwrap()
+            self.store.session(&session_id(token)).await.unwrap()
         }
 
         /// As if every rotation so far was longer ago than the grace.
@@ -4404,7 +4499,7 @@ pub(crate) mod tests {
             for (_, at) in &mut session.recent {
                 *at -= REFRESH_REUSE_GRACE_SECONDS + 1;
             }
-            let id = session_of(token).unwrap();
+            let id = session_id(token);
             assert!(self.store.rotate_session(&id, &session).await.unwrap());
         }
 
@@ -4456,6 +4551,10 @@ pub(crate) mod tests {
             .await
             .status()
         }
+    }
+
+    fn session_id(token: &str) -> Uuid {
+        refresh_token_parts(token).unwrap().0
     }
 
     fn invalid_grant<T>() -> Result<T, (StatusCode, String)> {
@@ -4518,6 +4617,8 @@ pub(crate) mod tests {
             }
             both => panic!("one refresh must win: {both:?}"),
         };
+        let current = g.session(&second).await.unwrap().current;
+        assert_eq!(current, g.store.hash_token(&second), "the winner's token");
         g.let_the_grace_pass(&first).await;
         assert_eq!(g.refresh(&first).await, invalid_grant());
         assert_eq!(g.refresh(&second).await, invalid_grant());
@@ -4540,25 +4641,27 @@ pub(crate) mod tests {
         // An outage is 503, and so is a token held here whose session was
         // ended in Redis.
         let kept = g.issue(0).await;
-        let ended = Uuid::new_v4();
-        let mut record = RefreshGrant::record(0);
-        record.session_id = Some(ended.to_string());
-        let held = generate_refresh_token(&ended);
+        let held = g.issue(0).await;
+        let record = g.store.take(&held).await.unwrap().unwrap();
         g.store.insert_local(g.store.hash_token(&held), record);
 
-        // A session opened while Redis was offline goes on in Redis.
+        // Without `REDIS_URL`, a session opened while Redis was offline goes
+        // on where it is.
         let offline = RefreshGrant::new().await;
-        let moved = offline.issue(0).await;
-        let id = session_of(&moved).unwrap();
-        let session = offline.session(&moved).await.unwrap();
-        g.store
+        let dev = RefreshGrant::over(redis.clone()).await;
+        let mut token = offline.issue(0).await;
+        let session = offline.session(&token).await.unwrap();
+        let id = session_id(&token).to_string();
+        dev.store
             .sessions
             .hold_locally(EPH_NS_REFRESH_SESSION, &id, &session);
-        let record = offline.store.peek(&moved).await.unwrap().unwrap();
-        g.store.insert_local(g.store.hash_token(&moved), record);
-        let next = g.refresh(&moved).await.unwrap();
-        assert!(g.store.lock_local().len() == 1, "only `held` is left");
-        assert!(g.refresh(&next).await.is_ok());
+        let record = offline.store.peek(&token).await.unwrap().unwrap();
+        dev.store.insert_local(dev.store.hash_token(&token), record);
+        for _ in 0..2 {
+            token = dev.refresh(&token).await.unwrap();
+        }
+        dev.store.end_session(&session_id(&token)).await.unwrap();
+        assert_eq!(dev.refresh(&token).await, invalid_grant());
 
         redis.quit().await.unwrap();
         assert_eq!(
@@ -4571,6 +4674,19 @@ pub(crate) mod tests {
         );
     }
 
+    /// A session from before 0.60.0 that no passkey sign-in opened ends at
+    /// its next refresh.
+    #[tokio::test]
+    async fn a_session_without_a_passkey_sign_in_is_not_renewed() {
+        let g = RefreshGrant::new().await;
+        let mut record = RefreshGrant::record(0);
+        record.auth_time = None;
+        record.session_id = None;
+        g.store.insert("old", record).await.unwrap();
+        assert_eq!(g.refresh("old").await, invalid_grant());
+        assert!(g.store.peek("old").await.unwrap().is_none());
+    }
+
     /// However often its token rotates, a session is one token and one
     /// record; ended, it is nothing. A rotation never brings one back.
     #[tokio::test]
@@ -4581,7 +4697,7 @@ pub(crate) mod tests {
             token = g.refresh(&token).await.unwrap();
         }
         assert_eq!(g.store.lock_local().len(), 1);
-        let id = session_of(&token).unwrap();
+        let id = session_id(&token);
         let session = g.session(&token).await.unwrap();
         assert_eq!(session.current, g.store.hash_token(&token));
 
@@ -4589,6 +4705,47 @@ pub(crate) mod tests {
         assert!(g.store.lock_local().is_empty());
         assert!(!g.store.rotate_session(&id, &session).await.unwrap());
         assert!(g.session(&token).await.is_none());
+    }
+
+    /// Uses of spent tokens within the grace leave the session as it is.
+    #[tokio::test]
+    async fn a_use_within_the_grace_does_not_touch_the_session() {
+        let g = RefreshGrant::new().await;
+        let first = g.issue(0).await;
+        let mut token = first.clone();
+        let mut spent = Vec::new();
+        for _ in 0..3 {
+            spent.push(token.clone());
+            token = g.refresh(&token).await.unwrap();
+        }
+        let session = g.session(&token).await.unwrap();
+        assert_eq!(session.current, g.store.hash_token(&token));
+        for old in &spent {
+            assert_eq!(g.refresh(old).await, invalid_grant());
+        }
+        assert_eq!(
+            serde_json::to_value(g.session(&token).await.unwrap()).unwrap(),
+            serde_json::to_value(session).unwrap()
+        );
+        g.refresh(&token).await.expect("the session goes on");
+    }
+
+    /// Only a token its session issued says anything about it: one that
+    /// merely names the session ends nothing.
+    #[tokio::test]
+    async fn a_token_nobody_issued_ends_no_session() {
+        let g = RefreshGrant::new().await;
+        let token = g.issue(0).await;
+        let (id, mut bytes) = refresh_token_parts(&token).unwrap();
+        bytes[20] ^= 1;
+        let altered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let elsewhere = RefreshSession::of(&RefreshGrant::record(0)).issue(&id);
+        for forged in [&altered, &elsewhere] {
+            assert_eq!(g.refresh(forged).await, invalid_grant());
+            let revoked = g.revoke("rp", Some("rp-secret"), forged).await;
+            assert_eq!(revoked, StatusCode::OK);
+        }
+        g.refresh(&token).await.expect("the session goes on");
     }
 
     /// Of concurrent uses of one token, one gets a new token, and the loser
@@ -4624,7 +4781,7 @@ pub(crate) mod tests {
         g.store.insert(old, record).await.unwrap();
         let next = g.refresh(old).await.unwrap();
         let record = g.store.peek(&next).await.unwrap().unwrap();
-        assert_eq!(record.session_id, session_of(&next));
+        assert_eq!(record.session_id, Some(session_id(&next)));
         assert!(g.session(&next).await.is_some());
     }
 
@@ -4642,14 +4799,30 @@ pub(crate) mod tests {
                 "temporarily_unavailable".into()
             ))
         );
-        // A session opened here meanwhile is held here whole, so it goes on.
-        let held = g.issue(0).await;
-        assert!(g.refresh(&held).await.is_ok());
+        // Nothing is kept here instead: another process would not find it.
+        let record = RefreshGrant::record(0);
+        let (id, session) = (Uuid::new_v4(), RefreshSession::of(&record));
+        assert!(g.store.open_session(&id, &session).await.is_err());
+        assert!(g.store.insert("new", record).await.is_err());
+        assert!(g.store.lock_local().is_empty());
 
+        let code = || AuthorizationCodeRecord {
+            client_id: "rp".into(),
+            redirect_uri: "https://rp/cb".into(),
+            scope: "openid".into(),
+            nonce: None,
+            code_challenge: None,
+            code_challenge_method: None,
+            user: AuthenticatedUser::webauthn(Uuid::new_v4(), vec![]),
+            expires_at: Utc::now().timestamp() + 60,
+        };
         let codes = AuthorizationCodeStore::new(test_redis());
         assert!(codes.take("unknown").await.unwrap().is_none());
+        codes.insert("held".into(), code()).await.unwrap();
+        assert!(codes.take("held").await.unwrap().is_some());
         let codes = codes.redis_configured(true);
         assert!(codes.take("unknown").await.is_err());
+        assert!(codes.insert("new".into(), code()).await.is_err());
     }
 
     /// RFC 7009: revoking any token of a session, spent or current, ends it;
@@ -5049,7 +5222,7 @@ pub(crate) mod tests {
                     client_id: "test-client".into(),
                     scopes: "openid offline_access".into(),
                     idp: None,
-                    auth_time: None,
+                    auth_time: Some(Utc::now().timestamp()),
                     expires_at: Utc::now().timestamp() + 3600,
                     created_at: Utc::now().timestamp(),
                     session_created_at: Some(Utc::now().timestamp()),
@@ -5750,7 +5923,9 @@ pub(crate) mod tests {
                     nonce: None,
                     code_challenge: None,
                     code_challenge_method: None,
-                    user: f.webauthn_user(),
+                    user: f
+                        .webauthn_user()
+                        .with_auth_time(Some(Utc::now().timestamp())),
                     expires_at: Utc::now().timestamp() + 600,
                 },
             )

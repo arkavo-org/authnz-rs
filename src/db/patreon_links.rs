@@ -184,6 +184,10 @@ impl DynamoDBStore {
             let Some(link) = self.get_patreon_link_ref(user_id).await? else {
                 return Ok(last_seen);
             };
+            // What was another account's may have come with a relink.
+            if last_seen.as_ref() != Some(&link) {
+                foreign.clear();
+            }
             let mut held = link.link_pks();
             held.retain(|pk| !foreign.contains(pk));
             let row = Delete::builder()
@@ -276,7 +280,17 @@ impl DynamoDBStore {
                     return Ok(PatreonLinkWrite::HeldElsewhere);
                 }
                 Err(Refused::Conditions(failed)) if failed.contains(&0) => {
-                    return Ok(PatreonLinkWrite::Superseded);
+                    // An earlier try may have been carried out after it was
+                    // reported as still in progress: then this is that link.
+                    let stored = self.get_patreon_link_ref(&link.user_id).await?;
+                    let ours = stored.is_some_and(|s| {
+                        s.patreon_user_id == link.patreon_user_id && s.linked_at == link.linked_at
+                    });
+                    return Ok(if ours {
+                        PatreonLinkWrite::Linked
+                    } else {
+                        PatreonLinkWrite::Superseded
+                    });
                 }
                 Err(Refused::Conditions(failed)) => {
                     Self::drop_foreign(&mut released, &failed, 2);

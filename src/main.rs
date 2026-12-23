@@ -225,32 +225,31 @@ async fn handle_h3_connection(
     // `ConnectionGuard`, so closing the QUIC connection cancels/drains
     // in-flight stream tasks before releasing the peer's connection slot.
     let mut stream_tasks = tokio::task::JoinSet::new();
+    let activity = edge::ConnectionActivity::new();
 
     loop {
         // Cancel safe: `accept` waits only on a `poll_fn` until it has a
         // stream. QUIC's own idle timeout does not see an unused connection
         // that a client keeps alive with pings.
-        let accepted = tokio::time::timeout(edge::CONNECTION_IDLE_TIMEOUT, h3_conn.accept()).await;
-        while stream_tasks.try_join_next().is_some() {}
-        let accepted = match accepted {
-            Ok(accepted) => accepted,
-            Err(_) if stream_tasks.is_empty() => {
+        let accepted = tokio::select! {
+            accepted = h3_conn.accept() => accepted,
+            () = activity.idle_for(edge::CONNECTION_IDLE_TIMEOUT) => {
                 debug!("idle HTTP/3 connection from {peer} closed");
                 break;
             }
-            Err(_) => continue,
         };
+        while stream_tasks.try_join_next().is_some() {}
         match accepted {
             // h3 0.0.8: accept() yields a RequestResolver; resolve_request()
             // awaits the headers and produces the (Request, RequestStream) pair.
             Ok(Some(resolver)) => {
                 let app = app.clone();
+                let active = activity.begin();
                 stream_tasks.spawn(async move {
-                    let resolved = tokio::time::timeout(
-                        edge::HEADER_READ_TIMEOUT,
-                        resolver.resolve_request(),
-                    )
-                    .await;
+                    let _active = active;
+                    let resolved =
+                        tokio::time::timeout(edge::HEADER_READ_TIMEOUT, resolver.resolve_request())
+                            .await;
                     match resolved {
                         Ok(Ok((req, stream))) => {
                             let deadline = edge::REQUEST_TIMEOUT;

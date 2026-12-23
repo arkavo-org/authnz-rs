@@ -226,6 +226,9 @@ pub struct AccountLimiter {
     windows: Mutex<HashMap<uuid::Uuid, (i64, u32)>>,
 }
 
+/// Accounts an [`AccountLimiter`] holds before it looks for ended windows.
+const ACCOUNT_WINDOWS_SWEEP: usize = 1024;
+
 impl AccountLimiter {
     pub fn new(per_minute: u32) -> Self {
         Self {
@@ -246,8 +249,15 @@ impl AccountLimiter {
     /// Count a call for `user_id` at `now`, or the seconds until the next.
     pub fn admit(&self, user_id: &uuid::Uuid, now: i64) -> Result<(), u64> {
         let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (start, _)| now - *start < self.window);
+        // Only when the map would grow, so a sweep is paid for by as many
+        // calls that did not sweep.
+        if map.len() >= ACCOUNT_WINDOWS_SWEEP && map.len() == map.capacity() {
+            map.retain(|_, (start, _)| now - *start < self.window);
+        }
         let (start, count) = map.entry(*user_id).or_insert((now, 0));
+        if now - *start >= self.window {
+            (*start, *count) = (now, 0);
+        }
         if *count >= self.limit {
             return Err((*start + self.window - now).max(1) as u64);
         }
@@ -895,6 +905,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_past_the_deadline_is_503_timeout() {
+        // The log line names the route by its template.
+        let template = |request: Request, next: Next| async move {
+            let route = request.extensions().get::<axum::extract::MatchedPath>();
+            assert_eq!(route.unwrap().as_str(), "/:speed");
+            next.run(request).await
+        };
+        let app = Router::new()
+            .route("/:speed", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(template));
+        let fast = axum::http::Request::get("/fast")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(fast).await.unwrap().status(), StatusCode::OK);
+
         let app = Router::new()
             .route(
                 "/slow",
