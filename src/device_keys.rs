@@ -11,7 +11,7 @@ use crate::device_check::{DeviceBinding, device_app_claims};
 use crate::entitlements::{EntitlementError, require_service_cwt_for};
 use crate::mint::{Windows, admit, answer, rate_limited, refuse};
 use axum::{
-    extract::{Extension, Path},
+    extract::{Extension, Path, rejection::PathRejection},
     http::{HeaderMap, StatusCode},
     response::Response,
 };
@@ -86,7 +86,9 @@ pub(crate) fn key_body(
 pub async fn get_device_key(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
-    Path(key_id): Path<String>,
+    // A path that does not decode (`%FF`) is the contract's 400 after the
+    // token is checked, never axum's plain-text rejection before it.
+    key_id: Result<Path<String>, PathRejection>,
 ) -> Response {
     let claims = match require_service_cwt_for(&app_state, &headers, &app_state.device_key_client_ids)
     {
@@ -100,6 +102,9 @@ pub async fn get_device_key(
     if let Err(retry_after) = app_state.device_key_lookups.admit(&claims.sub, now) {
         return rate_limited(retry_after);
     }
+    let Ok(Path(key_id)) = key_id else {
+        return refuse(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let Some(device_id) = device_id_of(&key_id) else {
         return refuse(StatusCode::BAD_REQUEST, "invalid_request");
     };
@@ -196,6 +201,11 @@ mod tests {
 
         // Another service, and a person's token: forbidden, before the path
         // is looked at.
+        // A path that does not decode is 401 too, before it is read.
+        let (st, _, body) = get_key(&state, "%FF", None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, json!({ "error": "unauthorized" }));
+
         let other = service_cwt(&state, "opentdf-platform");
         let person = auth_cwt_aged(&state, Uuid::new_v4(), 0);
         for token in [&other, &person] {
@@ -213,7 +223,7 @@ mod tests {
         let standard = standard.trim_end_matches('=');
         assert_eq!(standard.len(), 43);
         assert!(standard.contains('/') && standard.contains('+'));
-        for bad in ["not-a-key", standard, &key[..42]] {
+        for bad in ["not-a-key", standard, &key[..42], "%FF"] {
             let (st, cache, body) = get_key(&state, bad, Some(&arks)).await;
             assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}");
             assert_eq!(body, json!({ "error": "invalid_request" }));
