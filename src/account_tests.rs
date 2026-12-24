@@ -270,6 +270,7 @@ async fn deletion_needs_a_fresh_passkey_auth_token() {
         None,
         crate::cwt::cnf_from_ed25519(&[7u8; 32], b"kid"),
     )
+    .await
     .unwrap();
     let (st, body) = delete_account(&app, &registration).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
@@ -282,8 +283,9 @@ async fn deletion_needs_a_fresh_passkey_auth_token() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // An account that never existed.
-    let ghost =
-        crate::authn::mint_auth_token(&p.state, &Uuid::new_v4(), false, None, None).unwrap();
+    let ghost = crate::authn::mint_auth_token(&p.state, &Uuid::new_v4(), false, None, None)
+        .await
+        .unwrap();
     let (st, body) = delete_account(&app, &ghost).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
 
@@ -468,6 +470,7 @@ async fn oidc_refuses_a_deleted_accounts_tokens() {
         }),
         None,
     )
+    .await
     .unwrap();
     let userinfo = |token: String| {
         let (state, oidc) = (p.state.clone(), oidc.clone());

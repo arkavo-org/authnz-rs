@@ -1208,12 +1208,14 @@ mod transactions_route {
             id
         }
 
-        pub(super) fn token(&self, id: &Uuid) -> String {
-            crate::authn::mint_auth_token(&self.state, id, false, None, None).unwrap()
+        pub(super) async fn token(&self, id: &Uuid) -> String {
+            crate::authn::mint_auth_token(&self.state, id, false, None, None)
+                .await
+                .unwrap()
         }
 
         /// A token that carries the derived creator-publishing entitlement.
-        pub(super) fn publishing_token(&self, id: &Uuid) -> String {
+        pub(super) async fn publishing_token(&self, id: &Uuid) -> String {
             let user = ArkavoUserClaims {
                 account_id: id.to_string(),
                 roles: vec!["user".into()],
@@ -1221,7 +1223,9 @@ mod transactions_route {
                 derived_entitlements: vec![ENTITLEMENT_CREATOR_PUBLISH.into()],
                 patreon: None,
             };
-            crate::authn::mint_auth_token(&self.state, id, false, Some(&user), None).unwrap()
+            crate::authn::mint_auth_token(&self.state, id, false, Some(&user), None)
+                .await
+                .unwrap()
         }
 
         pub(super) fn expired_token(&self, id: &Uuid) -> String {
@@ -1304,7 +1308,9 @@ mod transactions_route {
             "originalTransactionId": t,
             "appAccountToken": id.to_string(),
         }));
-        let (status, body) = h.post(&h.token(&id), &sign_jws(&payload, &h.fx)).await;
+        let (status, body) = h
+            .post(&h.token(&id).await, &sign_jws(&payload, &h.fx))
+            .await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
@@ -1338,7 +1344,7 @@ mod transactions_route {
         let t = otid();
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": id.to_string() }));
         for _ in 0..2 {
-            let (status, body) = h.post(&h.token(&id), &jws).await;
+            let (status, body) = h.post(&h.token(&id).await, &jws).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(json_body(&body)["active"], true);
         }
@@ -1357,7 +1363,7 @@ mod transactions_route {
             "appAccountToken": id.to_string(),
             "revocationDate": revoked_ms,
         }));
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], false);
@@ -1378,7 +1384,7 @@ mod transactions_route {
         assert!(h.records(&id).await.is_empty());
 
         // The same purchase posted with a fresh token goes through.
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
@@ -1406,7 +1412,7 @@ mod transactions_route {
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": gone.to_string() }));
 
         // Its token still verifies; the account behind it does not exist.
-        let (status, _) = h.post(&h.token(&gone), &jws).await;
+        let (status, _) = h.post(&h.token(&gone).await, &jws).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(h.store.app_store_link_owner(&t).await.unwrap(), None);
         assert!(h.records(&gone).await.is_empty());
@@ -1418,7 +1424,7 @@ mod transactions_route {
         let id = h.user().await;
         let t = otid();
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": null }));
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
@@ -1434,7 +1440,7 @@ mod transactions_route {
         let t = otid();
         let jws =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": owner.to_string() }));
-        let (status, body) = h.post(&h.token(&thief), &jws).await;
+        let (status, body) = h.post(&h.token(&thief).await, &jws).await;
 
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, OTHER_ACCOUNT_BODY);
@@ -1449,7 +1455,7 @@ mod transactions_route {
         let (gone, caller) = (h.deleted_user().await, h.user().await);
         let t = otid();
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": gone.to_string() }));
-        let (status, body) = h.post(&h.token(&caller), &jws).await;
+        let (status, body) = h.post(&h.token(&caller).await, &jws).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], true);
@@ -1469,7 +1475,7 @@ mod transactions_route {
             "originalTransactionId": t,
             "appAccountToken": Uuid::new_v4().to_string(),
         }));
-        let (status, body) = h.post(&h.token(&caller), &jws).await;
+        let (status, body) = h.post(&h.token(&caller).await, &jws).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
@@ -1490,7 +1496,7 @@ mod transactions_route {
             "appAccountToken": first.to_string(),
             "environment": "Production",
         }));
-        let (status, body) = h.post(&h.token(&first), &by_first).await;
+        let (status, body) = h.post(&h.token(&first).await, &by_first).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         // The same Apple ID's Production subscription, resubscribed while
@@ -1502,7 +1508,7 @@ mod transactions_route {
             "appAccountToken": second.to_string(),
             "environment": "Production",
         }));
-        let (status, body) = h.post(&h.token(&second), &by_second).await;
+        let (status, body) = h.post(&h.token(&second).await, &by_second).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body, OTHER_SUBSCRIPTION_BODY);
         assert_eq!(h.store.app_store_link_owner(&t).await.unwrap(), Some(first));
@@ -1520,7 +1526,10 @@ mod transactions_route {
         let t = otid();
         let by_first =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": first.to_string() }));
-        assert_eq!(h.post(&h.token(&first), &by_first).await.0, StatusCode::OK);
+        assert_eq!(
+            h.post(&h.token(&first).await, &by_first).await.0,
+            StatusCode::OK
+        );
         let first_records = h.records(&first).await;
 
         let by_second = h.jws(json!({
@@ -1528,7 +1537,7 @@ mod transactions_route {
             "transactionId": "2000000123456790",
             "appAccountToken": second.to_string(),
         }));
-        let (status, body) = h.post(&h.token(&second), &by_second).await;
+        let (status, body) = h.post(&h.token(&second).await, &by_second).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], true);
         assert_eq!(
@@ -1542,7 +1551,7 @@ mod transactions_route {
 
         // The resubscription was bought for the second account, so the first
         // cannot take it back with it.
-        let (status, body) = h.post(&h.token(&first), &by_second).await;
+        let (status, body) = h.post(&h.token(&first).await, &by_second).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, OTHER_ACCOUNT_BODY);
         assert_eq!(
@@ -1563,7 +1572,10 @@ mod transactions_route {
             "appAccountToken": first.to_string(),
             "environment": "Production",
         }));
-        assert_eq!(h.post(&h.token(&first), &by_first).await.0, StatusCode::OK);
+        assert_eq!(
+            h.post(&h.token(&first).await, &by_first).await.0,
+            StatusCode::OK
+        );
         h.store
             .tombstone_account(&first, &format!("{first}.test"), None, 1_700_000_000)
             .await
@@ -1575,7 +1587,7 @@ mod transactions_route {
             "appAccountToken": second.to_string(),
             "environment": "Production",
         }));
-        let (status, body) = h.post(&h.token(&second), &by_second).await;
+        let (status, body) = h.post(&h.token(&second).await, &by_second).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             h.store.app_store_link_owner(&t).await.unwrap(),
@@ -1594,11 +1606,14 @@ mod transactions_route {
         let t = otid();
         let by_owner =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": owner.to_string() }));
-        assert_eq!(h.post(&h.token(&owner), &by_owner).await.0, StatusCode::OK);
+        assert_eq!(
+            h.post(&h.token(&owner).await, &by_owner).await.0,
+            StatusCode::OK
+        );
 
         let for_third =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": third.to_string() }));
-        let (status, body) = h.post(&h.token(&caller), &for_third).await;
+        let (status, body) = h.post(&h.token(&caller).await, &for_third).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(body, OTHER_ACCOUNT_BODY);
 
@@ -1606,7 +1621,7 @@ mod transactions_route {
             .tombstone_account(&third, &format!("{third}.test"), None, 1_700_000_000)
             .await
             .unwrap();
-        let (status, body) = h.post(&h.token(&caller), &for_third).await;
+        let (status, body) = h.post(&h.token(&caller).await, &for_third).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body, OTHER_SUBSCRIPTION_BODY);
 
@@ -1622,7 +1637,10 @@ mod transactions_route {
         let t = otid();
         let by_first =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": first.to_string() }));
-        assert_eq!(h.post(&h.token(&first), &by_first).await.0, StatusCode::OK);
+        assert_eq!(
+            h.post(&h.token(&first).await, &by_first).await.0,
+            StatusCode::OK
+        );
 
         h.store
             .tombstone_account(&first, &format!("{first}.test"), None, 1_700_000_000)
@@ -1632,7 +1650,7 @@ mod transactions_route {
 
         let by_second =
             h.jws(json!({ "originalTransactionId": t, "appAccountToken": second.to_string() }));
-        let (status, body) = h.post(&h.token(&second), &by_second).await;
+        let (status, body) = h.post(&h.token(&second).await, &by_second).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             h.store.app_store_link_owner(&t).await.unwrap(),
@@ -1651,7 +1669,9 @@ mod transactions_route {
 
         // Signed under another root.
         let other = fixture(Options::default());
-        let (status, body) = h.post(&h.token(&id), &sign_jws(&payload, &other)).await;
+        let (status, body) = h
+            .post(&h.token(&id).await, &sign_jws(&payload, &other))
+            .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
 
@@ -1663,12 +1683,12 @@ mod transactions_route {
             "expiresDate": now_ms() + 3_650 * 86_400_000,
         })));
         parts[1] = &forged_payload;
-        let (status, body) = h.post(&h.token(&id), &parts.join(".")).await;
+        let (status, body) = h.post(&h.token(&id).await, &parts.join(".")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
 
         // Not a JWS at all.
-        let (status, body) = h.post(&h.token(&id), "garbage").await;
+        let (status, body) = h.post(&h.token(&id).await, "garbage").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
 
@@ -1685,7 +1705,7 @@ mod transactions_route {
             "appAccountToken": id.to_string(),
             "productId": "com.example.other",
         }));
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
     }
@@ -1695,7 +1715,7 @@ mod transactions_route {
         let Some(h) = Harness::new() else { return };
         let id = h.user().await;
         for body in [&b"{}"[..], b"not json", b""] {
-            let (status, text) = h.post_raw(Some(&h.token(&id)), body.to_vec()).await;
+            let (status, text) = h.post_raw(Some(&h.token(&id).await), body.to_vec()).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(text, INVALID_BODY);
         }
@@ -1712,7 +1732,7 @@ mod transactions_route {
         let id = h.user().await;
         let t = otid();
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": id.to_string() }));
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, UNAVAILABLE_BODY);
@@ -1761,7 +1781,7 @@ mod transactions_route {
             },
             &h.fx,
         );
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
@@ -1795,7 +1815,7 @@ mod transactions_route {
             "signedDate": t0,
             "expiresDate": this_month_end,
         }));
-        let (status, body) = h.post(&h.token(&id), &current).await;
+        let (status, body) = h.post(&h.token(&id).await, &current).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let before = h.records(&id).await;
         assert_eq!(before.len(), 1);
@@ -1809,7 +1829,7 @@ mod transactions_route {
             "expiresDate": t0 - 1_000,
             "revocationDate": t0 + 30_000,
         }));
-        let (status, body) = h.post(&h.token(&id), &last_month).await;
+        let (status, body) = h.post(&h.token(&id).await, &last_month).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             json_body(&body),
@@ -1842,7 +1862,7 @@ mod transactions_route {
             "signedDate": t0 + 60_000,
             "expiresDate": last_month_end,
         }));
-        let (status, body) = h.post(&h.token(&id), &last_month).await;
+        let (status, body) = h.post(&h.token(&id).await, &last_month).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["expires_at"], secs(last_month_end));
 
@@ -1853,7 +1873,7 @@ mod transactions_route {
             "signedDate": t0,
             "expiresDate": this_month_end,
         }));
-        let (status, body) = h.post(&h.token(&id), &renewal).await;
+        let (status, body) = h.post(&h.token(&id).await, &renewal).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             json_body(&body),
@@ -1885,7 +1905,7 @@ mod transactions_route {
             "environment": "Production",
             "signedDate": signed,
         }));
-        let (status, body) = h.post(&h.token(&id), &production).await;
+        let (status, body) = h.post(&h.token(&id).await, &production).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let before = h.records(&id).await;
         assert_eq!(before.len(), 1);
@@ -1898,7 +1918,7 @@ mod transactions_route {
             "signedDate": signed + 30_000,
             "revocationDate": signed + 10_000,
         }));
-        let (status, body) = h.post(&h.token(&id), &sandbox).await;
+        let (status, body) = h.post(&h.token(&id).await, &sandbox).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
         assert_eq!(h.records(&id).await, before);
@@ -1911,11 +1931,11 @@ mod transactions_route {
         let jws =
             h.jws(json!({ "originalTransactionId": otid(), "appAccountToken": id.to_string() }));
 
-        let (status, body) = h.post(&h.publishing_token(&id), &jws).await;
+        let (status, body) = h.post(&h.publishing_token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["token_can_publish"], true);
 
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["token_can_publish"], false);
     }
@@ -1957,7 +1977,7 @@ mod transactions_route {
             },
             &h.fx,
         );
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         let answer = json_body(&body);
@@ -1982,7 +2002,7 @@ mod transactions_route {
         let id = h.user().await;
         let t = otid();
         let jws = h.jws(json!({ "originalTransactionId": t, "appAccountToken": id.to_string() }));
-        let token = h.token(&id);
+        let token = h.token(&id).await;
 
         let blind = Arc::new(
             h.store
@@ -2249,7 +2269,7 @@ mod notifications_route {
         // Creator re-posts the current transaction, signed before the refund
         // was sent.
         let repost = h.jws(period(&t, "t2", &id, t0 + 20_000, this_month_end));
-        let (status, body) = h.post(&h.token(&id), &repost).await;
+        let (status, body) = h.post(&h.token(&id).await, &repost).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], true);
         assert_eq!(only_record(&h, &id).await.last_signed_at, secs(t0 + 20_000));
@@ -3493,7 +3513,7 @@ mod several_apps_routes {
         let id = h.user().await;
         let t = otid();
         let jws = sign_jws(&pass_purchase(&t, &id, PASS), &h.fx);
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let body = json_body(&body);
         assert_eq!(body["active"], true);
@@ -3512,7 +3532,7 @@ mod several_apps_routes {
         // is not a purchase of anything.
         let other = otid();
         let jws = sign_jws(&pass_purchase(&other, &id, PRODUCT), &h.fx);
-        let (status, body) = h.post(&h.token(&id), &jws).await;
+        let (status, body) = h.post(&h.token(&id).await, &jws).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, INVALID_BODY);
         assert_eq!(h.store.app_store_link_owner(&other).await.unwrap(), None);
@@ -3868,7 +3888,7 @@ mod creator_access_routes {
         let (status, body) = send(
             h,
             Request::get("/creator-access/purchases")
-                .header("X-Auth-Token", h.token(buyer))
+                .header("X-Auth-Token", h.token(buyer).await)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3959,7 +3979,7 @@ mod creator_access_routes {
         let tx = subscription(&buyer, &creator);
         let ends = tx["expiresDate"].as_i64().unwrap() / 1000;
 
-        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        let (status, body) = h.post(&h.token(&buyer).await, &sign_jws(&tx, &h.fx)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             json_body(&body),
@@ -4110,7 +4130,7 @@ mod creator_access_routes {
         let Some(h) = harness() else { return };
         let (buyer, creator) = (h.user().await, h.user().await);
         let tx = subscription(&buyer, &creator);
-        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        let (status, body) = h.post(&h.token(&buyer).await, &sign_jws(&tx, &h.fx)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let will_renew = |listed: Value| listed["purchases"][0]["will_renew"].clone();
         assert_eq!(will_renew(own(&h, &buyer).await), Value::Null);
@@ -4137,7 +4157,9 @@ mod creator_access_routes {
         // The app posts the transaction again, with no renewal info.
         let mut again = tx.clone();
         again["signedDate"] = json!(now_ms() - 20_000);
-        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&again, &h.fx)).await;
+        let (status, body) = h
+            .post(&h.token(&buyer).await, &sign_jws(&again, &h.fx))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(will_renew(own(&h, &buyer).await), json!(false));
 
@@ -4169,7 +4191,7 @@ mod creator_access_routes {
         let (buyer, creator) = (h.user().await, h.user().await);
         let mut tx = subscription(&buyer, &creator);
         tx["signedDate"] = json!(now_ms() - 10_000);
-        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        let (status, body) = h.post(&h.token(&buyer).await, &sign_jws(&tx, &h.fx)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let mut older = tx.clone();
@@ -4205,12 +4227,14 @@ mod creator_access_routes {
         old["purchaseDate"] = json!(now_ms() - 60 * DAY_MS);
         old["expiresDate"] = json!(now_ms() - 30 * DAY_MS);
         old["signedDate"] = json!(now_ms() - 30 * DAY_MS);
-        let (status, body) = h.post(&h.token(&first), &sign_jws(&old, &h.fx)).await;
+        let (status, body) = h.post(&h.token(&first).await, &sign_jws(&old, &h.fx)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], false);
 
         // The second account can't claim the first one's period.
-        let (status, body) = h.post(&h.token(&second), &sign_jws(&old, &h.fx)).await;
+        let (status, body) = h
+            .post(&h.token(&second).await, &sign_jws(&old, &h.fx))
+            .await;
         assert_eq!(
             (status, body.as_str()),
             (StatusCode::FORBIDDEN, OTHER_ACCOUNT_BODY)
@@ -4223,7 +4247,9 @@ mod creator_access_routes {
         again["purchaseDate"] = json!(now_ms() - DAY_MS);
         again["expiresDate"] = json!(now_ms() + 29 * DAY_MS);
         again["signedDate"] = json!(now_ms() - 60_000);
-        let (status, body) = h.post(&h.token(&second), &sign_jws(&again, &h.fx)).await;
+        let (status, body) = h
+            .post(&h.token(&second).await, &sign_jws(&again, &h.fx))
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(json_body(&body)["active"], true);
         assert!(expires_at(&h, &second, &creator).await.is_some());
@@ -4236,7 +4262,7 @@ mod creator_access_routes {
         let (buyer, creator) = (h.user().await, h.user().await);
         let mut tx = subscription(&buyer, &creator);
         tx["productId"] = json!(format!("{PREFIX}{}", creator.to_string().to_uppercase()));
-        let (status, body) = h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        let (status, body) = h.post(&h.token(&buyer).await, &sign_jws(&tx, &h.fx)).await;
         assert_eq!(
             (status, body.as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, INVALID_BODY)
@@ -4251,7 +4277,7 @@ mod creator_access_routes {
         let (buyer, creator) = (h.user().await, h.user().await);
         let (status, body) = h
             .post(
-                &h.token(&buyer),
+                &h.token(&buyer).await,
                 &sign_jws(&subscription(&buyer, &creator), &h.fx),
             )
             .await;
@@ -4262,7 +4288,7 @@ mod creator_access_routes {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            lookup(&h, Some(&h.token(&buyer)), &buyer, &creator).await,
+            lookup(&h, Some(&h.token(&buyer).await), &buyer, &creator).await,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
@@ -4299,7 +4325,7 @@ mod creator_access_routes {
         let Some(h) = harness() else { return };
         let (buyer, creator) = (h.user().await, h.user().await);
         let tx = subscription(&buyer, &creator);
-        h.post(&h.token(&buyer), &sign_jws(&tx, &h.fx)).await;
+        h.post(&h.token(&buyer).await, &sign_jws(&tx, &h.fx)).await;
         assert!(expires_at(&h, &buyer, &creator).await.is_some());
 
         h.store
@@ -4313,7 +4339,7 @@ mod creator_access_routes {
 
         let (buyer2, creator2) = (h.user().await, h.user().await);
         h.post(
-            &h.token(&buyer2),
+            &h.token(&buyer2).await,
             &sign_jws(&subscription(&buyer2, &creator2), &h.fx),
         )
         .await;

@@ -301,6 +301,7 @@ async fn facts_endpoint_answers_only_entity_service_clients() {
         None,
         Some(&facts_id),
     )
+    .await
     .unwrap();
     let claims = claims_of(&state, &token);
     assert_eq!(
@@ -312,7 +313,9 @@ async fn facts_endpoint_answers_only_entity_service_clients() {
     assert!(!raw_cwt.windows(13).any(|w| w == b"self_declared"));
 
     // OIDC access token never carries arkavo_facts_id.
-    let oidc = crate::oidc::mint_access_token(&state, &uid.to_string(), "rp", None, None).unwrap();
+    let oidc = crate::oidc::mint_access_token(&state, &uid.to_string(), "rp", None, None)
+        .await
+        .unwrap();
     let oidc_claims = crate::cwt::verify(
         &crate::cwt::decode_from_header(&oidc).unwrap(),
         &state.cwt_keys,
@@ -331,7 +334,9 @@ async fn facts_endpoint_answers_only_entity_service_clients() {
     let key = AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo");
     let binding = key.binding(uid, 1);
     let now = Utc::now().timestamp();
-    let device = crate::device_check::mint_assertion_token(&state, &binding, None, now).unwrap();
+    let device = crate::device_check::mint_assertion_token(&state, &binding, None, now)
+        .await
+        .unwrap();
     let device_claims = claims_for(&state, &device, "arkavo:devicecheck");
     assert_eq!(device_claims.custom.arkavo_facts_id, None);
     assert_eq!(device_claims.custom.arkavo_age_shared, None);
@@ -391,7 +396,9 @@ async fn age_range_endpoints_fail_closed_and_reject_malformed_requests() {
     let mut state = crate::test_helpers::build_test_app_state().await;
     let uid = Uuid::new_v4();
     let sid = Uuid::new_v4();
-    let cwt = crate::authn::mint_auth_token(&state, &uid, false, None, None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&state, &uid, false, None, None)
+        .await
+        .unwrap();
 
     // Without facts_sealer configured -> 503 on both routes (never falls back
     // to plaintext); the challenge fails before the client spends an
@@ -499,7 +506,9 @@ async fn age_range_is_refused_when_no_app_is_configured() {
     state.facts_sealer = Arc::new(Some(TestFactsKas::generate().sealer));
     assert!(state.app_attest_app_id.is_empty());
     let app = router(state.clone());
-    let cwt = crate::authn::mint_auth_token(&state, &Uuid::new_v4(), false, None, None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&state, &Uuid::new_v4(), false, None, None)
+        .await
+        .unwrap();
 
     let (st, body) = send_json(
         &app,

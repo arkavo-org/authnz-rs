@@ -1224,7 +1224,7 @@ pub(crate) async fn mint_from_current(
         entitlements: effective,
         ..current
     };
-    let (token, expires_at) = mint_agent_cwt(app_state, &delegation)?;
+    let (token, expires_at) = mint_agent_cwt(app_state, &delegation).await?;
     Ok(Minted {
         response: TokenResponse {
             token,
@@ -1415,13 +1415,16 @@ pub(crate) fn db_err(e: DynamoDBError) -> AgentError {
     AgentError::DatabaseError(Box::new(e))
 }
 
-fn mint_agent_cwt(
+async fn mint_agent_cwt(
     app_state: &AppState,
     delegation: &AgentDelegation,
 ) -> Result<(String, i64), AgentError> {
     let claims = agent_cwt_claims(&app_state.issuer, &app_state.agent_tokens, delegation)?;
     let expires_at = claims.exp;
-    let bytes = cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+    let bytes = app_state
+        .token_signers
+        .mint_cwt(&claims)
+        .await
         .map_err(|e| AgentError::TokenGenerationError(e.to_string()))?;
     Ok((cwt::encode_for_header(&bytes), expires_at))
 }
@@ -2251,6 +2254,7 @@ mod tests {
             patreon: None,
         };
         let token = crate::authn::mint_auth_token(&app_state, &user_id, false, Some(&user), None)
+            .await
             .expect("mint");
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", token.parse().unwrap());
@@ -2268,6 +2272,7 @@ mod tests {
         };
         let token =
             crate::authn::mint_auth_token(&app_state, &user_id, false, Some(&moderator), None)
+                .await
                 .expect("mint");
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", token.parse().unwrap());
@@ -2297,6 +2302,7 @@ mod tests {
         };
         let token =
             crate::authn::mint_registration_token(&app_state, &user_id, Some(&user), None, cnf)
+                .await
                 .expect("mint");
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", token.parse().unwrap());

@@ -193,7 +193,9 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
 
     // Passkey auth CWT.
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&auth), "auth CWT must carry it");
 
@@ -210,6 +212,7 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
             }),
             None,
         )
+        .await
         .unwrap(),
     );
     assert!(has_publish(&access), "access token must carry it");
@@ -235,7 +238,9 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
         updated_at: now,
     };
     let dc = decode(
-        &crate::device_check::mint_assertion_token(&f.state, &binding, Some(&user), now).unwrap(),
+        &crate::device_check::mint_assertion_token(&f.state, &binding, Some(&user), now)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&dc), "DeviceCheck CWT must carry it");
 
@@ -243,6 +248,7 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
     let cnf = crate::cwt::cnf_from_ed25519(&[5u8; 32], b"kid");
     let reg = decode(
         &crate::authn::mint_registration_token(&f.state, &f.user_id, Some(&user), None, cnf)
+            .await
             .unwrap(),
     );
     assert!(!has_publish(&reg), "registration token must not carry it");
@@ -267,7 +273,9 @@ async fn suspension_withholds_publish_until_lifted() {
     // Membership is still reported; only the derived entitlement is withheld.
     assert!(user.patreon.is_some());
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(!has_publish(&auth));
 
@@ -300,7 +308,9 @@ async fn the_publisher_campaign_owner_publishes_unless_suspended() {
         vec![ENTITLEMENT_CREATOR_PUBLISH.to_string()]
     );
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&auth), "auth CWT must carry it");
 
@@ -425,7 +435,9 @@ mod app_store_source {
                 .contains(&ENTITLEMENT_CREATOR_PUBLISH.to_string())
         );
         let auth = decode(
-            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+                .await
+                .unwrap(),
         );
         assert!(has_publish(&auth));
     }
@@ -757,7 +769,9 @@ async fn suspension_endpoint_auth_set_lift_and_audit_fields() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let user_cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None).unwrap();
+    let user_cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None)
+        .await
+        .unwrap();
     let (s, _) = send(
         &app,
         req("PUT", f.user_id, Some(&user_cwt), Some(body.clone())),
@@ -874,8 +888,9 @@ async fn publish_is_never_delegable_to_an_agent() {
     };
     // The owner's auth CWT does carry it...
     let user = f.claims().await;
-    let cwt =
-        crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+        .await
+        .unwrap();
     assert!(has_publish(&decode(&cwt)));
     // ...but authorize delegates from the stored list, which never holds it.
     let app = crate::agent_plane_tests::router(f.state.clone());
@@ -973,7 +988,9 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
     );
 
     // And it cannot be delegated.
-    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None)
+        .await
+        .unwrap();
     let app = crate::agent_plane_tests::router(f.state.clone());
     for fqn in [publish, official] {
         let a = fresh_agent();
@@ -1010,7 +1027,9 @@ async fn entities_person_is_the_fresh_mint_view() {
     };
     let user = f.claims().await;
     let token = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
 
     let app = Router::new()
@@ -1274,7 +1293,9 @@ mod online_play_source {
 
         // The 1 h passkey auth CWT carries it.
         let auth = decode(
-            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+                .await
+                .unwrap(),
         );
         assert!(has_pass(&auth));
         assert!(auth.exp - auth.iat <= 3600);
@@ -1283,6 +1304,7 @@ mod online_play_source {
         let cnf = crate::cwt::cnf_from_ed25519(&[5u8; 32], b"kid");
         let reg = decode(
             &crate::authn::mint_registration_token(&f.state, &f.user_id, Some(&user), None, cnf)
+                .await
                 .unwrap(),
         );
         assert!(!has_pass(&reg));

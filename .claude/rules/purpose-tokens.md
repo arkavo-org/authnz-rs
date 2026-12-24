@@ -34,6 +34,11 @@ paths:
 - **Every mint takes `&impl signer::CoseSigner`** (`signer.rs`), which names
   the header's `alg` and signs the `Sig_structure`: today's `p256`
   `SigningKey` (ES256) or `MlDsa87Key` (ML-DSA-87, COSE -50, AKP, RFC 9964;
-  pure, empty context). Production signs ES256 only; `MlDsa87Key` serves
-  `examples/mldsa87_vectors.rs` until the KMS signer (#208). A new mint takes
-  the trait too, never `SigningKey`.
+  pure, empty context), or its async form `AsyncCoseSigner` (`mint_with`),
+  which the KMS key (`kms_signer.rs`, #208) implements. A new mint takes a
+  signer trait, never `SigningKey`.
+- **A handler signs through `AppState::token_signers`** (`token_signer.rs`),
+  never `cwt_signing_key` directly: `mint_cwt`, `mint_purpose` (with the
+  account the token is for) or `mint_attestation`. It picks the KMS key for
+  the `MLDSA_CANARY_*` accounts and clients and the PEM key for everyone
+  else. A KMS failure fails only that mint, never falls back to ES256.

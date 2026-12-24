@@ -429,6 +429,10 @@ pub struct AppState {
     pub encoding_key: Arc<EncodingKey>,
     pub decoding_key: Arc<DecodingKey>,
     pub cwt_signing_key: Arc<p256::ecdsa::SigningKey>,
+    /// What signs each token (#208): the ES256 key above, or for the
+    /// ML-DSA-87 canary the KMS key (`authnz_rs::token_signer`). Every mint
+    /// goes through it.
+    pub token_signers: Arc<authnz_rs::token_signer::TokenSigners>,
     /// Every key inbound CWTs are verified against, by `kid`: the current
     /// signing key first, then the `VERIFY_ONLY_KEY_PATHS` keys (#107).
     /// `cose-keys` and `jwks.json` publish this set.
@@ -635,13 +639,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = load_config()?;
 
     // Load and validate EC keys
-    let (signing_key, encoding_key, decoding_key, cwt_signing_key, cwt_keys, cwt_kid) =
+    let (signing_key, encoding_key, decoding_key, cwt_signing_key, mut cwt_keys, cwt_kid) =
         load_ec_keys(
             &settings.sign_key_path,
             &settings.encoding_key_path,
             &settings.decoding_key_path,
             env::var("VERIFY_ONLY_KEY_PATHS").ok().as_deref(),
         )?;
+    let cwt_signing_key = Arc::new(cwt_signing_key);
+    let (token_signers, signer_config) =
+        token_signers(&cwt_signing_key, &cwt_kid, &mut cwt_keys).await?;
 
     // Load and cache the apple-app-site-association.json file
     let apple_app_site_association = load_apple_app_site_association().await?;
@@ -887,7 +894,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         signing_key: Arc::new(signing_key),
         encoding_key: Arc::new(encoding_key),
         decoding_key: Arc::new(decoding_key),
-        cwt_signing_key: Arc::new(cwt_signing_key),
+        cwt_signing_key,
+        token_signers: Arc::new(token_signers),
         cwt_keys: Arc::new(cwt_keys),
         cwt_kid: Arc::new(cwt_kid),
         issuer: Arc::new(issuer),
@@ -938,6 +946,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("Failed to load OIDC configuration: {}", e))?,
     );
     let client_ids = oidc_config.clients.keys().map(String::as_str);
+    // A canary client that is no registered client is a typo: no token of it
+    // would ever be signed.
+    if let Some(unknown) = signer_config
+        .canary_clients
+        .iter()
+        .find(|c| !oidc_config.clients.contains_key(c.as_str()))
+    {
+        return Err(format!(
+            "{}: {} is no registered OIDC client",
+            authnz_rs::token_signer::ENV_CANARY_CLIENT_IDS,
+            unknown.escape_default()
+        )
+        .into());
+    }
     app_state
         .game
         .refuse_client_ids(client_ids.clone())
@@ -1738,6 +1760,9 @@ fn load_ec_keys(
 /// comma-separated SPKI PEM path in `VERIFY_ONLY_KEY_PATHS`. An unreadable or
 /// unparsable file, the current key again, or a duplicate fails startup:
 /// a key silently missing from the set would refuse every token it signed.
+///
+/// [`token_signers`] adds the ML-DSA-87 KMS key to this set when one is
+/// configured.
 fn load_key_set(
     current: p256::ecdsa::VerifyingKey,
     current_kid: Vec<u8>,
@@ -1762,6 +1787,87 @@ fn load_key_set(
             .map_err(|e| format!("VERIFY_ONLY_KEY_PATHS: {path}: {e}"))?;
     }
     Ok(set)
+}
+
+/// The token signers (#208) from `TOKEN_SIGNER`, `TOKEN_SIGNER_KMS_KEY_ARN`
+/// and the canary lists. With a KMS key, its public half joins `cwt_keys` as
+/// verify-only (Phase 1) and a self-test signature is made. Neither a key that
+/// cannot be read nor a failed self-test stops startup in `pem` mode: the
+/// first publishes nothing and turns the canary off, the second leaves the
+/// key published and fails only the canary's mints. Both log an error.
+async fn token_signers(
+    es256: &Arc<p256::ecdsa::SigningKey>,
+    kid: &[u8],
+    cwt_keys: &mut keys::KeySet,
+) -> Result<
+    (
+        authnz_rs::token_signer::TokenSigners,
+        authnz_rs::token_signer::SignerConfig,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use authnz_rs::token_signer::{Mode, SignerConfig, TokenSigners};
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let config = SignerConfig::parse(|k| env::var(k).ok())
+        .map_err(|e| format!("Token signer config: {e}"))?;
+    if config.mode == Mode::Kms {
+        return Err(
+            "TOKEN_SIGNER=kms: this build signs with the PEM key only (the switch \
+                    also needs ML-DSA-87 id_tokens, not built yet)"
+                .into(),
+        );
+    }
+    let Some(arn) = &config.kms_key_arn else {
+        log::info!("Token signer: pem, no ML-DSA-87 key");
+        return Ok((TokenSigners::es256(es256.clone(), kid.to_vec()), config));
+    };
+    let client = aws_sdk_kms::Client::new(&db::aws_config().await);
+    let kms = match authnz_rs::kms_signer::MlDsa87KmsSigner::connect(client, arn).await {
+        Ok(signer) => {
+            let key = keys::VerifyKey::ml_dsa_87(signer.public_key().to_vec())?;
+            cwt_keys
+                .add_verify_only_key(key, signer.kid().to_vec())
+                .map_err(|e| format!("{}: {e}", authnz_rs::token_signer::ENV_KMS_KEY_ARN))?;
+            log::info!(
+                "Token signer: pem; ML-DSA-87 KMS key kid={} published verify-only",
+                b64.encode(signer.kid())
+            );
+            match signer.self_test().await {
+                Ok(took) => log::info!("ML-DSA-87 KMS self-test passed in {} ms", took.as_millis()),
+                Err(e) => log::error!(
+                    "ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail"
+                ),
+            }
+            Some(Arc::new(signer))
+        }
+        Err(e) => {
+            log::error!(
+                "ML-DSA-87 KMS key unavailable ({e}): no ML-DSA-87 key published, canary off"
+            );
+            None
+        }
+    };
+    if config.has_canary() {
+        log::info!(
+            "ML-DSA-87 canary: {} accounts, {} clients{}",
+            config.canary_accounts.len(),
+            config.canary_clients.len(),
+            if kms.is_some() {
+                ""
+            } else {
+                " (off: no KMS key)"
+            }
+        );
+    }
+    let signers = TokenSigners::with_canary(
+        es256.clone(),
+        kid.to_vec(),
+        kms,
+        config.canary_accounts.clone(),
+        config.canary_clients.clone(),
+    );
+    Ok((signers, config))
 }
 
 fn load_single_ec_key(key_path: &str) -> Result<SigningKey<NistP256>, Box<dyn std::error::Error>> {
@@ -2824,6 +2930,10 @@ pub(crate) mod test_helpers {
             signing_key: Arc::new(signing_key),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(decoding_key),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),

@@ -21,3 +21,4 @@ pub mod purpose_token;
 pub mod kms_signer;
 pub mod signer;
 pub mod slh_dsa_key;
+pub mod token_signer;

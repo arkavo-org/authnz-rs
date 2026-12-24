@@ -160,23 +160,22 @@ pub(crate) async fn live_account(
     }
 }
 
-/// Sign `claims`: the token's text.
-pub(crate) fn sign(
+/// Sign `claims` for `user_id`'s account: the token's text.
+pub(crate) async fn sign(
     app_state: &AppState,
     profile: &Profile,
     claims: &Claims,
+    user_id: &Uuid,
 ) -> Result<String, Response> {
-    purpose_token::mint(
-        profile,
-        claims,
-        &app_state.cwt_signing_key,
-        &app_state.cwt_kid,
-    )
-    .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
-    .map_err(|e| {
-        error!("{}: signing failed: {e}", profile.name);
-        refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER)
-    })
+    app_state
+        .token_signers
+        .mint_purpose(profile, claims, user_id)
+        .await
+        .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
+        .map_err(|e| {
+            error!("{}: signing failed: {e}", profile.name);
+            refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER)
+        })
 }
 
 /// The one audit line of an answered request: the account and `detail`, never

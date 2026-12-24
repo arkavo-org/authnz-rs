@@ -304,7 +304,9 @@ async fn a_bad_token_request_is_refused_before_any_read() {
         exp: Utc::now().timestamp() + activity_token::LIFETIME_SECONDS,
         cti: [1; 16],
     };
-    let purpose = mint::sign(&state, &activity_token::PROFILE, &purpose.claims()).unwrap();
+    let purpose = mint::sign(&state, &activity_token::PROFILE, &purpose.claims(), &person)
+        .await
+        .unwrap();
     let service = service_cwt(&state, KAS);
     for token in [None, Some(service.as_str()), Some(purpose.as_str())] {
         let (status, answer) = mint_tokens(&state, &patreon, token, good.clone()).await;

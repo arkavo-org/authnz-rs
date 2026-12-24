@@ -479,7 +479,10 @@ pub(crate) async fn mint_and_rotate(
                 .with_arkavo_facts_id(&id)
                 .with_arkavo_age_shared(session.age_range_tdf.is_some());
         }
-        let token = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+        let token = app_state
+            .token_signers
+            .mint_cwt(&claims)
+            .await
             .map_err(|e| {
                 error!("Session {} renewal mint failed: {e}", session.session_id);
                 SessionError::Internal

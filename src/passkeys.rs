@@ -176,12 +176,14 @@ pub async fn issue_credential_attestation(
     if attestation.handle.is_none() {
         warn!("passkey_attestation without a handle: user_id={user_id}");
     }
-    let bytes =
-        credential_attestation::mint(&attestation, &app_state.cwt_signing_key, &app_state.cwt_kid)
-            .map_err(|e| {
-                error!("Signing a passkey credential attestation failed: {e}");
-                PasskeyError::Internal
-            })?;
+    let bytes = app_state
+        .token_signers
+        .mint_attestation(&attestation, &user_id)
+        .await
+        .map_err(|e| {
+            error!("Signing a passkey credential attestation failed: {e}");
+            PasskeyError::Internal
+        })?;
     info!("audit passkey_attestation outcome=issued user_id={user_id}");
     Ok((
         [(header::CACHE_CONTROL, "no-store")],

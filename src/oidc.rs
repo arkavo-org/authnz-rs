@@ -1633,7 +1633,9 @@ async fn handle_authorization_code_grant(
             // Deferred from JWT->CWT migration; access token is currently
             // unbound for WebAuthn flow, same security posture as today's JWT.
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
@@ -1823,7 +1825,9 @@ async fn handle_client_credentials_grant(
             &client.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
@@ -2121,7 +2125,9 @@ async fn handle_refresh_token_grant(
             &record.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
@@ -3012,7 +3018,7 @@ impl AccessTokenExtras {
 ///
 /// Returns a base64url-encoded CWT suitable for use as a Bearer token in the
 /// `access_token` field of an OAuth2 token response.
-pub fn mint_access_token(
+pub async fn mint_access_token(
     app_state: &AppState,
     sub: &str,
     audience: &str,
@@ -3049,7 +3055,7 @@ pub fn mint_access_token(
     if let Some(c) = cnf {
         claims = claims.with_cnf(c);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -3136,6 +3142,7 @@ pub(crate) mod tests {
             Some(&claims),
             Some(cnf.clone()),
         )
+        .await
         .unwrap();
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
 
@@ -3172,6 +3179,7 @@ pub(crate) mod tests {
         assert_eq!(owned_tier_values, 80);
         let token =
             crate::authn::mint_auth_token(&app_state, &uid, false, Some(&claims), Some(cnf))
+                .await
                 .unwrap();
         assert!(token.len() < 60 * 1024, "{} bytes", token.len());
 
@@ -3204,6 +3212,7 @@ pub(crate) mod tests {
             Some(true),
             budget_cnf,
         )
+        .await
         .unwrap();
         // About 34 KiB of the 64 KiB header list. A size for this fixture, not
         // a bound: it holds one tier per membership, as a patron normally
@@ -3882,6 +3891,10 @@ pub(crate) mod tests {
             signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -4329,6 +4342,10 @@ pub(crate) mod tests {
             signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -5387,6 +5404,7 @@ pub(crate) mod tests {
             Some(extras),
             None,
         )
+        .await
         .expect("mint");
 
         // CWT bytes start as base64url-encoded CBOR-tag-61(COSE_Sign1).
@@ -5413,6 +5431,7 @@ pub(crate) mod tests {
 
         let token =
             crate::oidc::mint_access_token(&app_state, "arkavo:test", "opentdf", None, None)
+                .await
                 .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5434,6 +5453,7 @@ pub(crate) mod tests {
             None,
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5466,6 +5486,7 @@ pub(crate) mod tests {
             Some(crate::oidc::AccessTokenExtras::default().with_idp("apple")),
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5531,6 +5552,7 @@ pub(crate) mod tests {
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
         let token = crate::authn::mint_auth_token(&app_state, &user_id, false, None, None)
+            .await
             .expect("mint cwt");
 
         let oidc = OidcConfig {
@@ -5606,6 +5628,7 @@ pub(crate) mod tests {
             }),
             None,
         )
+        .await
         .unwrap();
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let sign1 = coset::CoseSign1::from_slice(crate::cwt::strip_cwt_tag(&raw).unwrap()).unwrap();
@@ -5697,6 +5720,7 @@ pub(crate) mod tests {
             let name = format!("rs-{}", &Uuid::new_v4().simple().to_string()[..12]);
             let user = store.create_user(&name, "did:key:z6Mkrs").await.unwrap();
             let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+                .await
                 .unwrap();
             let mut headers = HeaderMap::new();
             headers.insert("X-Auth-Token", auth.parse().unwrap());
@@ -5749,8 +5773,9 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         let mut unlisted = public_client_query();
         unlisted.scope = Some("openid agents:delegate".into());
         unlisted.idp = None;
@@ -5820,6 +5845,7 @@ pub(crate) mod tests {
         let cnf = crate::cwt::cnf_from_ed25519(&[7u8; 32], b"kid");
         let registration =
             crate::authn::mint_registration_token(&app_state, &user.user_id, None, None, cnf)
+                .await
                 .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", registration.parse().unwrap());
@@ -5834,8 +5860,9 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // The 1-hour auth CWT from POST /authenticate is.
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", auth.parse().unwrap());
         let resp = call_authorize(&app_state, headers, edge_delegate_query(), &codes).await;
