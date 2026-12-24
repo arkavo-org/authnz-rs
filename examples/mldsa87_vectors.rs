@@ -847,6 +847,17 @@ fn main() {
                 "public_key": b64(mldsa.public_key()),
                 "kid": b64(&kid),
             },
+            // The passkey every token's `cnf` and the attestation name, so a
+            // reader can sign a bundle's assertion around the attestation.
+            // Generated each run, like every key here: never commit it.
+            "passkey": {
+                "d": b64(&passkey.to_bytes()),
+                "x": b64(&pk_x),
+                "y": b64(&pk_y),
+                "credential_id": b64(&credential_id),
+                "account": ACCOUNT,
+                "rp_id": rp_id,
+            },
             "es256_withdrawn": {
                 "x": b64(&es_x),
                 "y": b64(&es_y),
