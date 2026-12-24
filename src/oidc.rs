@@ -4303,6 +4303,158 @@ pub(crate) mod tests {
         assert_eq!(roles_of(&refresh().await), vec!["user"]);
     }
 
+    /// A token the ML-DSA-87 canary key cannot sign (#208) is 503
+    /// `temporarily_unavailable` with `Retry-After` at every grant, and
+    /// spends nothing: the same code and refresh token work once it signs.
+    #[tokio::test]
+    async fn a_signer_failure_at_the_token_endpoint_is_503_and_spends_nothing() {
+        use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let uid = store
+            .create_user(
+                &format!("cn-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkcanarytokenendpoint",
+            )
+            .await
+            .unwrap()
+            .user_id;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "test-client".to_string(),
+            OidcClient {
+                client_id: "test-client".to_string(),
+                client_secret: Some("test-secret".to_string()),
+                redirect_uris: vec!["https://rp.example/cb".to_string()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let (down, _) = with_canary(state.clone(), &[uid], &["test-client"], Canary::Down);
+        let (up, kid) = with_canary(state, &[uid], &["test-client"], Canary::Up);
+        let form = |grant: &str, code: Option<String>, refresh: Option<String>| TokenForm {
+            grant_type: grant.to_string(),
+            code,
+            redirect_uri: Some("https://rp.example/cb".to_string()),
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: refresh,
+            scope: None,
+            resource: None,
+        };
+        let unavailable = |resp: Response, what: &str| {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            assert_eq!(
+                resp.headers()[http::header::RETRY_AFTER],
+                crate::edge::SIGNER_RETRY_AFTER_SECONDS.to_string(),
+                "{what}"
+            );
+            resp
+        };
+        let granted = |resp: Response, what: &'static str| {
+            let kid = kid.clone();
+            async move {
+                assert_eq!(resp.status(), StatusCode::OK, "{what}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    alg_and_kid(json["access_token"].as_str().unwrap()),
+                    (ML_DSA_87, kid),
+                    "{what}"
+                );
+            }
+        };
+        let error_of = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"].clone()
+        };
+
+        // The code exchange: the code goes back, and redeems once it signs.
+        let code_store = AuthorizationCodeStore::new(test_redis());
+        let refresh_store = RefreshTokenStore::new(test_redis());
+        let code = format!("code-{}", Uuid::new_v4().simple());
+        code_store
+            .insert(
+                code.clone(),
+                AuthorizationCodeRecord {
+                    client_id: "test-client".to_string(),
+                    redirect_uri: "https://rp.example/cb".to_string(),
+                    scope: "openid".to_string(),
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    user: AuthenticatedUser::webauthn(uid, vec![]),
+                    expires_at: Utc::now().timestamp() + 300,
+                },
+            )
+            .await
+            .unwrap();
+        let exchange = |state: AppState| {
+            handle_authorization_code_grant(
+                state,
+                oidc.clone(),
+                code_store.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("authorization_code", Some(code.clone()), None),
+            )
+        };
+        let resp = unavailable(exchange(down.clone()).await, "code exchange");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(exchange(up.clone()).await, "code exchange").await;
+
+        // The refresh: the token is kept.
+        let now = Utc::now().timestamp();
+        let token = format!("rt-{}", Uuid::new_v4().simple());
+        let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+            "subject": format!("arkavo:{uid}"),
+            "arkavo_account_id": uid.to_string(),
+            "client_id": "test-client",
+            "scopes": "openid offline_access",
+            "idp": "webauthn",
+            "expires_at": now + 3600,
+            "created_at": now,
+            "session_created_at": now,
+            "auth_time": now,
+        }))
+        .unwrap();
+        refresh_store.insert(&token, record).await.unwrap();
+        let refresh = |state: AppState| {
+            handle_refresh_token_grant(
+                state,
+                oidc.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("refresh_token", None, Some(token.clone())),
+            )
+        };
+        let resp = unavailable(refresh(down.clone()).await, "refresh");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(refresh(up.clone()).await, "refresh").await;
+
+        // A service token for a canary client.
+        let service = |state: AppState| {
+            handle_client_credentials_grant(
+                state,
+                oidc.clone(),
+                HeaderMap::new(),
+                form("client_credentials", None, None),
+            )
+        };
+        let resp = unavailable(service(down).await, "client_credentials");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(service(up).await, "client_credentials").await;
+    }
+
     #[tokio::test]
     async fn test_refresh_token_grant() {
         use p256::pkcs8::EncodePrivateKey;

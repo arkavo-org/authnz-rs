@@ -282,3 +282,71 @@ async fn a_canary_s_owner_kas_token_fits_arks_with_the_longest_handle() {
         token.len()
     );
 }
+
+#[tokio::test]
+async fn while_the_kms_key_is_unread_its_tokens_get_503_at_the_edge() {
+    use authnz_rs::token_signer::{CanaryKey, LocalCanaryKey};
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use tower::ServiceExt;
+    let state = build_test_app_state().await;
+    let mut keys = (*state.cwt_keys).clone();
+    let late = keys.expect_late_key();
+    let keys = std::sync::Arc::new(keys);
+    let app = Router::new()
+        // The route's own answer for a token it can't check.
+        .route("/", get(|| async { StatusCode::UNAUTHORIZED }))
+        .layer(axum::middleware::from_fn_with_state(
+            keys.clone(),
+            crate::edge::late_key_tokens,
+        ));
+    let kms = LocalCanaryKey::generate();
+    let claims = authnz_rs::cwt::ArkavoClaims::auth(&state.issuer, "u", 1, None);
+    let ml =
+        authnz_rs::cwt::encode_for_header(&authnz_rs::cwt::mint(&claims, &kms, kms.kid()).unwrap());
+    let es = crate::authn::mint_auth_token(&state, &Uuid::new_v4(), false, None, None)
+        .await
+        .unwrap();
+    let send = |header: Option<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder().uri("/");
+            if let Some((name, value)) = header {
+                req = req.header(name, value);
+            }
+            app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+        }
+    };
+
+    for header in [
+        ("X-Auth-Token", ml.clone()),
+        ("Authorization", format!("Bearer {ml}")),
+    ] {
+        let what = header.0;
+        assert_signer_unavailable(send(Some(header)).await, Some("signing_unavailable"), what)
+            .await;
+    }
+    // Everyone else reaches the route.
+    assert_eq!(
+        send(Some(("X-Auth-Token", es))).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(Some(("X-Auth-Token", "garbage".into())))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(send(None).await.status(), StatusCode::UNAUTHORIZED);
+
+    // Read: the token goes to the route, which now knows its key.
+    late.publish(
+        authnz_rs::keys::VerifyKey::ml_dsa_87(kms.public_key().to_vec()).unwrap(),
+        kms.kid().to_vec(),
+    )
+    .unwrap();
+    assert!(keys.get(kms.kid()).is_some());
+    assert_eq!(
+        send(Some(("X-Auth-Token", ml))).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

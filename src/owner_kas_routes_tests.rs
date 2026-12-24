@@ -328,6 +328,26 @@ async fn an_owner_with_an_ml_dsa_87_attestation_puts_a_route_a_receiver_mints_fo
 }
 
 #[tokio::test]
+async fn a_route_whose_attestation_the_unread_kms_key_signed_is_try_again() {
+    let Some(mut o) = Owner::new_with(true).await else {
+        return;
+    };
+    // The same server, restarted while KMS is unreachable (#208).
+    let mut keys = (*build_test_app_state_with_store(o.r.ceremony.store.clone()).cwt_keys).clone();
+    let _late = keys.expect_late_key();
+    o.state.cwt_keys = std::sync::Arc::new(keys);
+    let route = route_id();
+    let bundle = o.bundle(&route, 1);
+    assert_eq!(
+        o.put(&route, &bundle).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "signing_unavailable" })
+        )
+    );
+}
+
+#[tokio::test]
 async fn an_owner_puts_a_route_the_relay_reads_and_a_receiver_mints_for() {
     let Some(mut o) = Owner::new().await else {
         return;

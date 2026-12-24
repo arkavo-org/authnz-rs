@@ -662,9 +662,11 @@ async fn a_canary_s_age_range_token_is_ml_dsa_87() {
         .create_device_binding(&key.binding(acct.user_id, 0))
         .await
         .unwrap();
+    let (down, _) = with_canary(state.clone(), &[acct.user_id], &[], Canary::Down);
     let (state, kid) = with_canary(state, &[acct.user_id], &[], Canary::Up);
     let sign_in = crate::test_helpers::auth_cwt_aged(&state, acct.user_id, 10);
     let app = router(state.clone());
+    let app_down = router(down);
     let peer = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443));
 
     let dev_key = SigningKey::generate();
@@ -685,34 +687,43 @@ async fn a_canary_s_age_range_token_is_ml_dsa_87() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{opened}");
     let session_id: Uuid = opened["sessionId"].as_str().unwrap().parse().unwrap();
-    let (st, ch) = send_json(
-        &app,
-        "GET",
-        "/age-range/challenge",
-        Some(("X-Auth-Token", &sign_in)),
-        Some(peer),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{ch}");
-    let challenge = ch["challenge"].as_str().unwrap().to_string();
-    let (st, resp) = send_json(
-        &app,
-        "POST",
-        "/age-range",
-        Some(("X-Auth-Token", &sign_in)),
-        Some(peer),
-        Some(json!({
-            "sessionId": session_id,
-            "challenge": challenge,
-            "keyId": key.key_id,
-            "assertion": key.sign_age_range(&challenge, &session_id, Some(18), None, Some("self_declared"), 1),
-            "sessionProof": session_proof(&dev_key, &challenge, &session_id, Some(18), None, Some("self_declared")),
-            "lowerBound": 18,
-            "declaration": "self_declared",
-        })),
-    )
-    .await;
+    let submit = async |app: &Router, counter: u32| {
+        let (st, ch) = send_json(
+            app,
+            "GET",
+            "/age-range/challenge",
+            Some(("X-Auth-Token", &sign_in)),
+            Some(peer),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ch}");
+        let challenge = ch["challenge"].as_str().unwrap().to_string();
+        send_json(
+            app,
+            "POST",
+            "/age-range",
+            Some(("X-Auth-Token", &sign_in)),
+            Some(peer),
+            Some(json!({
+                "sessionId": session_id,
+                "challenge": challenge,
+                "keyId": key.key_id,
+                "assertion": key.sign_age_range(&challenge, &session_id, Some(18), None, Some("self_declared"), counter),
+                "sessionProof": session_proof(&dev_key, &challenge, &session_id, Some(18), None, Some("self_declared")),
+                "lowerBound": 18,
+                "declaration": "self_declared",
+            })),
+        )
+        .await
+    };
+    // The signer down: try again, never a refusal.
+    let (st, resp) = submit(&app_down, 1).await;
+    assert_eq!(
+        (st, resp["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signing_unavailable"))
+    );
+    let (st, resp) = submit(&app, 2).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(
         alg_and_kid(resp["token"].as_str().unwrap()),

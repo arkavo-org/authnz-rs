@@ -904,7 +904,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         decoding_key: Arc::new(decoding_key),
         #[cfg(test)]
         cwt_signing_key,
-        token_signers: Arc::new(token_signers),
+        token_signers,
         cwt_keys: Arc::new(cwt_keys),
         #[cfg(test)]
         cwt_kid: Arc::new(cwt_kid),
@@ -1066,6 +1066,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // build our application with routes
+    // For the edge's check on tokens the unread KMS key may have signed.
+    let edge_keys = app_state.cwt_keys.clone();
     let app = Router::<()>::new()
         // The operator's home page and site icons (#138); see site.rs.
         .merge(site::routes(site_assets.as_ref()))
@@ -1384,6 +1386,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // before the HTTP/3 copy below so both transports do. Outermost
         // last: response headers go on every response, the timeout's too.
         .layer(DefaultBodyLimit::max(edge::MAX_REQUEST_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            edge_keys,
+            edge::late_key_tokens,
+        ))
         .layer(axum::middleware::from_fn(edge::request_timeout))
         .layer(axum::middleware::from_fn_with_state(
             settings.tls_enabled,
@@ -1814,33 +1820,104 @@ async fn token_signers(
     cwt_keys: &mut keys::KeySet,
 ) -> Result<
     (
-        authnz_rs::token_signer::TokenSigners,
+        Arc<authnz_rs::token_signer::TokenSigners>,
         authnz_rs::token_signer::SignerConfig,
     ),
     Box<dyn std::error::Error>,
 > {
     let config = authnz_rs::token_signer::SignerConfig::parse(|k| env::var(k).ok())
         .map_err(|e| format!("Token signer config: {e}"))?;
-    let signers = build_token_signers(&config, es256, kid, cwt_keys, async |arn: String| {
+    let connect = |arn: String| async move {
         let client = aws_sdk_kms::Client::new(&db::aws_config().await);
         authnz_rs::kms_signer::MlDsa87KmsSigner::connect(client, &arn)
             .await
             .map(|signer| Arc::new(signer) as Arc<dyn authnz_rs::token_signer::CanaryKey>)
-    })
-    .await?;
+    };
+    let signers =
+        build_token_signers(&config, es256, kid, cwt_keys, connect, canary_key_backoff).await?;
     Ok((signers, config))
 }
 
+/// How long the KMS key's retry waits before attempt `n` (from 0): 5 s,
+/// doubling, at most 300 s. It never gives up.
+fn canary_key_backoff(n: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((5u64 << n.min(6)).min(300))
+}
+
+/// Log the KMS key's self-test signature.
+async fn self_test_canary_key(key: &dyn authnz_rs::token_signer::CanaryKey) {
+    match key.self_test().await {
+        Ok(took) => log::info!("ML-DSA-87 KMS self-test passed in {} ms", took.as_millis()),
+        Err(e) => log::error!("ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail"),
+    }
+}
+
+/// Read the KMS key until it answers, then publish it in the key set and
+/// hand it to the signer, in that order, so its first token verifies.
+/// Until then every canary mint, and every ML-DSA-87 token the key may have
+/// signed before this start, gets 503 with `Retry-After`.
+async fn retry_canary_key<C, F>(
+    signers: Arc<authnz_rs::token_signer::TokenSigners>,
+    late: keys::LateKey,
+    arn: String,
+    connect: C,
+    backoff: fn(u32) -> std::time::Duration,
+) where
+    C: Fn(String) -> F,
+    F: std::future::Future<Output = Result<Arc<dyn authnz_rs::token_signer::CanaryKey>, String>>,
+{
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut attempt = 0;
+    loop {
+        let wait = backoff(attempt);
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+        let key = match connect(arn.clone()).await {
+            Ok(key) => key,
+            Err(e) => {
+                log::warn!(
+                    "ML-DSA-87 KMS key still unavailable on retry {attempt} ({e}); next in {} s",
+                    backoff(attempt).as_secs()
+                );
+                continue;
+            }
+        };
+        let published = keys::VerifyKey::ml_dsa_87(key.public_key().to_vec())
+            .and_then(|vk| late.publish(vk, key.kid().to_vec()));
+        if let Err(e) = published {
+            log::error!("ML-DSA-87 KMS key read but not published ({e}); the canary stays off");
+            return;
+        }
+        signers.install_canary_key(key.clone());
+        log::info!(
+            "ML-DSA-87 KMS key kid={} read on retry {attempt}, published verify-only; the canary signs again",
+            b64.encode(key.kid())
+        );
+        self_test_canary_key(key.as_ref()).await;
+        return;
+    }
+}
+
 /// The token signers `config` describes. `connect` reads the KMS key named
-/// by its ARN. A key it cannot read is not published, and every canary mint
-/// then fails (503) until a restart reads it: never an ES256 fallback.
-async fn build_token_signers(
+/// by its ARN. A key it cannot read is not published yet: a background task
+/// ([`retry_canary_key`]) reads it again after each `backoff`, and until it
+/// does every canary mint fails (503), never an ES256 fallback, and every
+/// ML-DSA-87 token the key may have signed is "try again" (503), never 401.
+async fn build_token_signers<C, F>(
     config: &authnz_rs::token_signer::SignerConfig,
     es256: &Arc<p256::ecdsa::SigningKey>,
     kid: &[u8],
     cwt_keys: &mut keys::KeySet,
-    connect: impl AsyncFnOnce(String) -> Result<Arc<dyn authnz_rs::token_signer::CanaryKey>, String>,
-) -> Result<authnz_rs::token_signer::TokenSigners, Box<dyn std::error::Error>> {
+    connect: C,
+    backoff: fn(u32) -> std::time::Duration,
+) -> Result<Arc<authnz_rs::token_signer::TokenSigners>, Box<dyn std::error::Error>>
+where
+    C: Fn(String) -> F + Send + 'static,
+    F: std::future::Future<Output = Result<Arc<dyn authnz_rs::token_signer::CanaryKey>, String>>
+        + Send
+        + 'static,
+{
     use authnz_rs::token_signer::{Mode, TokenSigners};
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1853,8 +1930,9 @@ async fn build_token_signers(
     }
     let Some(arn) = &config.kms_key_arn else {
         log::info!("Token signer: pem, no ML-DSA-87 key");
-        return Ok(TokenSigners::es256(es256.clone(), kid.to_vec()));
+        return Ok(Arc::new(TokenSigners::es256(es256.clone(), kid.to_vec())));
     };
+    let mut late = None;
     let kms = match connect(arn.clone()).await {
         Ok(signer) => {
             let key = keys::VerifyKey::ml_dsa_87(signer.public_key().to_vec())?;
@@ -1865,23 +1943,20 @@ async fn build_token_signers(
                 "Token signer: pem; ML-DSA-87 KMS key kid={} published verify-only",
                 b64.encode(signer.kid())
             );
-            match signer.self_test().await {
-                Ok(took) => log::info!("ML-DSA-87 KMS self-test passed in {} ms", took.as_millis()),
-                Err(e) => log::error!(
-                    "ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail"
-                ),
-            }
+            self_test_canary_key(signer.as_ref()).await;
             Some(signer)
         }
         Err(e) => {
             log::error!(
-                "ML-DSA-87 KMS key unavailable ({e}): no ML-DSA-87 key published{}",
+                "ML-DSA-87 KMS key unavailable ({e}): not published, retrying in {} s{}",
+                backoff(0).as_secs(),
                 if config.has_canary() {
-                    "; every canary mint fails (503) until a restart reads the key"
+                    "; until then every canary mint and ML-DSA-87 token gets 503"
                 } else {
                     ""
                 }
             );
+            late = Some(cwt_keys.expect_late_key());
             None
         }
     };
@@ -1897,13 +1972,23 @@ async fn build_token_signers(
             }
         );
     }
-    Ok(TokenSigners::with_canary(
+    let signers = Arc::new(TokenSigners::with_canary(
         es256.clone(),
         kid.to_vec(),
         kms,
         config.canary_accounts.clone(),
         config.canary_clients.clone(),
-    ))
+    ));
+    if let Some(late) = late {
+        tokio::spawn(retry_canary_key(
+            signers.clone(),
+            late,
+            arn.clone(),
+            connect,
+            backoff,
+        ));
+    }
+    Ok(signers)
 }
 
 fn load_single_ec_key(key_path: &str) -> Result<SigningKey<NistP256>, Box<dyn std::error::Error>> {
@@ -2204,18 +2289,28 @@ mod tests {
         let mut set = fresh_set();
         let kms_mode = config(&[(ENV_TOKEN_SIGNER, "kms"), (ENV_KMS_KEY_ARN, ARN)]);
         assert!(
-            super::build_token_signers(&kms_mode, &es, &kid, &mut set, async |_| {
-                panic!("kms mode connects to nothing")
-            })
+            super::build_token_signers(
+                &kms_mode,
+                &es,
+                &kid,
+                &mut set,
+                |_: String| async { panic!("kms mode connects to nothing") },
+                super::canary_key_backoff,
+            )
             .await
             .is_err()
         );
 
         // No key ARN: ES256 alone, nothing to connect to.
         let mut set = fresh_set();
-        let signers = super::build_token_signers(&config(&[]), &es, &kid, &mut set, async |_| {
-            panic!("no ARN, no connection")
-        })
+        let signers = super::build_token_signers(
+            &config(&[]),
+            &es,
+            &kid,
+            &mut set,
+            |_: String| async { panic!("no ARN, no connection") },
+            super::canary_key_backoff,
+        )
         .await
         .unwrap();
         assert_eq!(set.iter().count(), 1);
@@ -2235,13 +2330,23 @@ mod tests {
         let local = Arc::new(LocalCanaryKey::generate());
         let key_kid = local.kid().to_vec();
         let mut set = fresh_set();
-        let signers = super::build_token_signers(&with_canary, &es, &kid, &mut set, {
-            let local = local.clone();
-            async move |arn: String| {
-                assert_eq!(arn, ARN);
-                Ok(local as Arc<dyn CanaryKey>)
-            }
-        })
+        let signers = super::build_token_signers(
+            &with_canary,
+            &es,
+            &kid,
+            &mut set,
+            {
+                let local = local.clone();
+                move |arn: String| {
+                    let local = local.clone();
+                    async move {
+                        assert_eq!(arn, ARN);
+                        Ok(local as Arc<dyn CanaryKey>)
+                    }
+                }
+            },
+            super::canary_key_backoff,
+        )
         .await
         .unwrap();
         assert!(set.get(&key_kid).is_some());
@@ -2256,23 +2361,93 @@ mod tests {
         };
         assert!(authnz_rs::cwt::verify(&token, &set, &opts).is_ok());
 
-        // The key unread: not published, and every canary mint fails.
+        // The key unread at startup: not published, every canary mint
+        // fails, and a token the key signed before this start is "try again"
+        // (503), never "unknown key" (401). The retry reads it later.
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let reachable = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicU32::new(0));
         let mut set = fresh_set();
-        let signers = super::build_token_signers(&with_canary, &es, &kid, &mut set, async |_| {
-            Err("KMS unreachable".to_string())
-        })
+        let signers = super::build_token_signers(
+            &with_canary,
+            &es,
+            &kid,
+            &mut set,
+            {
+                let (local, reachable, attempts) =
+                    (local.clone(), reachable.clone(), attempts.clone());
+                move |_: String| {
+                    let (local, reachable, attempts) =
+                        (local.clone(), reachable.clone(), attempts.clone());
+                    async move {
+                        attempts.fetch_add(1, SeqCst);
+                        if reachable.load(SeqCst) {
+                            Ok(local as Arc<dyn CanaryKey>)
+                        } else {
+                            Err("KMS unreachable".to_string())
+                        }
+                    }
+                }
+            },
+            |_| std::time::Duration::from_millis(5),
+        )
         .await
         .unwrap();
         assert_eq!(set.iter().count(), 1);
+        assert!(!signers.has_canary_key());
         assert!(matches!(
             signers.mint_cwt(&claims(&canary.to_string())).await,
             Err(authnz_rs::cwt::CwtError::SignerUnavailable)
         ));
+        assert!(matches!(
+            authnz_rs::cwt::verify(&token, &set, &opts),
+            Err(authnz_rs::cwt::CwtError::SignerUnavailable)
+        ));
         let other = uuid::Uuid::new_v4().to_string();
+        let es_token = signers.mint_cwt(&claims(&other)).await.unwrap();
+        assert_eq!(alg(&es_token), es256);
+        // An ES256 token under a kid the set does not hold is still unknown.
+        let stranger = p256::ecdsa::SigningKey::from_slice(&[0x43; 32]).unwrap();
+        let stray = authnz_rs::cwt::mint(&claims(&other), &stranger, b"stray").unwrap();
+        assert!(matches!(
+            authnz_rs::cwt::verify(&stray, &set, &opts),
+            Err(authnz_rs::cwt::CwtError::UnknownKey)
+        ));
+
+        // KMS answers again: the retry publishes the key, then signs with it.
+        reachable.store(true, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !signers.has_canary_key() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the retry never read the key"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(attempts.load(SeqCst) >= 2, "startup, then a retry");
+        assert!(set.get(&key_kid).is_some());
+        assert!(!set.awaits_late_key());
+        assert!(authnz_rs::cwt::verify(&token, &set, &opts).is_ok());
+        assert_eq!(
+            alg(&signers
+                .mint_cwt(&claims(&canary.to_string()))
+                .await
+                .unwrap()),
+            ml
+        );
         assert_eq!(
             alg(&signers.mint_cwt(&claims(&other)).await.unwrap()),
             es256
         );
+    }
+
+    #[test]
+    fn the_kms_key_retry_waits_5_s_doubling_to_at_most_300_s() {
+        let secs: Vec<u64> = (0..9)
+            .map(|n| super::canary_key_backoff(n).as_secs())
+            .collect();
+        assert_eq!(secs, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        assert_eq!(super::canary_key_backoff(u32::MAX).as_secs(), 300);
     }
 
     /// `VERIFY_ONLY_KEY_PATHS` (#107): each listed PEM joins the set after

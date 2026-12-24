@@ -14,9 +14,13 @@
 //!   before the switch. Empty by default. A malformed entry, or a list
 //!   without the key ARN, fails startup. **The canary never falls back to
 //!   ES256**: a failed KMS signature fails that token's mint, and a key that
-//!   could not be read at startup fails every canary mint until a restart
-//!   reads it, so the canary stays honest. Either touches no one else's
-//!   sign-in, and the routes answer 503 with `Retry-After`, never 401. Each
+//!   could not be read at startup fails every canary mint until a
+//!   background retry reads it (5 s, doubling to 5 min, never giving up),
+//!   so the canary stays honest. Until then an ML-DSA-87 token the key may
+//!   have signed before this start is "try again" too, not "unknown key"
+//!   ([`crate::keys::KeySet::expect_late_key`]). Either touches no one
+//!   else's sign-in, and the routes answer 503 with `Retry-After`, never
+//!   401: a client signs the person out on a 401. Each
 //!   canary signature is logged with the `kid` and the time it took, never
 //!   the token.
 //! - Everything for a canary account is ML-DSA-87: its passkey and renewed
@@ -255,7 +259,9 @@ impl CanaryKey for LocalCanaryKey {
 pub struct TokenSigners {
     es256: Arc<p256::ecdsa::SigningKey>,
     es256_kid: Vec<u8>,
-    kms: Option<Arc<dyn CanaryKey>>,
+    /// The KMS key, once read: at startup, or later by the retry that a
+    /// failed read starts ([`TokenSigners::install_canary_key`]).
+    kms: std::sync::OnceLock<Arc<dyn CanaryKey>>,
     canary_accounts: HashSet<Uuid>,
     canary_clients: HashSet<String>,
 }
@@ -273,15 +279,15 @@ impl TokenSigners {
         Self {
             es256: key,
             es256_kid: kid,
-            kms: None,
+            kms: std::sync::OnceLock::new(),
             canary_accounts: HashSet::new(),
             canary_clients: HashSet::new(),
         }
     }
 
     /// ES256 for everyone but the canary, whose tokens `kms` signs. Without
-    /// `kms` (its key could not be read at startup) every canary mint fails,
-    /// never falling back to ES256.
+    /// `kms` (its key not read yet) every canary mint fails,
+    /// never falling back to ES256, until [`TokenSigners::install_canary_key`].
     pub fn with_canary(
         key: Arc<p256::ecdsa::SigningKey>,
         kid: Vec<u8>,
@@ -289,13 +295,29 @@ impl TokenSigners {
         canary_accounts: HashSet<Uuid>,
         canary_clients: HashSet<String>,
     ) -> Self {
+        let cell = std::sync::OnceLock::new();
+        if let Some(kms) = kms {
+            let _ = cell.set(kms);
+        }
         Self {
             es256: key,
             es256_kid: kid,
-            kms,
+            kms: cell,
             canary_accounts,
             canary_clients,
         }
+    }
+
+    /// The KMS key, read after startup: the canary's mints sign with it from
+    /// now on. Publish it in the key set first, so what it signs verifies.
+    /// False when a key is already installed (it is kept).
+    pub fn install_canary_key(&self, key: Arc<dyn CanaryKey>) -> bool {
+        self.kms.set(key).is_ok()
+    }
+
+    /// Whether the KMS key is installed.
+    pub fn has_canary_key(&self) -> bool {
+        self.kms.get().is_some()
     }
 
     /// Whether `who` is on a canary list.
@@ -315,7 +337,7 @@ impl TokenSigners {
                 canary: false,
             });
         }
-        let kms = self.kms.as_ref().ok_or(CwtError::SignerUnavailable)?;
+        let kms = self.kms.get().ok_or(CwtError::SignerUnavailable)?;
         Ok(Pick {
             key: kms.as_ref(),
             kid: kms.kid(),

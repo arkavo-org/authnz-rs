@@ -169,7 +169,13 @@ async fn verify_bundle(
         owner_kas_route::b64(&bundle.credential).map_err(|_| bad(ERR_INVALID_REQUEST))?;
     let attestation =
         authnz_rs::credential_attestation::verify(&attestation_bytes, &app_state.cwt_keys)
-            .map_err(|_| bad(ERR_INVALID_ASSERTION))?;
+            .map_err(|e| match e {
+                // Signed by the ML-DSA-87 key, still unread (#208): try again.
+                authnz_rs::cwt::CwtError::SignerUnavailable => crate::edge::signer_unavailable(
+                    refuse(StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
+                ),
+                _ => bad(ERR_INVALID_ASSERTION),
+            })?;
     if attestation.iss != *app_state.issuer
         || attestation.sub != user.user_id.to_string()
         || attestation.credential_id != credential_id

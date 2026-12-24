@@ -454,6 +454,49 @@ async fn a_name_free_sign_in_returns_the_token_and_the_handle() {
 }
 
 #[tokio::test]
+async fn a_canary_s_sign_in_is_ml_dsa_87_and_a_failed_signature_is_503() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(Registered {
+        ceremony: mut c,
+        mut auth,
+        user_id,
+        cred,
+        ..
+    }) = registered_account(&unique_name()).await
+    else {
+        return;
+    };
+    let base = c.state.clone();
+
+    let (up, kid) = with_canary(base.clone(), &[user_id], &[], Canary::Up);
+    c.with_state(up);
+    let options = start(&c, None).await;
+    let (status, body) = finish(
+        &c,
+        &answer_discoverable(&mut auth, options, &cred, Some(user_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = reply["token"].as_str().unwrap();
+    assert_eq!(alg_and_kid(token), (ML_DSA_87, kid));
+    let claims = crate::authn::verify_passkey_sign_in(&c.state, token).unwrap();
+    assert_eq!(claims.sub, user_id.to_string());
+
+    let (down, _) = with_canary(base, &[user_id], &[], Canary::Down);
+    c.with_state(down);
+    let options = start(&c, None).await;
+    let (status, body) = finish(
+        &c,
+        &answer_discoverable(&mut auth, options, &cred, Some(user_id)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["error"], "signing_unavailable");
+}
+
+#[tokio::test]
 async fn a_passkey_of_a_deleted_account_is_an_unknown_passkey() {
     let Some(Registered {
         ceremony: c,

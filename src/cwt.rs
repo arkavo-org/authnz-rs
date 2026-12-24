@@ -32,7 +32,10 @@ pub enum CwtError {
     #[error("unknown signing key")]
     UnknownKey,
     /// The signer could not sign (KMS unreachable or refusing), or returned
-    /// a signature that does not verify. Nothing was minted.
+    /// a signature that does not verify: nothing was minted. Or a token may
+    /// be the KMS key's while that key is still unread
+    /// ([`crate::keys::KeySet::expect_late_key`]). Answered 503 with
+    /// `Retry-After`, never 401.
     #[error("signing key unavailable")]
     SignerUnavailable,
 }

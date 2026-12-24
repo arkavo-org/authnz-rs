@@ -202,7 +202,7 @@ device key.
 | 401 | `{"error":"game_session_ended"}` | `gameSessionId` only: the game session is past its deadline. Told only to a caller whose signature verified, for a live account, and counted by the rate limit like a mint. The person signs in with the passkey again |
 | 429 | `{"error":"rate_limited"}`, `Retry-After` | more than 30 mints by the account in a minute |
 | 500 | `{"error":"server_error"}` | a read or signing failed |
-| 503 | `{"error":"signing_unavailable"}`, `Retry-After` | the token key could not sign (#208); send again after `Retry-After` |
+| 503 | `{"error":"signing_unavailable"}`, `Retry-After` | the token key could not sign, or identity could not yet check the token sent (#208); send again after `Retry-After` |
 
 Every response is `Cache-Control: no-store`.
 

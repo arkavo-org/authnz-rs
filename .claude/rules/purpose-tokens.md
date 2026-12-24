@@ -42,8 +42,17 @@ paths:
   account the token is for) or `mint_attestation`. It picks the KMS key for
   the `MLDSA_CANARY_*` accounts and clients and the PEM key for everyone
   else. A KMS failure fails only that mint, never falls back to ES256; nor
-  does a key that could not be read at startup. Handlers never see the PEM
-  key: `AppState::cwt_signing_key` exists only in tests.
+  does a key that could not be read at startup, which `main.rs`
+  (`retry_canary_key`) reads again in the background, publishes in the key
+  set (`KeySet::expect_late_key`), then installs in the signer, in that
+  order. Handlers never see the PEM key: `AppState::cwt_signing_key` exists
+  only in tests.
+- **While that key is unread, an ML-DSA-87 token under a `kid` the set
+  does not hold may be its**: `verify_sign1` answers
+  `CwtError::SignerUnavailable`, not `UnknownKey`, and the edge
+  (`edge::late_key_tokens`) answers 503 for one in `X-Auth-Token` or
+  `Authorization: Bearer` before any route can answer 401. A token checked
+  from a body (the owner-KAS route's attestation) maps it to 503 itself.
 - **A pseudonymous profile is never canary-signed** (`Profile::pseudonymous`,
   the activity token): a canary key's signature would tell which account a
   pseudonym belongs to. Set it on any profile whose `sub` is not the account.

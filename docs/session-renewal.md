@@ -72,6 +72,7 @@ token it returned.
 | 400 | `invalid_public_key` | Not a 65-byte uncompressed P-256 point on the curve. |
 | 400 | `invalid_proof` | Not 64 bytes, or not a valid signature by `publicKey` over the open message. |
 | 409 | `session_exists` | This token already opened a session (`sessionId` is derived from its `cti`). |
+| 503 | `signing_unavailable` | Identity could not yet check the token (#208). `Retry-After` is sent: open again with the same token, key and proof after it. |
 
 ## After registration (#183, 0.52.0)
 

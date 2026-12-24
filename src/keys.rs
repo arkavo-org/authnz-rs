@@ -143,6 +143,39 @@ impl VerifyKey {
 #[derive(Debug, Clone)]
 pub struct KeySet {
     keys: Vec<(Vec<u8>, VerifyKey)>,
+    /// A key read after startup ([`KeySet::expect_late_key`]): the ML-DSA-87
+    /// KMS key when KMS could not be reached at boot (#208). Shared by every
+    /// clone, so publishing it reaches every route at once.
+    late: Option<LateSlot>,
+}
+
+/// Where a late key lands: empty until published, then `(kid, key)`.
+type LateSlot = std::sync::Arc<std::sync::OnceLock<(Vec<u8>, VerifyKey)>>;
+
+/// Where a key read after startup is published: see
+/// [`KeySet::expect_late_key`].
+#[derive(Debug, Clone)]
+pub struct LateKey {
+    slot: LateSlot,
+    others: Vec<(Vec<u8>, VerifyKey)>,
+}
+
+impl LateKey {
+    /// Publish the key: from now on it verifies, and `cose-keys` lists it.
+    /// Refused, like [`KeySet::add_verify_only_key`], for a `kid` or key
+    /// already in the set, and a second time.
+    pub fn publish(&self, key: VerifyKey, kid: Vec<u8>) -> Result<(), String> {
+        if self.others.iter().any(|(k, v)| *k == kid || *v == key) {
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            return Err(format!(
+                "late key {} is already in the key set",
+                b64.encode(&kid)
+            ));
+        }
+        self.slot
+            .set((kid, key))
+            .map_err(|_| "the late key is already published".to_string())
+    }
 }
 
 impl KeySet {
@@ -155,7 +188,52 @@ impl KeySet {
     pub fn with_current(current: VerifyKey, kid: Vec<u8>) -> Self {
         Self {
             keys: vec![(kid, current)],
+            late: None,
         }
+    }
+
+    /// Reserve a place for an ML-DSA-87 key read after startup. Until it is
+    /// published, an ML-DSA-87 token whose `kid` the set does not hold may be
+    /// that key's, so it is [`crate::cwt::CwtError::SignerUnavailable`]
+    /// (answered 503, try again), never `UnknownKey` (401, which a client
+    /// takes as signed out). Call it after every other key is in the set.
+    pub fn expect_late_key(&mut self) -> LateKey {
+        let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+        self.late = Some(slot.clone());
+        LateKey {
+            slot,
+            others: self.keys.clone(),
+        }
+    }
+
+    /// Whether a key reserved with [`KeySet::expect_late_key`] is still
+    /// unread.
+    pub fn awaits_late_key(&self) -> bool {
+        self.late.as_ref().is_some_and(|slot| slot.get().is_none())
+    }
+
+    /// Whether `header`'s token may be the unread late key's: ML-DSA-87,
+    /// under a `kid` the set does not hold, while the late key is unread.
+    pub fn may_be_late_keys(&self, header: &coset::Header) -> bool {
+        self.awaits_late_key()
+            && header.alg
+                == Some(coset::Algorithm::Assigned(
+                    coset::iana::Algorithm::ML_DSA_87,
+                ))
+            && self.get(&header.key_id).is_none()
+    }
+
+    /// [`KeySet::may_be_late_keys`] for a token as it arrives: a CWT or a
+    /// COSE_Sign1, tagged or not. False for bytes that are neither.
+    pub fn token_may_be_late_keys(&self, token: &[u8]) -> bool {
+        use coset::{CborSerializable, TaggedCborSerializable};
+        if !self.awaits_late_key() {
+            return false;
+        }
+        let inner = crate::cwt::strip_cwt_tag(token).unwrap_or(token);
+        coset::CoseSign1::from_tagged_slice(inner)
+            .or_else(|_| coset::CoseSign1::from_slice(inner))
+            .is_ok_and(|sign1| self.may_be_late_keys(&sign1.protected.header))
     }
 
     /// Add a verify-only P-256 key. See [`KeySet::add_verify_only_key`].
@@ -186,12 +264,13 @@ impl KeySet {
         if kid.is_empty() {
             return None;
         }
-        self.keys.iter().find(|(k, _)| k == kid).map(|(_, v)| v)
+        self.iter().find(|(k, _)| *k == kid).map(|(_, v)| v)
     }
 
-    /// `(kid, key)` pairs, current key first.
+    /// `(kid, key)` pairs, current key first, a published late key last.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &VerifyKey)> {
-        self.keys.iter().map(|(k, v)| (k.as_slice(), v))
+        let late = self.late.as_ref().and_then(|slot| slot.get());
+        self.keys.iter().chain(late).map(|(k, v)| (k.as_slice(), v))
     }
 
     /// The keys `jwks.json` lists, in set order. While the current key is
@@ -214,6 +293,9 @@ impl KeySet {
     pub fn verify_sign1(&self, sign1: &coset::CoseSign1) -> Result<(), crate::cwt::CwtError> {
         use crate::cwt::CwtError;
         let header = &sign1.protected.header;
+        if self.may_be_late_keys(header) {
+            return Err(CwtError::SignerUnavailable);
+        }
         let key = self.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
         if header.alg != Some(coset::Algorithm::Assigned(key.algorithm())) {
             return Err(CwtError::UnsupportedAlg);
@@ -372,6 +454,65 @@ mod tests {
             crate::cwt::verify(&es_token, &phase2, &opts(now)),
             Err(crate::cwt::CwtError::UnknownKey)
         ));
+    }
+
+    #[test]
+    fn a_late_key_is_try_again_until_published_then_verifies_and_is_listed() {
+        let (es, es_kid, ml, _, _) = two_key_sets();
+        let claims = crate::cwt::ArkavoClaims::auth("https://identity.example", "u", 1, None);
+        let now = claims.iat;
+        let ml_token = crate::cwt::mint(&claims, &ml, &ml.kid()).unwrap();
+        let es_token = crate::cwt::mint(&claims, &es, &es_kid).unwrap();
+        let other_es = p256::ecdsa::SigningKey::from_slice(&[0x44; 32]).unwrap();
+        let stray_es = crate::cwt::mint(&claims, &other_es, b"stray").unwrap();
+
+        // No late key expected: an unknown kid is unknown, whatever its alg.
+        let plain = KeySet::new(*es.verifying_key(), es_kid.clone());
+        assert!(!plain.awaits_late_key());
+        assert!(!plain.token_may_be_late_keys(&ml_token));
+        assert!(matches!(
+            crate::cwt::verify(&ml_token, &plain, &opts(now)),
+            Err(crate::cwt::CwtError::UnknownKey)
+        ));
+
+        let mut set = plain.clone();
+        let late = set.expect_late_key();
+        let shared = set.clone();
+        assert!(shared.awaits_late_key());
+        assert!(shared.token_may_be_late_keys(&ml_token));
+        assert!(!shared.token_may_be_late_keys(&es_token));
+        assert!(!shared.token_may_be_late_keys(&stray_es));
+        assert!(!shared.token_may_be_late_keys(b"not a token"));
+        assert!(matches!(
+            crate::cwt::verify(&ml_token, &shared, &opts(now)),
+            Err(crate::cwt::CwtError::SignerUnavailable)
+        ));
+        assert!(matches!(
+            crate::cwt::verify(&stray_es, &shared, &opts(now)),
+            Err(crate::cwt::CwtError::UnknownKey)
+        ));
+        assert!(crate::cwt::verify(&es_token, &shared, &opts(now)).is_ok());
+        assert_eq!(shared.iter().count(), 1);
+
+        // The current key, or its kid, cannot be published again.
+        assert!(
+            late.publish(VerifyKey::Es256(*es.verifying_key()), b"x".to_vec())
+                .is_err()
+        );
+        let ml_key = VerifyKey::ml_dsa_87(ml.public_key().to_vec()).unwrap();
+        assert!(late.publish(ml_key.clone(), es_kid.clone()).is_err());
+
+        // Published: every clone verifies it and lists it, last.
+        late.publish(ml_key.clone(), ml.kid()).unwrap();
+        assert!(late.publish(ml_key, ml.kid()).is_err(), "only once");
+        for s in [&set, &shared] {
+            assert!(!s.awaits_late_key());
+            assert!(!s.token_may_be_late_keys(&ml_token));
+            assert!(crate::cwt::verify(&ml_token, s, &opts(now)).is_ok());
+            let kids: Vec<&[u8]> = s.iter().map(|(k, _)| k).collect();
+            assert_eq!(kids, [es_kid.as_slice(), ml.kid().as_slice()]);
+            assert_eq!(s.jwks_keys().count(), 1, "jwks.json stays ES256");
+        }
     }
 
     #[test]
