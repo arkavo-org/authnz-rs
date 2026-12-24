@@ -253,3 +253,32 @@ async fn every_route_answers_a_signer_failure_with_503_and_retry_after() {
         assert_signer_unavailable(response, error, what).await;
     }
 }
+
+/// arks takes an owner-KAS token of at most this many characters.
+const ARKS_OWNER_KAS_TOKEN_MAX_CHARS: usize = 8192;
+
+#[tokio::test]
+async fn a_canary_s_owner_kas_token_fits_arks_with_the_longest_handle() {
+    let canary = Uuid::new_v4();
+    let (state, _) = with_canary(build_test_app_state().await, &[canary], &[], Canary::Up);
+    let profile = &authnz_rs::owner_kas_token::PROFILE;
+    let mut claims = claims_for(profile, &canary);
+    claims.iss = state.issuer.to_string();
+    claims.aud = format!("owner-kas:{}", "7".repeat(26));
+    claims.exp = claims.iat + 900;
+    claims.handle = Some(format!(
+        "{}{}",
+        "a".repeat(63),
+        crate::constants::HANDLE_SUFFIX
+    ));
+    let token = crate::mint::sign(&state, profile, &claims, &canary)
+        .await
+        .unwrap_or_else(|_| panic!("owner-KAS"));
+    assert_eq!(alg_and_kid(&token).0, ML_DSA_87);
+    println!("canary owner-KAS token: {} characters", token.len());
+    assert!(
+        token.len() <= ARKS_OWNER_KAS_TOKEN_MAX_CHARS,
+        "{} characters",
+        token.len()
+    );
+}
