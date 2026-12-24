@@ -483,6 +483,13 @@ mod tests {
         assert!(!shared.token_may_be_late_keys(&es_token));
         assert!(!shared.token_may_be_late_keys(&stray_es));
         assert!(!shared.token_may_be_late_keys(b"not a token"));
+        // ML-DSA-87 under a kid the set holds is that key's to answer.
+        let held = crate::cwt::mint(&claims, &ml, &es_kid).unwrap();
+        assert!(!shared.token_may_be_late_keys(&held));
+        assert!(matches!(
+            crate::cwt::verify(&held, &shared, &opts(now)),
+            Err(crate::cwt::CwtError::UnsupportedAlg)
+        ));
         assert!(matches!(
             crate::cwt::verify(&ml_token, &shared, &opts(now)),
             Err(crate::cwt::CwtError::SignerUnavailable)

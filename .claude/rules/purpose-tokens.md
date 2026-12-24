@@ -43,10 +43,18 @@ paths:
   the `MLDSA_CANARY_*` accounts and clients and the PEM key for everyone
   else. A KMS failure fails only that mint, never falls back to ES256; nor
   does a key that could not be read at startup, which `main.rs`
-  (`retry_canary_key`) reads again in the background, publishes in the key
-  set (`KeySet::expect_late_key`), then installs in the signer, in that
-  order. Handlers never see the PEM key: `AppState::cwt_signing_key` exists
-  only in tests.
+  (`retry_canary_key`) reads again in the background (5 s, doubling to
+  300 s), publishes in the key set at once (`KeySet::expect_late_key`), and
+  installs in the signer only `LATE_KEY_HOLD_SECONDS` (660) later, once
+  every verifier's `cose-keys` cache (600 s) can hold it. A key read but
+  not publishable (its `kid` or key already in the set) ends the retry with
+  an error line: the canary stays off until a restart. A KMS failure logs
+  only the call, a short class and the AWS error code
+  (`kms_signer::kms_failure`); the error's own text names the role, account
+  and key ARN, so it is logged at debug only. No mint reaches the PEM token
+  key: `AppState::cwt_signing_key` exists only in tests.
+  `AppState::signing_key` stays, but it is the registration attestation
+  envelope's key (`SIGN_KEY_PATH`), never a token's.
 - **While that key is unread, an ML-DSA-87 token under a `kid` the set
   does not hold may be its**: `verify_sign1` answers
   `CwtError::SignerUnavailable`, not `UnknownKey`, and the edge

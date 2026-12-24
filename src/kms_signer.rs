@@ -104,7 +104,8 @@ impl MuSigner for KmsMu {
                 .send()
                 .await
                 .map_err(|e| {
-                    error!(
+                    error!("ML-DSA-87 KMS sign failed: {}", kms_failure("Sign", &e));
+                    log::debug!(
                         "ML-DSA-87 KMS sign failed: {}",
                         aws_sdk_kms::error::DisplayErrorContext(&e)
                     );
@@ -114,6 +115,44 @@ impl MuSigner for KmsMu {
                 .map(|b| b.as_ref().to_vec())
                 .ok_or(SignError::Unavailable)
         })
+    }
+}
+
+/// A KMS call's failure as a log line may carry it: the call, a short class
+/// and the AWS error code. Never the error's own text, which names the
+/// caller's role, the account and the key ARN (that goes to a debug line).
+pub fn kms_failure<E, R>(call: &str, e: &aws_sdk_kms::error::SdkError<E, R>) -> String
+where
+    E: aws_sdk_kms::error::ProvideErrorMetadata,
+{
+    use aws_sdk_kms::error::{ProvideErrorMetadata, SdkError};
+    let class = match e {
+        SdkError::TimeoutError(_) => "timeout",
+        SdkError::DispatchFailure(d) if d.is_timeout() => "timeout",
+        SdkError::DispatchFailure(_) => "unreachable",
+        SdkError::ResponseError(_) => "unreadable response",
+        SdkError::ConstructionFailure(_) => "request not built",
+        SdkError::ServiceError(_) => match e.code() {
+            Some("AccessDeniedException") => "access denied",
+            Some("NotFoundException") => "not found",
+            Some("DisabledException" | "KMSInvalidStateException") => "key disabled",
+            Some("InvalidArnException") => "invalid key ARN",
+            Some("InvalidKeyUsageException" | "UnsupportedOperationException") => "wrong key spec",
+            Some("ThrottlingException") => "throttled",
+            Some(
+                "KeyUnavailableException" | "DependencyTimeoutException" | "KMSInternalException",
+            ) => "KMS unavailable",
+            _ => "refused",
+        },
+        _ => "failed",
+    };
+    // An error code is an identifier; anything else is left out.
+    let code = e
+        .code()
+        .filter(|c| c.len() <= 64 && c.chars().all(|ch| ch.is_ascii_alphanumeric()));
+    match code {
+        Some(code) => format!("{call}: {class} ({code})"),
+        None => format!("{call}: {class}"),
     }
 }
 
@@ -139,10 +178,11 @@ impl MlDsa87KmsSigner {
             .send()
             .await
             .map_err(|e| {
-                format!(
-                    "GetPublicKey failed: {}",
+                log::debug!(
+                    "ML-DSA-87 KMS GetPublicKey failed: {}",
                     aws_sdk_kms::error::DisplayErrorContext(&e)
-                )
+                );
+                kms_failure("GetPublicKey", &e)
             })?;
         let mu_signer = Box::new(KmsMu {
             client,
@@ -301,6 +341,88 @@ impl MuSigner for LocalMu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_refused_get_public_key_says_access_denied_and_nothing_of_the_account() {
+        // A stand-in KMS that refuses every call, naming the caller's role,
+        // the account and the key in its message, as KMS does.
+        let kms = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                [
+                    ("content-type", "application/x-amz-json-1.1"),
+                    ("x-amzn-errortype", "AccessDeniedException"),
+                ],
+                r#"{"__type":"AccessDeniedException","message":"User: arn:aws:sts::111122223333:assumed-role/identity/session is not authorized to perform kms:GetPublicKey on resource arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"}"#,
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, kms).await });
+        let config = aws_sdk_kms::Config::builder()
+            .behavior_version(aws_sdk_kms::config::BehaviorVersion::latest())
+            .region(aws_sdk_kms::config::Region::new("us-east-1"))
+            .endpoint_url(format!("http://{addr}"))
+            .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                "local", "local", None, None, "test",
+            ))
+            .retry_config(aws_sdk_kms::config::retry::RetryConfig::disabled())
+            .build();
+        let err = MlDsa87KmsSigner::connect(
+            aws_sdk_kms::Client::from_conf(config),
+            "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000",
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert_eq!(err, "GetPublicKey: access denied (AccessDeniedException)");
+    }
+
+    #[test]
+    fn a_kms_failure_logs_its_class_and_code_never_the_account() {
+        use aws_sdk_kms::error::{ErrorMetadata, SdkError};
+        use aws_sdk_kms::operation::get_public_key::GetPublicKeyError;
+        let refusal = |code: &str| {
+            let meta = ErrorMetadata::builder()
+                .code(code)
+                .message(
+                    "User: arn:aws:sts::111122223333:assumed-role/identity/session is not \
+                     authorized to perform kms:GetPublicKey on arn:aws:kms:us-east-1:\
+                     111122223333:key/00000000-0000-0000-0000-000000000000",
+                )
+                .build();
+            SdkError::<GetPublicKeyError, ()>::service_error(GetPublicKeyError::generic(meta), ())
+        };
+        for (code, want) in [
+            (
+                "AccessDeniedException",
+                "GetPublicKey: access denied (AccessDeniedException)",
+            ),
+            (
+                "NotFoundException",
+                "GetPublicKey: not found (NotFoundException)",
+            ),
+            (
+                "DisabledException",
+                "GetPublicKey: key disabled (DisabledException)",
+            ),
+            (
+                "KMSInternalException",
+                "GetPublicKey: KMS unavailable (KMSInternalException)",
+            ),
+            ("SomethingNew", "GetPublicKey: refused (SomethingNew)"),
+            ("not a code: arn:aws:iam::1", "GetPublicKey: refused"),
+        ] {
+            let line = kms_failure("GetPublicKey", &refusal(code));
+            assert_eq!(line, want);
+            assert!(
+                !line.contains("arn:") && !line.contains("111122223333"),
+                "{line}"
+            );
+        }
+        let slow = SdkError::<GetPublicKeyError, ()>::timeout_error("deadline");
+        assert_eq!(kms_failure("Sign", &slow), "Sign: timeout");
+    }
 
     fn signer() -> MlDsa87KmsSigner {
         let (mu, public_key) = LocalMu::generate();

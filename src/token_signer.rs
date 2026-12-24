@@ -15,8 +15,9 @@
 //!   without the key ARN, fails startup. **The canary never falls back to
 //!   ES256**: a failed KMS signature fails that token's mint, and a key that
 //!   could not be read at startup fails every canary mint until a
-//!   background retry reads it (5 s, doubling to 5 min, never giving up),
-//!   so the canary stays honest. Until then an ML-DSA-87 token the key may
+//!   background retry reads it (5 s, doubling to 5 min, never giving up)
+//!   and [`LATE_KEY_HOLD_SECONDS`] more have passed, so the canary stays
+//!   honest. Until then an ML-DSA-87 token the key may
 //!   have signed before this start is "try again" too, not "unknown key"
 //!   ([`crate::keys::KeySet::expect_late_key`]). Either touches no one
 //!   else's sign-in, and the routes answer 503 with `Retry-After`, never
@@ -31,6 +32,11 @@
 //!   ([`crate::purpose_token::Profile::pseudonymous`], the activity token):
 //!   a key only the canary's tokens carry would tie the pseudonym to the
 //!   canary list.
+//! - A key read late is published at once and signs only after
+//!   [`LATE_KEY_HOLD_SECONDS`], for the same reason as the runbook below. A
+//!   key read but not publishable (a `kid` or key already in the set; it
+//!   cannot happen with today's key types) ends the retry with an error: the
+//!   canary then stays off until a restart.
 //! - List the canary in a second deploy, after the key's: a verifier caches
 //!   `cose-keys` (identity answers `max-age=600`, the platform refreshes
 //!   every 10 minutes and does not refetch on an unknown `kid`), so a canary
@@ -52,6 +58,16 @@ pub const ENV_TOKEN_SIGNER: &str = "TOKEN_SIGNER";
 pub const ENV_KMS_KEY_ARN: &str = "TOKEN_SIGNER_KMS_KEY_ARN";
 pub const ENV_CANARY_ACCOUNTS: &str = "MLDSA_CANARY_ACCOUNTS";
 pub const ENV_CANARY_CLIENT_IDS: &str = "MLDSA_CANARY_CLIENT_IDS";
+
+/// How long a verifier may keep a `cose-keys` it fetched: identity's
+/// `max-age`, and the platform's refresh period.
+pub const VERIFIER_KEY_CACHE_SECONDS: u64 = 600;
+
+/// How long a key read after startup waits, published, before it signs:
+/// long enough for every verifier to have fetched a `cose-keys` that lists
+/// it, so its first canary token is not refused there. Meanwhile canary
+/// mints answer 503 and tokens the key signed earlier verify.
+pub const LATE_KEY_HOLD_SECONDS: u64 = VERIFIER_KEY_CACHE_SECONDS + 60;
 
 /// Which key signs every token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
