@@ -54,6 +54,10 @@ pub struct PasskeyStatus {
     /// When it was revoked, if known: the row's `revoked_at`, else the
     /// deletion time of the account it belonged to.
     pub revoked_at: Option<i64>,
+    /// The account it belonged to is deleted (a tombstone, pending or
+    /// complete, or no row). The route then answers 404 and names no
+    /// account: a deleted account's id is not published beside its passkey.
+    pub account_deleted: bool,
 }
 
 fn opt_num(item: &HashMap<String, AttributeValue>, k: &str) -> Result<Option<i64>, DynamoDBError> {
@@ -151,16 +155,11 @@ impl DynamoDBStore {
         credential_id: &str,
         credential_id_bytes: &[u8],
     ) -> Result<Option<PasskeyStatus>, DynamoDBError> {
-        let Some((user_id, revoked_at)) = self.get_passkey_link(credential_id).await? else {
+        let Some((user_id, link_revoked_at)) = self.get_passkey_link(credential_id).await? else {
             return Ok(None);
         };
-        if revoked_at.is_some() {
-            return Ok(Some(PasskeyStatus {
-                user_id,
-                revoked: true,
-                revoked_at,
-            }));
-        }
+        // The account is read even for a revoked row: a deleted account's
+        // passkey is reported as deleted, whichever was marked first.
         let item = self
             .client
             .get_item()
@@ -171,22 +170,28 @@ impl DynamoDBStore {
             .await
             .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?
             .item;
-        let (revoked, revoked_at) = match item {
-            Some(item) if is_tombstone(&item) => (true, opt_num(&item, super::account::DELETED_AT)?),
+        let (revoked, revoked_at, account_deleted) = match item {
+            Some(item) if is_tombstone(&item) => (
+                true,
+                link_revoked_at.or(opt_num(&item, super::account::DELETED_AT)?),
+                true,
+            ),
+            None => (true, link_revoked_at, true),
+            Some(_) if link_revoked_at.is_some() => (true, link_revoked_at, false),
             Some(item) => {
                 let user = self.item_to_user_credentials(&item)?;
                 let held = user
                     .credentials
                     .iter()
                     .any(|p| p.cred_id().as_ref() == credential_id_bytes);
-                (!held, None)
+                (!held, None, false)
             }
-            None => (true, None),
         };
         Ok(Some(PasskeyStatus {
             user_id,
             revoked,
             revoked_at,
+            account_deleted,
         }))
     }
 
