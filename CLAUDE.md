@@ -176,6 +176,11 @@ holds only what applies across modules.
   (`SessionId::log_ref`), `MARKET_LOOKUP_TOKEN`, tokens. Never log an
   activity-log pseudonym either: beside an account it is the link that
   deleting the account must erase.
+- **No log line carries a client address** (0.61.2). The Patreon and Apple
+  link and unlink audit lines used to print the socket address beside the
+  account, and the rate limiter's refusals and the connection debug lines
+  printed it alone; nothing read it. The address is used only for limits
+  and the sign-in country (`geo.rs`), never written.
 - **Text a caller chose goes into a log line only through
   `edge::loggable`** (escaped, cut), and a 5xx body never carries a storage
   or session error's text: log it, answer a fixed string.
