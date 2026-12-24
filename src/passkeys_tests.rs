@@ -174,7 +174,7 @@ async fn only_a_passkey_auth_cwt_for_the_credential_s_own_account_is_accepted() 
 }
 
 #[tokio::test]
-async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
+async fn a_deleted_account_s_passkey_is_unknown_and_its_record_is_kept() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
     };
@@ -200,11 +200,11 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
         .unwrap()
         .deleted_at;
 
-    // Revoked from the tombstone on, before the sweep.
-    let revoked = json!({ "sub": r.user_id.to_string(), "revoked": true, "revokedAt": deleted_at });
+    // Unknown from the tombstone on, before the sweep: 404 names no account.
     let (st, _, body) = h.status(&id).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, revoked);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "unknown_credential");
+    assert!(body.get("sub").is_none());
     let (st, _) = h.attest(&h.auth_token(&r), &id).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
@@ -218,8 +218,8 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
     .await
     .unwrap();
     let (st, _, body) = h.status(&id).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, revoked);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(body.get("sub").is_none());
     let row = r
         .ceremony
         .store
@@ -228,4 +228,5 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
         .unwrap()
         .expect("the index row is kept");
     assert_eq!(row.revoked_at, Some(deleted_at));
+    assert!(row.revoked && row.account_deleted);
 }

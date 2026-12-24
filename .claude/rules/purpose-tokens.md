@@ -31,3 +31,9 @@ paths:
   `main.rs` each list joins `taken` for the next. Only purpose audiences are
   compared: `AGENT_TOKEN_AUDIENCES` normally equals the platform audience.
 - Steps 3 and 4 of #156 (a generic route, the market token) are not built.
+- **Every mint takes `&impl signer::CoseSigner`** (`signer.rs`), which names
+  the header's `alg` and signs the `Sig_structure`: today's `p256`
+  `SigningKey` (ES256) or `MlDsa87Key` (ML-DSA-87, COSE -50, AKP, RFC 9964;
+  pure, empty context). Production signs ES256 only; `MlDsa87Key` serves
+  `examples/mldsa87_vectors.rs` until the KMS signer (#208). A new mint takes
+  the trait too, never `SigningKey`.
