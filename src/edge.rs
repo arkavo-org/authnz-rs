@@ -191,36 +191,6 @@ pub fn loggable(text: &str) -> String {
     shown
 }
 
-/// The peer's address, for a log line only: "unknown" for an in-process
-/// request (tests). From the socket, so a client cannot choose it.
-pub struct Peer(Option<IpAddr>);
-
-#[axum::async_trait]
-impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(
-        parts: &mut axum::http::request::Parts,
-        _: &S,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| addr.ip().to_canonical()),
-        ))
-    }
-}
-
-impl std::fmt::Display for Peer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(ip) => write!(f, "{ip}"),
-            None => f.write_str("unknown"),
-        }
-    }
-}
-
 /// Calls per account in the current minute or hour, in process.
 pub struct AccountLimiter {
     limit: u32,
@@ -375,10 +345,7 @@ impl PeerRateLimiter {
         }
         if !bucket.logged {
             bucket.logged = true;
-            warn!(
-                "audit rate_limit group={} outcome=refused peer={peer}",
-                self.group
-            );
+            warn!("audit rate_limit group={} outcome=refused", self.group);
         }
         Err(((1.0 - bucket.tokens) * refill).ceil().max(1.0) as u64)
     }
