@@ -61,6 +61,8 @@ const PERSON_TOKEN_MAX_CHARS: usize = 65_536;
 
 const ACCOUNT: &str = "5c1f0e7a-2b8d-4c0f-9a51-3f2b6d8e4a10";
 const HANDLE: &str = "alice.arkavo.social";
+/// An owner-KAS route id: a 26-character ULID, as `is_route_id` requires.
+const ROUTE_ID: &str = "01JGFJJZ000123456789ABCDEF";
 
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -317,6 +319,14 @@ fn main() {
         .next()
         .unwrap_or_else(|| "https://platform.example".into());
     let iss = issuer.as_str();
+    // The WebAuthn relying party is the issuer's host.
+    let rp_id = iss
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .filter(|host| !host.is_empty())
+        .expect("issuer must be an https URL")
+        .to_string();
+    assert!(owner_kas_token::is_route_id(ROUTE_ID), "route id shape");
 
     // Identity's ML-DSA-87 key, and the ES256 key the cutover withdraws.
     let seed: [u8; 32] = random();
@@ -593,7 +603,7 @@ fn main() {
     let owner_kas = OwnerKasToken {
         iss: iss.into(),
         sub: ACCOUNT.into(),
-        route_id: "0b6c2f7e-4a1d-4e8a-9c3f-2d5b7a9e1c40".into(),
+        route_id: ROUTE_ID.into(),
         iat: IAT,
         exp: IAT + 900,
         cti: random(),
@@ -651,7 +661,7 @@ fn main() {
         credential_id: credential_id.to_vec(),
         x: pk_x,
         y: pk_y,
-        rp_id: "identity.example".into(),
+        rp_id: rp_id.clone(),
         iat: IAT,
         handle: Some(HANDLE.into()),
     };
