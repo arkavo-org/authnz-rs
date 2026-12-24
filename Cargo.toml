@@ -1,6 +1,6 @@
 [package]
 name = "authnz-rs"
-version = "0.61.1"
+version = "0.62.0"
 edition = "2024"
 license = "BSD-2"
 rust-version = "1.95"  # raised from 1.91.1 for didwebvh-rs (webvh feature)
@@ -62,7 +62,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 url = "2.5"
 # Security-critical dependencies - versions locked for audit trail
 ciborium = "=0.2.2"      # CBOR parsing for attestation objects
-coset = "0.3"            # COSE_Sign1 + COSE_Key primitives for CWT
+coset = "0.4"            # COSE_Sign1 + COSE_Key primitives for CWT
+aws-lc-rs = "1.19"       # ML-DSA-87 (signer.rs); already in the tree via rustls
 x509-parser = { version = "=0.16.0", features = ["verify"] } # Chain signature verification
 base64 = "=0.22.1"       # Encoding/decoding for attestation data
 hex = "=0.4.3"           # Hex encoding for hashes
@@ -99,3 +100,6 @@ webauthn-authenticator-rs = { version = "=0.5.5", default-features = false, feat
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # Market claims signed the way market-commerce signs them (market::tests).
 ring = "0.17"
+# ML-DSA-87 signing with a context, for the vector a verifier must refuse
+# (examples/mldsa87_vectors.rs); already in the tree via aws-lc-rs.
+aws-lc-sys = "0.47"
