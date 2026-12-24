@@ -114,16 +114,14 @@ pub struct CustomClaims {
     pub arkavo_age_shared: Option<bool>,
 }
 
-/// Coarse geographic facts resolved at mint time from the socket peer IP.
-/// Plain facts only — identity makes no access decision from them.
+/// The country resolved at mint time from the socket peer IP, and nothing
+/// finer: a region is never derived, whatever the database holds (identity
+/// carries the minimum). Plain facts only — identity makes no access
+/// decision from them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArkavoLocation {
     /// ISO 3166-1 alpha-2 country code, uppercase (e.g. `"US"`).
     pub country: String,
-    /// ISO 3166-2 subdivision code, uppercase (e.g. `"US-TX"`), omitted when
-    /// the database has no subdivision for this IP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
 }
 
 /// Plain age-range facts verified from an App Attest–bound `DeclaredAgeRange`

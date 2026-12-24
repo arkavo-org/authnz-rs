@@ -1,7 +1,7 @@
 //! Server-side coarse IP geolocation from a local MaxMind DB (`.mmdb`) file.
 //!
 //! Resolves the socket peer IP (`ConnectInfo<SocketAddr>`) at passkey auth CWT
-//! mint and renewal time into an [`ArkavoLocation`] (`{ country, region? }`).
+//! mint and renewal time into an [`ArkavoLocation`] (`{ country }`, never finer).
 //! Peer IPs are never read from `X-Forwarded-For`, and this module never logs
 //! or persists a peer IP or the location it resolves.
 //!
@@ -19,14 +19,13 @@ use std::path::Path;
 /// GeoLite2-Country, DB-IP City, etc.).
 pub const ENV_GEOIP_MMDB_PATH: &str = "GEOIP_MMDB_PATH";
 
-/// Minimal projection of a GeoIP2/GeoLite2 record: only the ISO country and
-/// first-level subdivision codes, skipping city names, coordinates and locales.
+/// Minimal projection of a GeoIP2/GeoLite2 record: only the ISO country
+/// code. Subdivisions, cities, coordinates and locales are never read, so a
+/// database that carries them still yields a country alone.
 #[derive(Deserialize)]
 struct MmdbRecord<'a> {
     #[serde(borrow)]
     country: Option<MmdbCode<'a>>,
-    #[serde(borrow, default)]
-    subdivisions: Vec<MmdbCode<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -98,20 +97,15 @@ impl GeoIp {
         Ok(())
     }
 
-    /// Resolve `ip` into coarse ISO country (and optional ISO 3166-2
-    /// subdivision) codes. Returns `None` when the IP is unmapped, private,
-    /// or lacks a valid ISO 3166-1 alpha-2 country code.
+    /// Resolve `ip` into its ISO 3166-1 country code, never finer. Returns
+    /// `None` when the IP is unmapped, private, or lacks a valid ISO 3166-1
+    /// alpha-2 country code.
     pub fn lookup(&self, ip: IpAddr) -> Option<ArkavoLocation> {
         let canonical = ip.to_canonical();
         let result = self.reader.lookup(canonical).ok()?;
         let record: MmdbRecord<'_> = result.decode().ok()??;
         let country = normalize_country(record.country?.iso_code?)?;
-        let region = record
-            .subdivisions
-            .first()
-            .and_then(|s| s.iso_code)
-            .and_then(|sub| normalize_subdivision(&country, sub));
-        Some(ArkavoLocation { country, region })
+        Some(ArkavoLocation { country })
     }
 }
 
@@ -125,19 +119,6 @@ fn normalize_country(raw: &str) -> Option<String> {
     }
 }
 
-/// ISO 3166-2 subdivision formatted as `<COUNTRY>-<SUB>` (e.g. `US-TX`).
-fn normalize_subdivision(country: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 6
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return None;
-    }
-    Some(format!("{country}-{}", trimmed.to_ascii_uppercase()))
-}
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -339,13 +320,12 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn resolves_country_and_subdivision_and_canonical_v6_mapped() {
+    fn resolves_the_country_alone_even_where_the_database_has_a_subdivision() {
         let geo = test_geo_ip();
         assert_eq!(
             geo.lookup(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
             Some(ArkavoLocation {
                 country: "US".into(),
-                region: Some("US-TX".into()),
             })
         );
         // IPv4-mapped IPv6 address must resolve identically.
@@ -354,23 +334,21 @@ mod tests {
             geo.lookup(IpAddr::V6(mapped)),
             Some(ArkavoLocation {
                 country: "US".into(),
-                region: Some("US-TX".into()),
             })
         );
-        // Country-only entry omits region and uppercases country code.
+        // A country-only entry resolves the same, uppercased.
         assert_eq!(
             geo.lookup(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))),
             Some(ArkavoLocation {
                 country: "GB".into(),
-                region: None,
             })
         );
-        // Lowercase database codes normalize to uppercase ISO 3166-1 / 3166-2.
+        // A lowercase code normalizes to uppercase ISO 3166-1; the entry's
+        // subdivision is never read.
         assert_eq!(
             geo.lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30))),
             Some(ArkavoLocation {
                 country: "DE".into(),
-                region: Some("DE-BY".into()),
             })
         );
     }
@@ -397,12 +375,10 @@ mod tests {
             geo.lookup(IpAddr::V6(v6)),
             Some(ArkavoLocation {
                 country: "NL".into(),
-                region: Some("NL-NH".into()),
             })
         );
         let us_tx = Some(ArkavoLocation {
             country: "US".into(),
-            region: Some("US-TX".into()),
         });
         let v4 = Ipv4Addr::new(203, 0, 113, 10);
         assert_eq!(geo.lookup(IpAddr::V4(v4)), us_tx);

@@ -272,7 +272,6 @@ async fn facts_endpoint_answers_only_entity_service_clients() {
         loc,
         ArkavoLocation {
             country: "US".into(),
-            region: Some("US-TX".into()),
         }
     );
 
@@ -549,7 +548,6 @@ async fn facts_endpoint_serves_a_live_account_and_never_a_deleted_one() {
     let exp = Utc::now().timestamp() + 3600;
     let loc = ArkavoLocation {
         country: "US".into(),
-        region: Some("US-TX".into()),
     };
     let age = ArkavoAgeRange {
         bracket: "18+".into(),
@@ -598,7 +596,7 @@ async fn facts_endpoint_serves_a_live_account_and_never_a_deleted_one() {
     assert_eq!(opened_loc["sub"], uid.to_string());
     assert_eq!(opened_loc["facts_id"], facts_id);
     assert_eq!(opened_loc["location"]["country"], "US");
-    assert_eq!(opened_loc["location"]["region"], "US-TX");
+    assert!(opened_loc["location"].get("region").is_none());
 
     // Non-destructive read: a second platform replica can fetch the same bundle.
     let (st, _) = send_json(
@@ -845,7 +843,7 @@ async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip
             .unwrap(),
     );
     assert_eq!(opened_loc_1["location"]["country"], "US");
-    assert_eq!(opened_loc_1["location"]["region"], "US-TX");
+    assert!(opened_loc_1["location"].get("region").is_none());
 
     // 3. Challenge replay is refused.
     let (st, _) = send_json(

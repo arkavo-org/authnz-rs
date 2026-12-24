@@ -631,7 +631,6 @@ mod tests {
 
         let loc = ArkavoLocation {
             country: "US".into(),
-            region: Some("US-TX".into()),
         };
         let loc_tdf = kas
             .sealer
@@ -642,7 +641,7 @@ mod tests {
         assert_eq!(opened_loc["sub"], uid.to_string());
         assert_eq!(opened_loc["facts_id"], "facts-123");
         assert_eq!(opened_loc["location"]["country"], "US");
-        assert_eq!(opened_loc["location"]["region"], "US-TX");
+        assert!(opened_loc["location"].get("region").is_none());
     }
 
     #[test]
