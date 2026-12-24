@@ -6,7 +6,9 @@
 //! ```
 //!
 //! `issuer` and `platform audience` default to `https://identity.example` and
-//! `https://platform.example`; a deployment passes its own.
+//! `https://platform.example`; a deployment passes its own. A verifier that
+//! pins the issuer (a client's public verify does) needs a file generated
+//! with its deployment's issuer.
 //!
 //! Writes `mldsa87-vectors.json` and prints its SHA-256:
 //! - an ML-DSA-87 key (COSE `alg` -50, AKP, RFC 9964) and a withdrawn ES256
@@ -267,6 +269,43 @@ fn sign1(
     } else {
         inner
     }
+}
+
+/// Re-sign a token's payload under its own protected header changed by
+/// `edit`, keeping its outer form: the CWT tag, or a tagged COSE_Sign1 (a
+/// credential attestation). Everything else in the header stays, so the
+/// change is the only reason to refuse.
+fn resign(
+    token: &[u8],
+    edit: impl FnOnce(&mut Header),
+    sign: impl FnOnce(&[u8]) -> Vec<u8>,
+) -> Vec<u8> {
+    let (cwt_tag, original) = match token.strip_prefix(&CWT_TAG_PREFIX[..]) {
+        Some(inner) => (true, CoseSign1::from_slice(inner).expect("COSE_Sign1")),
+        None => (
+            false,
+            CoseSign1::from_tagged_slice(token).expect("tagged COSE_Sign1"),
+        ),
+    };
+    let mut protected = original.protected.header.clone();
+    edit(&mut protected);
+    let rebuilt = CoseSign1Builder::new()
+        .protected(protected)
+        .payload(original.payload.expect("payload"))
+        .create_signature(b"", sign)
+        .build();
+    if cwt_tag {
+        [&CWT_TAG_PREFIX[..], &rebuilt.to_vec().expect("encode")].concat()
+    } else {
+        rebuilt.to_tagged_vec().expect("encode")
+    }
+}
+
+/// The token with its last signature byte changed.
+fn flipped(token: &[u8]) -> Vec<u8> {
+    let mut out = token.to_vec();
+    *out.last_mut().expect("token") ^= 0x01;
+    out
 }
 
 /// The payload of a CWT, to re-sign it under other headers.
@@ -660,10 +699,11 @@ fn main() {
         handle: HANDLE.into(),
         online_play: true,
     };
+    let game_bytes = game_token::mint(&game, &mldsa, &kid).unwrap();
     add(
         "game",
         "game CWT (application/game+cwt)",
-        &game_token::mint(&game, &mldsa, &kid).unwrap(),
+        &game_bytes,
         "phase2",
         "accept",
         None,
@@ -705,13 +745,10 @@ fn main() {
     );
 
     // Tokens a verifier must refuse.
-    let mut flipped = auth_token.clone();
-    let last = flipped.len() - 1;
-    flipped[last] ^= 0x01;
     add(
         "refuse_flipped_signature",
         "passkey auth CWT",
-        &flipped,
+        &flipped(&auth_token),
         "phase2",
         "refuse",
         Some("one signature byte changed"),
@@ -813,6 +850,49 @@ fn main() {
         Some(
             "ML-DSA-87 signature with context \"arkavo\": pure ML-DSA with the empty context only",
         ),
+    );
+
+    // The same refusals hold for every kind: a game token and a credential
+    // attestation, each with the rest of its header unchanged.
+    add(
+        "refuse_game_flipped_signature",
+        "game CWT (application/game+cwt)",
+        &flipped(&game_bytes),
+        "phase2",
+        "refuse",
+        Some("one signature byte changed"),
+    );
+    add(
+        "refuse_game_alg_ml_dsa_44_with_87_key",
+        "game CWT (application/game+cwt)",
+        &resign(
+            &game_bytes,
+            |h| h.alg = Some(coset::Algorithm::Assigned(iana::Algorithm::ML_DSA_44)),
+            |m| mldsa.cose_sign(m),
+        ),
+        "phase2",
+        "refuse",
+        Some("protected alg -48 names another algorithm than the key's -50"),
+    );
+    add(
+        "refuse_attestation_flipped_signature",
+        "passkey credential attestation (COSE_Sign1, tag 18)",
+        &flipped(&attestation_bytes),
+        "phase2",
+        "refuse",
+        Some("one signature byte changed"),
+    );
+    add(
+        "refuse_attestation_es256_header_with_akp_kid",
+        "passkey credential attestation (COSE_Sign1, tag 18)",
+        &resign(
+            &attestation_bytes,
+            |h| h.alg = Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)),
+            |m| es256.cose_sign(m),
+        ),
+        "phase1",
+        "refuse",
+        Some("ES256 header naming the ML-DSA-87 key's kid"),
     );
 
     let withdrawn = cwt::mint(&auth, &es256, &es_kid).unwrap();
