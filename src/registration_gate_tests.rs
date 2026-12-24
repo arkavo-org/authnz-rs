@@ -65,10 +65,6 @@ struct SeedParams {
     /// Whether the ticket carries the attested key, as tickets do since #195.
     #[serde(default)]
     bound: bool,
-    /// The attested key's DER SPKI, hex, and app id, instead of the seeded
-    /// ones.
-    public_key: Option<String>,
-    app_id: Option<String>,
 }
 
 /// The app and key a bound seeded ticket names.
@@ -89,12 +85,11 @@ async fn seed_ticket(
         issued_at: now,
         expires_at: now + params.expires_in.unwrap_or(300),
         binding: params.bound.then(|| crate::device_check::TicketBinding {
-            public_key: params.public_key.map_or_else(
-                || SEEDED_PUBLIC_KEY.to_vec(),
-                |hex| hex::decode(hex).unwrap(),
-            ),
-            app_id: params.app_id.unwrap_or_else(|| SEEDED_APP_ID.into()),
+            public_key: SEEDED_PUBLIC_KEY.to_vec(),
+            app_id: SEEDED_APP_ID.into(),
             app_env: crate::device_check::AppEnv::Production,
+            key_policy_verified: false,
+            validation_category: None,
         }),
     };
     store_registration_ticket(&app_state, &session, &ticket)
@@ -417,20 +412,6 @@ impl Ceremony {
             .get(&format!(
                 "/test-only/seed-ticket?key_id={}&bound=true",
                 self.key_id
-            ))
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    /// Make this session's ticket one for a real key: `key_id`, its DER SPKI
-    /// `public_key` and its `app_id`, as `register-attest` would.
-    pub(super) async fn seed_key(&mut self, key_id: &str, public_key: &[u8], app_id: &str) {
-        self.key_id = key_id.to_string();
-        let encoded: String = url::form_urlencoded::byte_serialize(key_id.as_bytes()).collect();
-        let response = self
-            .get(&format!(
-                "/test-only/seed-ticket?key_id={encoded}&bound=true&public_key={}&app_id={app_id}",
-                hex::encode(public_key)
             ))
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -940,18 +921,30 @@ async fn a_device_check_challenge_reads_the_account_by_the_token() {
     let Some(c) = Ceremony::begin().await else {
         return;
     };
-    let token = c.register().await;
-    let challenge = |name: String| {
+    let registration = c.register().await;
+    let user = c
+        .store
+        .get_user_by_name(&c.username)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = crate::test_helpers::auth_cwt_aged(&c.state, user.user_id, 0);
+    let challenge = |name: String, token: &str| {
         c.send(
             Request::builder()
                 .uri(format!("/device-check/challenge/{name}"))
-                .header("x-auth-token", &token),
+                .header("x-auth-token", token),
             Body::empty(),
         )
     };
 
-    assert_eq!(challenge(c.username.clone()).await.status(), StatusCode::OK);
-    let other = challenge(format!("{}-x", c.username)).await;
+    // The registration CWT (99 years) is not a sign-in.
+    let refused = challenge(c.username.clone(), &registration).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let named = challenge(c.username.clone(), &token).await;
+    assert_eq!(named.status(), StatusCode::OK);
+    let other = challenge(format!("{}-x", c.username), &token).await;
     assert_eq!(other.status(), StatusCode::BAD_REQUEST);
     let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
     assert_eq!(&body[..], b"User Not Found");
@@ -1037,6 +1030,8 @@ async fn a_registration_key_bound_already_never_refuses_the_registration() {
             counter: 7,
             app_id: SEEDED_APP_ID.into(),
             app_env: None,
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         })

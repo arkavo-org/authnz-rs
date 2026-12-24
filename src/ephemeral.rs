@@ -86,10 +86,8 @@ pub struct EphemeralStore {
     /// ceremony entries and never evicts unexpired markers.
     consumed: Arc<Mutex<HashMap<String, i64>>>,
     max_consumed_entries: usize,
-    /// Tests only: the local map stands in for Redis in the Redis-only calls
-    /// ([`Self::put_new_redis_only`], [`Self::take_redis_only`]). Always
-    /// false in a server.
-    local_stands_for_redis: bool,
+    /// See [`Self::requiring_redis`].
+    requires_redis: bool,
 }
 
 impl std::fmt::Debug for EphemeralStore {
@@ -113,8 +111,23 @@ impl EphemeralStore {
             max_local_entries: max_local_entries.max(1),
             consumed: Arc::new(Mutex::new(HashMap::new())),
             max_consumed_entries: MAX_CONSUMED_LOCAL_ENTRIES.min(max_local_entries.max(1) * 4),
-            local_stands_for_redis: false,
+            requires_redis: false,
         }
+    }
+
+    /// With `true`, [`Self::put_keyed`], [`Self::replace`],
+    /// [`Self::peek_either`] and [`Self::take`] are errors while Redis is
+    /// offline, and nothing is held in local memory.
+    pub(crate) fn requiring_redis(mut self, required: bool) -> Self {
+        self.requires_redis = required;
+        self
+    }
+
+    fn offline(&self, namespace: &str) -> Result<(), String> {
+        if self.requires_redis {
+            return Err(format!("Redis is offline ({namespace})"));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -128,26 +141,15 @@ impl EphemeralStore {
             max_local_entries: MAX_EPHEMERAL_LOCAL_ENTRIES,
             consumed: Arc::new(Mutex::new(HashMap::new())),
             max_consumed_entries: max_consumed_entries.max(1),
-            local_stands_for_redis: false,
+            requires_redis: false,
         }
     }
 
     /// Local-only store for tests (disconnected Redis client, never dialed).
-    /// The Redis-only calls fail on it, as on a server whose Redis is down.
     pub fn local_only() -> Self {
         let redis =
             fred::clients::RedisClient::new(fred::types::RedisConfig::default(), None, None, None);
         Self::new(redis)
-    }
-
-    /// [`Self::local_only`] whose local map stands in for Redis in the
-    /// Redis-only calls, so a test can reach the paths behind them.
-    #[cfg(test)]
-    pub(crate) fn local_only_standing_for_redis() -> Self {
-        Self {
-            local_stands_for_redis: true,
-            ..Self::local_only()
-        }
     }
 
     fn key(namespace: &str, id: &str) -> String {
@@ -232,8 +234,64 @@ impl EphemeralStore {
             self.lock_local().remove(&key);
             return Ok(());
         }
+        self.offline(namespace)?;
         self.insert_local(key, json, expires_at);
         Ok(())
+    }
+
+    /// What [`Self::put_keyed`] does while Redis is offline.
+    #[cfg(test)]
+    pub(crate) fn hold_locally<T: Serialize>(&self, namespace: &str, id: &str, value: &T) {
+        let expires_at = Utc::now().timestamp() + 60;
+        let envelope = StoredEnvelope {
+            expires_at,
+            payload: value,
+        };
+        let json = serde_json::to_string(&envelope).unwrap();
+        self.insert_local(Self::key(namespace, id), json, expires_at);
+    }
+
+    /// Overwrite `id`, in the store that holds it, only while it is present:
+    /// `false` when it is not, so a value deleted meanwhile is never brought
+    /// back.
+    pub async fn replace<T: Serialize>(
+        &self,
+        namespace: &str,
+        id: &str,
+        value: &T,
+        ttl_secs: i64,
+    ) -> Result<bool, String> {
+        let now = Utc::now().timestamp();
+        let expires_at = now.saturating_add(ttl_secs);
+        let json = serde_json::to_string(&StoredEnvelope {
+            expires_at,
+            payload: value,
+        })
+        .map_err(|e| format!("serialize failed: {e}"))?;
+        let key = Self::key(namespace, id);
+
+        if let Some(held) = self.lock_local().get_mut(&key)
+            && held.expires_at >= now
+        {
+            *held = LocalEntry { json, expires_at };
+            return Ok(true);
+        }
+        if !self.redis.is_connected() {
+            self.offline(namespace)?;
+            return Ok(false);
+        }
+        let written: Option<String> = self
+            .redis
+            .set(
+                &key,
+                json,
+                Some(fred::types::Expiration::EX(ttl_secs.max(1))),
+                Some(fred::types::SetOptions::XX),
+                false,
+            )
+            .await
+            .map_err(|e| format!("Redis SET XX failed ({namespace}): {e}"))?;
+        Ok(written.is_some())
     }
 
     /// Read `id` without consuming it. Returns `None` if absent or expired.
@@ -294,6 +352,7 @@ impl EphemeralStore {
             return Ok(Some(env.payload));
         }
         if !self.redis.is_connected() {
+            self.offline(namespace)?;
             return Ok(None);
         }
         let val: Option<String> = self
@@ -320,34 +379,26 @@ impl EphemeralStore {
     ) -> Result<Option<T>, String> {
         let key = Self::key(namespace, id);
         let now = Utc::now().timestamp();
-
-        if self.redis.is_connected() {
-            // Redis GETDEL is the sole authoritative redemption path when
-            // connected, avoiding split-brain double redemption across stores.
-            self.lock_local().remove(&key);
-            let val: Option<String> = self
+        // An item is in one store only, the one in use when it was put, so
+        // whichever holds it redeems it once: the map under its lock, Redis
+        // by GETDEL.
+        let local = self.lock_local().remove(&key).map(|entry| entry.json);
+        let found = match local {
+            Some(json) => Some(json),
+            None if self.redis.is_connected() => self
                 .redis
-                .getdel(&key)
+                .getdel::<Option<String>, _>(&key)
                 .await
-                .map_err(|e| format!("Redis GETDEL failed: {e}"))?;
-            if let Some(json) = val {
-                let env: OwnedEnvelope<T> =
-                    serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
-                return Ok((env.expires_at >= now).then_some(env.payload));
+                .map_err(|e| format!("Redis GETDEL failed: {e}"))?,
+            None => {
+                self.offline(namespace)?;
+                None
             }
-            return Ok(None);
-        }
-
-        let local_hit = self.lock_local().remove(&key);
-        if let Some(entry) = local_hit {
-            if entry.expires_at < now {
-                return Ok(None);
-            }
-            let env: OwnedEnvelope<T> =
-                serde_json::from_str(&entry.json).map_err(|e| format!("deserialize failed: {e}"))?;
-            return Ok((env.expires_at >= now).then_some(env.payload));
-        }
-        Ok(None)
+        };
+        let Some(json) = found else { return Ok(None) };
+        let env: OwnedEnvelope<T> =
+            serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
+        Ok((env.expires_at >= now).then_some(env.payload))
     }
 
     /// Delete `id` from both local fallback and Redis (best-effort on Redis).
@@ -357,86 +408,6 @@ impl EphemeralStore {
         if self.redis.is_connected() {
             let _: Result<(), _> = self.redis.del(&key).await;
         }
-    }
-
-    /// Store `value` under `id` for `ttl_secs` in Redis alone, only if `id`
-    /// is new (`SET NX EX`): `Ok(false)` when it exists. No in-memory
-    /// fallback: with Redis disconnected this is an error and nothing is
-    /// stored. For a namespace whose items must survive any one process and
-    /// never be redeemed twice across a reconnect.
-    pub async fn put_new_redis_only<T: Serialize>(
-        &self,
-        namespace: &str,
-        id: &str,
-        value: &T,
-        ttl_secs: i64,
-    ) -> Result<bool, String> {
-        let now = Utc::now().timestamp();
-        let ttl = ttl_secs.max(1);
-        let wrapper = StoredEnvelope {
-            expires_at: now.saturating_add(ttl),
-            payload: value,
-        };
-        let json = serde_json::to_string(&wrapper).map_err(|e| format!("serialize failed: {e}"))?;
-        let key = Self::key(namespace, id);
-        if self.redis.is_connected() {
-            let res: Option<String> = self
-                .redis
-                .set(
-                    &key,
-                    json,
-                    Some(fred::types::Expiration::EX(ttl)),
-                    Some(fred::types::SetOptions::NX),
-                    false,
-                )
-                .await
-                .map_err(|e| format!("Redis SET NX failed ({namespace}): {e}"))?;
-            return Ok(res.is_some());
-        }
-        if !self.local_stands_for_redis {
-            return Err(format!("Redis is not connected ({namespace})"));
-        }
-        let mut map = self.lock_local();
-        if map.get(&key).is_some_and(|e| e.expires_at >= now) {
-            return Ok(false);
-        }
-        map.insert(
-            key,
-            LocalEntry {
-                json,
-                expires_at: now.saturating_add(ttl),
-            },
-        );
-        Ok(true)
-    }
-
-    /// Atomically fetch and delete `id` from Redis alone (`GETDEL`). Exactly
-    /// one concurrent caller wins; `None` if absent or expired. With Redis
-    /// disconnected this is an error: an item put by
-    /// [`Self::put_new_redis_only`] is never in the local map.
-    pub async fn take_redis_only<T: DeserializeOwned>(
-        &self,
-        namespace: &str,
-        id: &str,
-    ) -> Result<Option<T>, String> {
-        let key = Self::key(namespace, id);
-        let now = Utc::now().timestamp();
-        let json = if self.redis.is_connected() {
-            self.redis
-                .getdel::<Option<String>, _>(&key)
-                .await
-                .map_err(|e| format!("Redis GETDEL failed ({namespace}): {e}"))?
-        } else if self.local_stands_for_redis {
-            self.lock_local().remove(&key).map(|e| e.json)
-        } else {
-            return Err(format!("Redis is not connected ({namespace})"));
-        };
-        let Some(json) = json else {
-            return Ok(None);
-        };
-        let env: OwnedEnvelope<T> =
-            serde_json::from_str(&json).map_err(|e| format!("deserialize failed: {e}"))?;
-        Ok((env.expires_at >= now).then_some(env.payload))
     }
 
     /// Record `id` as consumed for `ttl_secs`. Returns `Ok(true)` the first
@@ -680,129 +651,6 @@ mod tests {
             assert!(!err.contains("Secret-Pw-123"), "{err}");
             assert!(bad.is_empty() || !err.contains(bad), "{err}");
         }
-    }
-
-    #[tokio::test]
-    async fn without_redis_the_redis_only_calls_store_and_find_nothing() {
-        let store = EphemeralStore::local_only();
-        assert!(
-            store
-                .put_new_redis_only("test", "id", &"value", 60)
-                .await
-                .is_err()
-        );
-        // Nothing fell back to the local map, so no other call finds it.
-        assert_eq!(store.peek::<String>("test", "id").await.unwrap(), None);
-        assert!(store.take_redis_only::<String>("test", "id").await.is_err());
-        // An item the local fallback holds is never taken as a Redis-only one.
-        store.put_keyed("test", "id", &"local", 60).await.unwrap();
-        assert!(store.take_redis_only::<String>("test", "id").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_redis_only_item_is_put_once_and_taken_once() {
-        let store = EphemeralStore::local_only_standing_for_redis();
-        assert!(
-            store
-                .put_new_redis_only("test", "id", &"first", 60)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .put_new_redis_only("test", "id", &"second", 60)
-                .await
-                .unwrap()
-        );
-        let first: Option<String> = store.take_redis_only("test", "id").await.unwrap();
-        assert_eq!(first.as_deref(), Some("first"));
-        assert_eq!(
-            store.take_redis_only::<String>("test", "id").await.unwrap(),
-            None
-        );
-        // Taken, the id may be put again.
-        assert!(
-            store
-                .put_new_redis_only("test", "id", &"third", 60)
-                .await
-                .unwrap()
-        );
-    }
-
-    /// The Redis-only calls against a real Redis: `AUTHNZ_TEST_REDIS_URL`,
-    /// a throwaway instance (never production's). Skipped when unset.
-    #[tokio::test]
-    async fn the_redis_only_calls_against_a_real_redis() {
-        let Ok(url) = std::env::var("AUTHNZ_TEST_REDIS_URL") else {
-            return;
-        };
-        let config = fred::types::RedisConfig::from_url(&url).unwrap();
-        let client = fred::clients::RedisClient::new(config, None, None, None);
-        let _connection = client.connect();
-        client.wait_for_connect().await.unwrap();
-        let store = EphemeralStore::new(client.clone());
-        let ns = "test_redis_only";
-
-        // SET NX EX: put once, refused while it exists, in Redis alone.
-        let id = uuid::Uuid::new_v4().to_string();
-        assert!(
-            store
-                .put_new_redis_only(ns, &id, &"first", 60)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !store
-                .put_new_redis_only(ns, &id, &"second", 60)
-                .await
-                .unwrap()
-        );
-        let key = EphemeralStore::key(ns, &id);
-        let ttl: i64 = client.ttl(&key).await.unwrap();
-        assert!((1..=60).contains(&ttl), "ttl {ttl}");
-        assert!(store.lock_local().get(&key).is_none());
-
-        // GETDEL: taken once.
-        let first: Option<String> = store.take_redis_only(ns, &id).await.unwrap();
-        assert_eq!(first.as_deref(), Some("first"));
-        assert_eq!(
-            store.take_redis_only::<String>(ns, &id).await.unwrap(),
-            None
-        );
-
-        // Concurrent takes: exactly one wins.
-        let raced = uuid::Uuid::new_v4().to_string();
-        assert!(
-            store
-                .put_new_redis_only(ns, &raced, &"once", 60)
-                .await
-                .unwrap()
-        );
-        let (a, b) = tokio::join!(
-            store.take_redis_only::<String>(ns, &raced),
-            store.take_redis_only::<String>(ns, &raced)
-        );
-        assert_eq!(
-            [a.unwrap(), b.unwrap()]
-                .iter()
-                .filter(|t| t.is_some())
-                .count(),
-            1
-        );
-
-        // Redis expires it.
-        let brief = uuid::Uuid::new_v4().to_string();
-        assert!(
-            store
-                .put_new_redis_only(ns, &brief, &"brief", 1)
-                .await
-                .unwrap()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-        assert_eq!(
-            store.take_redis_only::<String>(ns, &brief).await.unwrap(),
-            None
-        );
     }
 
     #[tokio::test]

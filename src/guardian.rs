@@ -1,12 +1,14 @@
-//! Guardians: enrollment (`POST /guardians`), revocation
-//! (`DELETE /guardians/{id}`) and request authentication by
+//! Guardians: enrollment (`POST /guardians`), listing (`GET /guardians`),
+//! revocation (`DELETE /guardians/{id}`) and request authentication by
 //! `X-Guardian-Signature`. A Guardian may only latch a quarantine on, or
-//! appraise, its owner's agents. Contract: docs/agent-credentials-contract.md (v2).
+//! appraise, its owner's agents. Contract: docs/agent-credentials-contract.md (v3).
 
 use crate::AppState;
 use crate::agent::{AgentError, db_err};
 use crate::agent_state::validate_label;
-use crate::constants::{GUARDIAN_NAME_MAX_LEN, GUARDIAN_SIGNATURE_SKEW_SECONDS};
+use crate::constants::{
+    GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS, GUARDIAN_NAME_MAX_LEN, GUARDIAN_SIGNATURE_SKEW_SECONDS,
+};
 use crate::db::{DynamoDBError, Guardian};
 use axum::Json;
 use axum::extract::{Extension, Path};
@@ -45,7 +47,9 @@ const DOES_NOT_VERIFY: &str = "guardian signature does not verify";
 /// POST /guardians — the owner enrolls a Guardian's Ed25519 key, proving
 /// possession of it. A key enrolls once, across all owners and even after
 /// revocation (409); the proof names the enrolling owner, so nobody who
-/// merely learns a key (or a proof made for someone else) can claim it.
+/// merely learns a key (or a proof made for someone else) can claim it. It
+/// needs a passkey assertion from the last five minutes: a Guardian outlives
+/// every token, so a captured one must not add a Guardian of its thief's.
 pub async fn enroll_guardian(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
@@ -53,10 +57,17 @@ pub async fn enroll_guardian(
 ) -> Result<impl IntoResponse, AgentError> {
     refuse_guardian(&headers)?;
     let owner = crate::agent::authenticate_human(&app_state, &headers).await?;
+    let now = Utc::now().timestamp();
+    if !crate::oidc::within_age(owner.issued_at, now, GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS) {
+        return Err(AgentError::Unauthorized(format!(
+            "enrolling a guardian needs a passkey assertion from the last \
+             {GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS} s; sign in again"
+        )));
+    }
     validate_label("name", &req.name, GUARDIAN_NAME_MAX_LEN)?;
     let public_key = parse_guardian_key(&req.public_key)?;
     verify_enrollment_proof(owner.user_id, &public_key, req.proof.as_deref())?;
-    let guardian = Guardian::enrolling(owner.user_id, req.name, public_key, Utc::now().timestamp());
+    let guardian = Guardian::enrolling(owner.user_id, req.name, public_key, now);
     match app_state.db_store.create_guardian(&guardian).await {
         Ok(()) => Ok(Json(EnrollGuardianResponse {
             guardian_id: guardian.guardian_id,
@@ -66,6 +77,51 @@ pub async fn enroll_guardian(
         )),
         Err(e) => Err(db_err(e)),
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuardianListResponse {
+    pub guardians: Vec<GuardianInfo>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuardianInfo {
+    pub guardian_id: String,
+    pub name: String,
+    /// base64url (no padding), as enrolled.
+    pub public_key: String,
+    pub created_at: i64,
+    pub revoked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+}
+
+/// GET /guardians — the caller's Guardians, revoked ones included, so an
+/// owner can see who may quarantine and appraise their agents.
+pub async fn list_guardians(
+    Extension(app_state): Extension<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AgentError> {
+    refuse_guardian(&headers)?;
+    let owner = crate::agent::authenticate_human(&app_state, &headers).await?;
+    let guardians = app_state
+        .db_store
+        .list_guardians_of(&owner.user_id)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(GuardianListResponse {
+        guardians: guardians
+            .into_iter()
+            .map(|g| GuardianInfo {
+                guardian_id: g.guardian_id,
+                name: g.name,
+                public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(g.public_key),
+                created_at: g.created_at,
+                revoked: g.revoked_at.is_some(),
+                revoked_at: g.revoked_at,
+            })
+            .collect(),
+    }))
 }
 
 /// DELETE /guardians/:guardian_id — the enrolling owner revokes a Guardian.

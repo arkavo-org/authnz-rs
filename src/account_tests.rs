@@ -77,6 +77,8 @@ fn binding(device_id: &str, user_id: Uuid) -> DeviceBinding {
         counter: 0,
         app_id: "app".into(),
         app_env: Some(crate::device_check::AppEnv::Production),
+        key_policy_verified: false,
+        validation_category: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -650,4 +652,79 @@ async fn a_device_binding_keeps_its_app_environment() {
     let read = p.store.get_device_binding(&legacy).await.unwrap().unwrap();
     assert_eq!(read.app_env, None);
     assert_eq!(read.app_id, "app");
+}
+
+/// The client goes away once the account is gone but before the answer: the
+/// handler is dropped, and the deletion still runs to its end.
+#[tokio::test]
+async fn a_client_that_disconnects_leaves_no_deletion_without_its_sweep() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[READ]).await;
+    let agent = fresh_agent();
+    let did = crate::agent_plane_tests::did_key(&agent);
+    let (st, body) = p
+        .authorize(("X-Auth-Token", &cwt), authorize_body(&agent, "", false))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // `select!` drops the request as soon as the tombstone is there.
+    tokio::select! {
+        _ = delete_account(&app, &cwt) => {}
+        _ = async {
+            while p.store.get_account_deletion(&uid).await.unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+
+    let revoked = async {
+        loop {
+            let agent = p.store.get_agent_delegation(&did).await.unwrap().unwrap();
+            if agent.revoked_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), revoked)
+        .await
+        .expect("the deletion must go on without its client");
+    assert!(crate::account::sweep_is_scheduled(&uid));
+}
+
+/// The process that accepted the deletion stopped before its sweep: a
+/// retried request schedules it, and only one.
+#[tokio::test]
+async fn a_retried_deletion_schedules_a_sweep_that_was_lost() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[READ]).await;
+    let id = format!("{uid}.{}", "a".repeat(32));
+    p.store
+        .tombstone_account(&uid, &id, None, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    assert!(!crate::account::sweep_is_scheduled(&uid));
+
+    for _ in 0..2 {
+        let (st, body) = delete_account(&app, &cwt).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["deletion_id"], id);
+    }
+    assert!(crate::account::sweep_is_scheduled(&uid));
+
+    // A finished one is only reported.
+    let (done, cwt) = p.user(&[READ]).await;
+    p.store
+        .tombstone_account(&done, &format!("{done}.{}", "b".repeat(32)), None, 1)
+        .await
+        .unwrap();
+    p.store.complete_account_deletion(&done, 2).await.unwrap();
+    let (st, body) = delete_account(&app, &cwt).await;
+    assert_eq!(
+        (st, &body["status"]),
+        (StatusCode::ACCEPTED, &"completed".into())
+    );
+    assert!(!crate::account::sweep_is_scheduled(&done));
 }

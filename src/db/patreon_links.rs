@@ -3,21 +3,44 @@
 //!
 //! `identity_links` has no `user_id` index, so the `patreon_tokens` row is
 //! the only record of which `patreon#<sub>` and `patreon-campaign#<cid>`
-//! rows an account holds. Every removal reads that row consistently,
-//! deletes the rows it points to, and changes the `patreon_tokens` row
-//! last. A failure part way leaves the row in place, so a retry finds the
-//! rest; until then the link still materializes.
+//! rows an account holds. A link, a relink and an unlink each change that
+//! row and the rows it points to in one transaction. Done one by one, an
+//! interruption in between freed the `patreon#<sub>` row while the token row
+//! still materialized, so one Patreon membership counted for two accounts.
 
 use super::agent_state::{classify, n, s};
+use super::patreon_campaigns::campaign_link_pk;
 use super::{DynamoDBError, DynamoDBStore};
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::types::{Delete, Put, TransactWriteItem, Update};
 use uuid::Uuid;
 
 /// `provider` of a Patreon account link (`patreon#<patreon_user_id>`).
 pub(crate) const PATREON_PROVIDER: &str = "patreon";
 
-/// Reads of a `patreon_tokens` row an unlink makes before it gives up: a
-/// relink landing between the read and the delete is removed too.
-const UNLINK_ATTEMPTS: usize = 3;
+/// Transactions a link or an unlink tries before it gives up: a relink can
+/// land between the read and the write, and a row it points to can turn out
+/// to be another account's.
+const ATTEMPTS: usize = 5;
+
+/// The outcome of [`DynamoDBStore::write_patreon_link`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatreonLinkWrite {
+    Linked,
+    /// The Patreon account is linked to another account. Nothing changed.
+    HeldElsewhere,
+    /// The account's link is no longer the one read. Nothing changed.
+    Superseded,
+}
+
+/// Why a transaction changed nothing.
+enum Refused {
+    /// The indexes of the items whose condition failed.
+    Conditions(Vec<usize>),
+    /// Another write to one of the rows was under way; try again.
+    Busy,
+}
 
 /// What a `patreon_tokens` row says about the rows beside it. Read without
 /// the sealed tokens, so a row whose tokens do not parse can still be
@@ -75,118 +98,219 @@ impl DynamoDBStore {
         }))
     }
 
-    /// Delete the `<provider>#<subject>` link if it names `user_id`. A
-    /// missing row, or one naming another account, is not an error and is
-    /// left as it is.
-    pub async fn delete_identity_link_if_owned(
+    /// Delete an `identity_links` row, unless it is another account's (the
+    /// item's condition fails then). A missing row is not a failure.
+    fn delete_own_link_item(
         &self,
-        provider: &str,
-        subject: &str,
+        link_pk: String,
         user_id: &Uuid,
-    ) -> Result<(), DynamoDBError> {
-        let table = &self.identity_links_table;
-        let result = self
-            .client
-            .delete_item()
-            .table_name(table)
-            .key("link_pk", s(&format!("{provider}#{subject}")))
-            .condition_expression("user_id = :uid")
+    ) -> Result<TransactWriteItem, DynamoDBError> {
+        let delete = Delete::builder()
+            .table_name(&self.identity_links_table)
+            .key("link_pk", s(&link_pk))
+            .condition_expression("attribute_not_exists(link_pk) OR user_id = :uid")
             .expression_attribute_values(":uid", s(&user_id.to_string()))
-            .send()
-            .await;
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) => match classify(e, table) {
-                DynamoDBError::ConditionalConflict => Ok(()),
-                other => Err(other),
-            },
-        }
+            .build()
+            .map_err(|e| DynamoDBError::Internal(e.to_string()))?;
+        Ok(TransactWriteItem::builder().delete(delete).build())
     }
 
-    /// Delete the account's `patreon_tokens` row if it is still the link
-    /// read (same Patreon user, same `linked_at`). `Ok(false)` when it is
-    /// not: relinked or removed meanwhile.
-    async fn delete_patreon_link_if_current(
+    async fn transact(
         &self,
-        user_id: &Uuid,
-        link: &PatreonLinkRef,
-    ) -> Result<bool, DynamoDBError> {
-        let table = &self.patreon_tokens_table;
+        items: Vec<TransactWriteItem>,
+    ) -> Result<Result<(), Refused>, DynamoDBError> {
+        // The SDK gives each call one client token, so a retry after a lost
+        // reply is not a second write.
         let result = self
             .client
-            .delete_item()
-            .table_name(table)
-            .key("user_id", s(&user_id.to_string()))
-            .condition_expression("patreon_user_id = :pid AND linked_at = :la")
-            .expression_attribute_values(":pid", s(&link.patreon_user_id))
-            .expression_attribute_values(":la", n(link.linked_at))
+            .transact_write_items()
+            .set_transact_items(Some(items))
             .send()
             .await;
-        match result {
-            Ok(_) => Ok(true),
-            Err(e) => match classify(e, table) {
-                DynamoDBError::ConditionalConflict => Ok(false),
-                other => Err(other),
-            },
+        let Err(err) = result else { return Ok(Ok(())) };
+        if let SdkError::ServiceError(service) = &err {
+            match service.err() {
+                TransactWriteItemsError::TransactionCanceledException(canceled) => {
+                    let codes = canceled.cancellation_reasons();
+                    let having = |code: &str| {
+                        codes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| r.code() == Some(code))
+                            .map(|(i, _)| i)
+                            .collect::<Vec<_>>()
+                    };
+                    let failed = having("ConditionalCheckFailed");
+                    if !failed.is_empty() {
+                        return Ok(Err(Refused::Conditions(failed)));
+                    }
+                    if !having("TransactionConflict").is_empty() {
+                        return Ok(Err(Refused::Busy));
+                    }
+                }
+                TransactWriteItemsError::TransactionInProgressException(_) => {
+                    return Ok(Err(Refused::Busy));
+                }
+                _ => {}
+            }
         }
+        Err(classify(err, &self.patreon_tokens_table))
     }
 
-    /// Remove the account's Patreon link (#97): the `patreon#<sub>` row, the
-    /// `patreon-campaign#<cid>` row of a creator, then the `patreon_tokens`
-    /// row. Returns the link removed, `None` when there was none. A relink
-    /// that lands meanwhile is removed too, up to [`UNLINK_ATTEMPTS`] reads;
-    /// past that, `ConditionalConflict`.
+    /// The `identity_links` rows `held` that are the account's to delete,
+    /// for a transaction whose first `fixed` items are its own: `failed`
+    /// names those that turned out to be another account's.
+    fn drop_foreign(held: &mut Vec<String>, failed: &[usize], fixed: usize) {
+        let mut i = fixed;
+        held.retain(|_| {
+            i += 1;
+            !failed.contains(&(i - 1))
+        });
+    }
+
+    /// Remove the account's Patreon link (#97), all or nothing: the
+    /// `patreon_tokens` row, the `patreon#<sub>` row and a creator's
+    /// `patreon-campaign#<cid>` row. A row that is another account's stays.
+    /// Returns the link removed, `None` when there was none. A relink that
+    /// lands meanwhile is removed too, up to [`ATTEMPTS`] tries; past that,
+    /// `ConditionalConflict`.
     pub async fn unlink_patreon(
         &self,
         user_id: &Uuid,
     ) -> Result<Option<PatreonLinkRef>, DynamoDBError> {
         let mut last_seen = None;
-        for _ in 0..UNLINK_ATTEMPTS {
+        let mut foreign: Vec<String> = Vec::new();
+        for _ in 0..ATTEMPTS {
             let Some(link) = self.get_patreon_link_ref(user_id).await? else {
                 return Ok(last_seen);
             };
-            self.delete_identity_link_if_owned(PATREON_PROVIDER, &link.patreon_user_id, user_id)
-                .await?;
-            if let Some(cid) = link.campaign_id.as_deref() {
-                self.delete_patreon_campaign_owner(cid, user_id).await?;
+            // What was another account's may have come with a relink.
+            if last_seen.as_ref() != Some(&link) {
+                foreign.clear();
             }
-            if self.delete_patreon_link_if_current(user_id, &link).await? {
-                return Ok(Some(link));
+            let mut held = link.link_pks();
+            held.retain(|pk| !foreign.contains(pk));
+            let row = Delete::builder()
+                .table_name(&self.patreon_tokens_table)
+                .key("user_id", s(&user_id.to_string()))
+                .condition_expression("patreon_user_id = :pid AND linked_at = :la")
+                .expression_attribute_values(":pid", s(&link.patreon_user_id))
+                .expression_attribute_values(":la", n(link.linked_at))
+                .build()
+                .map_err(|e| DynamoDBError::Internal(e.to_string()))?;
+            let mut items = vec![TransactWriteItem::builder().delete(row).build()];
+            for pk in &held {
+                items.push(self.delete_own_link_item(pk.clone(), user_id)?);
+            }
+            match self.transact(items).await? {
+                Ok(()) => return Ok(Some(link)),
+                Err(Refused::Busy) => {}
+                Err(Refused::Conditions(failed)) => {
+                    let before = held.clone();
+                    Self::drop_foreign(&mut held, &failed, 1);
+                    foreign.extend(before.into_iter().filter(|pk| !held.contains(pk)));
+                }
             }
             last_seen = Some(link);
         }
         Err(DynamoDBError::ConditionalConflict)
     }
 
-    /// Before a link replaces the account's `patreon_tokens` row
-    /// (`previous`), give up what that row points to (#97): its campaign row
-    /// when the campaign owned changed, then its `patreon#<sub>` row when the
-    /// Patreon account changed. Otherwise both outlive the row, the only
-    /// pointer to them, and the old Patreon account 409s on every other
-    /// account. The campaign row goes first: a failure after it leaves the
-    /// old link whole bar that row, which its next live materialization
-    /// claims again.
-    pub async fn release_replaced_patreon_link(
+    /// Write the account's Patreon link, all or nothing: claim
+    /// `patreon#<sub>` (one account per Patreon account), put the
+    /// `patreon_tokens` row in place of `previous` (the row as the caller
+    /// read it), and give up what that one pointed to and this one does not
+    /// (#97): otherwise the old Patreon account would 409 on every other
+    /// account.
+    pub async fn write_patreon_link(
         &self,
-        user_id: &Uuid,
-        previous: &PatreonLinkRef,
-        patreon_user_id: &str,
-        campaign_id: Option<&str>,
-    ) -> Result<(), DynamoDBError> {
-        if let Some(old) = previous.campaign_id.as_deref()
-            && Some(old) != campaign_id
-        {
-            self.delete_patreon_campaign_owner(old, user_id).await?;
-        }
-        if previous.patreon_user_id != patreon_user_id {
-            self.delete_identity_link_if_owned(
-                PATREON_PROVIDER,
-                &previous.patreon_user_id,
-                user_id,
+        link: &crate::patreon::PatreonLink,
+        previous: Option<&PatreonLinkRef>,
+    ) -> Result<PatreonLinkWrite, DynamoDBError> {
+        let uid = s(&link.user_id.to_string());
+        let mut put = Put::builder()
+            .table_name(&self.patreon_tokens_table)
+            .set_item(self.patreon_link_put(link).get_item().clone());
+        put = match previous {
+            None => put.condition_expression("attribute_not_exists(user_id)"),
+            Some(previous) => put
+                .condition_expression("patreon_user_id = :pid AND linked_at = :la")
+                .expression_attribute_values(":pid", s(&previous.patreon_user_id))
+                .expression_attribute_values(":la", n(previous.linked_at)),
+        };
+        let put = put
+            .build()
+            .map_err(|e| DynamoDBError::Internal(e.to_string()))?;
+        let claim = Update::builder()
+            .table_name(&self.identity_links_table)
+            .key("link_pk", s(&patreon_link_pk(&link.patreon_user_id)))
+            .update_expression(
+                "SET user_id = :uid, provider = :provider, subject = :subject, linked_at = :now",
             )
-            .await?;
+            .condition_expression("attribute_not_exists(link_pk) OR user_id = :uid")
+            .expression_attribute_values(":uid", uid)
+            .expression_attribute_values(":provider", s(PATREON_PROVIDER))
+            .expression_attribute_values(":subject", s(&link.patreon_user_id))
+            .expression_attribute_values(":now", n(link.linked_at))
+            .build()
+            .map_err(|e| DynamoDBError::Internal(e.to_string()))?;
+
+        let kept = PatreonLinkRef {
+            patreon_user_id: link.patreon_user_id.clone(),
+            campaign_id: link.campaign_id.clone(),
+            role: link.role.clone(),
+            linked_at: link.linked_at,
         }
-        Ok(())
+        .link_pks();
+        let mut released = previous.map(PatreonLinkRef::link_pks).unwrap_or_default();
+        released.retain(|pk| !kept.contains(pk));
+
+        for _ in 0..ATTEMPTS {
+            let mut items = vec![
+                TransactWriteItem::builder().put(put.clone()).build(),
+                TransactWriteItem::builder().update(claim.clone()).build(),
+            ];
+            for pk in &released {
+                items.push(self.delete_own_link_item(pk.clone(), &link.user_id)?);
+            }
+            match self.transact(items).await? {
+                Ok(()) => return Ok(PatreonLinkWrite::Linked),
+                Err(Refused::Busy) => {}
+                Err(Refused::Conditions(failed)) if failed.contains(&1) => {
+                    return Ok(PatreonLinkWrite::HeldElsewhere);
+                }
+                Err(Refused::Conditions(failed)) if failed.contains(&0) => {
+                    // An earlier try may have been carried out after it was
+                    // reported as still in progress: then this is that link.
+                    let stored = self.get_patreon_link_ref(&link.user_id).await?;
+                    let ours = stored.is_some_and(|s| {
+                        s.patreon_user_id == link.patreon_user_id && s.linked_at == link.linked_at
+                    });
+                    return Ok(if ours {
+                        PatreonLinkWrite::Linked
+                    } else {
+                        PatreonLinkWrite::Superseded
+                    });
+                }
+                Err(Refused::Conditions(failed)) => {
+                    Self::drop_foreign(&mut released, &failed, 2);
+                }
+            }
+        }
+        Err(DynamoDBError::ConditionalConflict)
+    }
+}
+
+fn patreon_link_pk(patreon_user_id: &str) -> String {
+    format!("{PATREON_PROVIDER}#{patreon_user_id}")
+}
+
+impl PatreonLinkRef {
+    /// The keys of the `identity_links` rows this link points to.
+    fn link_pks(&self) -> Vec<String> {
+        std::iter::once(patreon_link_pk(&self.patreon_user_id))
+            .chain(self.campaign_id.as_deref().map(campaign_link_pk))
+            .collect()
     }
 }
 
@@ -296,8 +420,8 @@ mod tests {
             .unwrap();
     }
 
-    /// A retry after a failure part way finishes the job: the token row is
-    /// still there to say which rows remain.
+    /// A link whose account row is gone already (left by an interrupted
+    /// unlink of an older version) can still be unlinked.
     #[tokio::test]
     async fn unlink_finishes_after_a_partial_removal() {
         let Some(store) = local_store() else {
@@ -365,9 +489,15 @@ mod tests {
         );
     }
 
-    /// A relink to another Patreon account gives up the old account link and
-    /// the campaign the old link owned; a relink of the same account keeps
-    /// its link row.
+    async fn account_of(store: &DynamoDBStore, pid: &str) -> Option<Uuid> {
+        store
+            .get_identity_link(PATREON_PROVIDER, pid)
+            .await
+            .unwrap()
+    }
+
+    /// A relink of the same account keeps its rows; one to another Patreon
+    /// account gives up the old account link and the campaign it owned.
     #[tokio::test]
     async fn a_relink_releases_what_the_replaced_link_held() {
         let Some(store) = local_store() else {
@@ -375,60 +505,120 @@ mod tests {
         };
         let me = Uuid::new_v4();
         let (old_pid, new_pid, old_cid) = (unique('7'), unique('8'), unique('9'));
-        store
-            .link_identity(me, PATREON_PROVIDER, &old_pid)
-            .await
-            .unwrap();
-        assert!(
-            store
-                .put_patreon_campaign_owner(&old_cid, &me, 1)
-                .await
-                .unwrap()
+        let first = link(me, &old_pid, Some(&old_cid));
+        assert_eq!(
+            store.write_patreon_link(&first, None).await.unwrap(),
+            PatreonLinkWrite::Linked
         );
         store
-            .put_patreon_link(&link(me, &old_pid, Some(&old_cid)))
+            .put_patreon_campaign_owner(&old_cid, &me, 1)
             .await
             .unwrap();
-
         let previous = store.get_patreon_link_ref(&me).await.unwrap().unwrap();
 
-        // Same Patreon account, same campaign: nothing released.
-        store
-            .release_replaced_patreon_link(&me, &previous, &old_pid, Some(&old_cid))
-            .await
-            .unwrap();
+        let mut again = first.clone();
+        again.linked_at = 2;
         assert_eq!(
             store
-                .get_identity_link(PATREON_PROVIDER, &old_pid)
+                .write_patreon_link(&again, Some(&previous))
                 .await
                 .unwrap(),
-            Some(me)
+            PatreonLinkWrite::Linked
         );
+        assert_eq!(account_of(&store, &old_pid).await, Some(me));
         assert_eq!(owner_of(&store, &old_cid).await, Some(me));
 
-        // Another Patreon account owning no campaign: both released.
-        store
-            .link_identity(me, PATREON_PROVIDER, &new_pid)
-            .await
-            .unwrap();
-        store
-            .release_replaced_patreon_link(&me, &previous, &new_pid, None)
-            .await
-            .unwrap();
+        let previous = store.get_patreon_link_ref(&me).await.unwrap().unwrap();
+        let mut other = link(me, &new_pid, None);
+        other.linked_at = 3;
         assert_eq!(
             store
-                .get_identity_link(PATREON_PROVIDER, &old_pid)
+                .write_patreon_link(&other, Some(&previous))
                 .await
                 .unwrap(),
-            None
+            PatreonLinkWrite::Linked
         );
-        assert_eq!(
-            store
-                .get_identity_link(PATREON_PROVIDER, &new_pid)
-                .await
-                .unwrap(),
-            Some(me)
-        );
+        assert_eq!(account_of(&store, &old_pid).await, None);
+        assert_eq!(account_of(&store, &new_pid).await, Some(me));
         assert_eq!(owner_of(&store, &old_cid).await, None);
+    }
+
+    /// A link that is refused changes nothing: not when the Patreon account
+    /// is another account's, nor when the link it replaces has changed.
+    #[tokio::test]
+    async fn a_refused_link_changes_nothing() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let (mine, theirs, free) = (unique('7'), unique('8'), unique('6'));
+        for (user, pid) in [(me, &mine), (other, &theirs)] {
+            store
+                .write_patreon_link(&link(user, pid, None), None)
+                .await
+                .unwrap();
+        }
+        let current = store.get_patreon_link_ref(&me).await.unwrap().unwrap();
+        let mut stale = current.clone();
+        stale.linked_at = 99;
+
+        for (pid, previous, expected) in [
+            (&theirs, Some(&current), PatreonLinkWrite::HeldElsewhere),
+            (&free, Some(&stale), PatreonLinkWrite::Superseded),
+            (&free, None, PatreonLinkWrite::Superseded),
+        ] {
+            let mut new = link(me, pid, None);
+            new.linked_at = 5;
+            assert_eq!(
+                store.write_patreon_link(&new, previous).await.unwrap(),
+                expected
+            );
+            assert_eq!(
+                store.get_patreon_link_ref(&me).await.unwrap().as_ref(),
+                Some(&current)
+            );
+            assert_eq!(account_of(&store, &mine).await, Some(me));
+            assert_eq!(account_of(&store, &theirs).await, Some(other));
+            assert_eq!(account_of(&store, &free).await, None);
+        }
+    }
+
+    /// A row the link points to that is another account's (left by the
+    /// step-by-step unlink of older versions) neither blocks an unlink or a
+    /// relink nor goes with it.
+    #[tokio::test]
+    async fn another_accounts_row_neither_blocks_nor_goes() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let (pid, cid, new_pid) = (unique('7'), unique('9'), unique('8'));
+        store
+            .link_identity(other, PATREON_PROVIDER, &pid)
+            .await
+            .unwrap();
+        store
+            .put_patreon_campaign_owner(&cid, &other, 1)
+            .await
+            .unwrap();
+        let broken = link(me, &pid, Some(&cid));
+
+        store.put_patreon_link(&broken).await.unwrap();
+        assert!(store.unlink_patreon(&me).await.unwrap().is_some());
+        assert_eq!(store.get_patreon_link_ref(&me).await.unwrap(), None);
+
+        store.put_patreon_link(&broken).await.unwrap();
+        let previous = store.get_patreon_link_ref(&me).await.unwrap().unwrap();
+        assert_eq!(
+            store
+                .write_patreon_link(&link(me, &new_pid, None), Some(&previous))
+                .await
+                .unwrap(),
+            PatreonLinkWrite::Linked
+        );
+        assert_eq!(account_of(&store, &new_pid).await, Some(me));
+
+        assert_eq!(account_of(&store, &pid).await, Some(other));
+        assert_eq!(owner_of(&store, &cid).await, Some(other));
     }
 }

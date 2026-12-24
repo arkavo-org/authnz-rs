@@ -1,6 +1,6 @@
 [package]
 name = "authnz-rs"
-version = "0.57.1"
+version = "0.61.1"
 edition = "2024"
 license = "BSD-2"
 rust-version = "1.95"  # raised from 1.91.1 for didwebvh-rs (webvh feature)
@@ -19,7 +19,9 @@ fred = { version = "9.0" }
 tokio-rustls = "0.26"
 rustls = "0.23"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto"] }
+# 0.1.22: header_read_timeout also covers HTTP version detection, so a client that
+# connects and sends nothing is closed (edge.rs HEADER_READ_TIMEOUT).
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto"] }
 # HTTP/3 support (optional - enable with "http3" feature)
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
@@ -88,7 +90,7 @@ http3 = ["h3", "h3-quinn", "quinn", "http-body", "http-body-util"]
 webvh = ["dep:didwebvh-rs"]
 
 [dev-dependencies]
-# Paused clock for the request-timeout test (edge.rs).
+# Paused clock for the timeout tests (edge.rs, main.rs).
 tokio = { version = "1.47", features = ["test-util"] }
 # HTTP/2 client for the request-header limit test (already in the tree via hyper).
 h2 = "0.4"

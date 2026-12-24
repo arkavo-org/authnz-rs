@@ -1028,7 +1028,7 @@ async fn a_renewal_sees_a_term_paid_since_the_last_mint() {
                 .entitlements
         }
     };
-    let load = |recheck| crate::publishing::load_sources(&f.state, Some(account), recheck);
+    let load = |recheck| crate::publishing::load_sources(&f.state, Some(account), None, recheck);
     assert!(pass(load(false).await.unwrap()).await.is_empty());
     f.subscribe(&account);
     // An ordinary mint within the cache window still says no.

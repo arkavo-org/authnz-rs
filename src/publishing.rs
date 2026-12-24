@@ -197,10 +197,12 @@ pub(crate) enum Sources {
 /// account is not suspended) or online play (no App Store pass grants it);
 /// the subscription lookup is not made when an App Store pass already grants
 /// online play. `recheck`: this mint is a renewal, which may
-/// ask again about a subscription cached as "none".
+/// ask again about a subscription cached as "none". `known` is the state this
+/// mint already read with the account row; without it the row is read here.
 pub(crate) async fn load_sources(
     app_state: &AppState,
     user_id: Option<Uuid>,
+    known: Option<&PublishingState>,
     recheck: bool,
 ) -> Result<Sources, DeriveError> {
     let nothing = |state| Sources::Read {
@@ -214,11 +216,13 @@ pub(crate) async fn load_sources(
     };
     let app_store_cfg = app_state.app_store.as_ref().as_ref();
     let market = app_state.market.as_ref().as_ref();
-    if app_store_cfg.is_none() && market.is_none() {
-        return Ok(Sources::Unread);
-    }
-    let Some(state) = read_state(app_state, &user_id).await? else {
-        return Ok(nothing(None));
+    let state = match known {
+        Some(state) => state.clone(),
+        None if app_store_cfg.is_none() && market.is_none() => return Ok(Sources::Unread),
+        None => match read_state(app_state, &user_id).await? {
+            Some(state) => state,
+            None => return Ok(nothing(None)),
+        },
     };
     let now = Utc::now().timestamp();
     let granted = |grant| {
@@ -296,14 +300,25 @@ pub(crate) async fn derived_entitlements(
         .unwrap_or_default()
 }
 
-/// [`derived_entitlements`] with a failure returned, not withheld:
-/// `GET /entities` answers it with a 5xx.
+/// [`try_derived_from`] without a state already read, for tests.
+#[cfg(test)]
 pub(crate) async fn try_derived_entitlements(
     app_state: &AppState,
     user_id: Option<Uuid>,
     snap: Option<&ArkavoPatreon>,
 ) -> Result<Vec<String>, DeriveError> {
-    let sources = load_sources(app_state, user_id, false).await?;
+    try_derived_from(app_state, user_id, snap, None).await
+}
+
+/// The derived entitlements with a failure returned, not withheld:
+/// `GET /entities` answers it with a 5xx. `known` as in [`load_sources`].
+pub(crate) async fn try_derived_from(
+    app_state: &AppState,
+    user_id: Option<Uuid>,
+    snap: Option<&ArkavoPatreon>,
+    known: Option<&PublishingState>,
+) -> Result<Vec<String>, DeriveError> {
+    let sources = load_sources(app_state, user_id, known, false).await?;
     derive(app_state, user_id, snap, sources).await?.complete()
 }
 

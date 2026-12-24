@@ -61,7 +61,7 @@ async fn authorize_challenge_token_refresh_revoke() {
             &json!({"agent_did": did, "name": "it-agent", "entitlements": [
                 "https://arkavo.ai/attr/tdf/value/decrypt",
                 "https://arkavo.ai/attr/action/value/read"
-            ], "swarm": "it-kit"}),
+            ], "swarm": "it-kit", "proof": owner_proof(&sk, SEED_USER_ID)}),
         )
         .send()
         .await
@@ -288,6 +288,22 @@ fn guardian_enrollment_proof(owner: &str, guardian: &SigningKey) -> (String, Str
     (public_key, proof)
 }
 
+/// `<unix_ts>.<signature>` by the agent key over `message(unix_ts)`: the
+/// form of every proof an agent sends (contract v3).
+fn agent_proof(sk: &SigningKey, message: impl Fn(i64) -> String) -> String {
+    let ts = chrono::Utc::now().timestamp();
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sk.sign(message(ts).as_bytes()).to_bytes());
+    format!("{ts}.{sig}")
+}
+
+/// The agent key's agreement to act for `owner`
+/// (`src/agent_owner.rs::owner_message`).
+fn owner_proof(sk: &SigningKey, owner: &str) -> String {
+    let did = did_key(sk);
+    agent_proof(sk, |ts| format!("arkavo-agent-owner\n{owner}\n{did}\n{ts}"))
+}
+
 /// A Guardian-signed POST of `body` to `path` (contract v2 signing input).
 async fn guardian_post(
     client: &reqwest::Client,
@@ -327,12 +343,14 @@ async fn quarantine_stops_issuance_and_only_a_guardian_re_appraises() {
                "swarm": "kit-e2e", "short_lived": true})
     };
 
-    // The operator authorizes a short-lived agent: the owner's bootstrap
-    // appraisal makes it eligible at state_version 1.
+    // The operator authorizes a short-lived agent, whose key agrees to it:
+    // the owner's bootstrap appraisal makes it eligible at state_version 1.
+    let mut agreed = authorize(&a1);
+    agreed["proof"] = json!(owner_proof(&a1, SEED_USER_ID));
     let r = client
         .post(format!("{base}/agents/authorize"))
         .header("X-Auth-Token", fresh_human_cwt())
-        .json(&authorize(&a1))
+        .json(&agreed)
         .send()
         .await
         .unwrap();
@@ -345,6 +363,7 @@ async fn quarantine_stops_issuance_and_only_a_guardian_re_appraises() {
         ),
         (Some("eligible"), Some(1))
     );
+    assert_eq!(authorized["confirmed"], true);
 
     // Its token carries the state version and swarm and lives five minutes.
     let r = mint(&client, &base, &a1).await;
@@ -420,6 +439,34 @@ async fn quarantine_stops_issuance_and_only_a_guardian_re_appraises() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+    // This one learns its owner from identity, then agrees.
+    let did2 = did_key(&a2);
+    let ask = agent_proof(&a2, |ts| format!("arkavo-agent-claim\n{did2}\n{ts}"));
+    let r = client
+        .post(format!("{base}/agents/claim"))
+        .json(&json!({"agent_did": did2, "proof": ask}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let claim: Value = r.json().await.unwrap();
+    assert_eq!(
+        (claim["owner"].as_str(), claim["confirmed"].as_bool()),
+        (Some(SEED_USER_ID), Some(false))
+    );
+    let r = client
+        .post(format!("{base}/agents/confirm"))
+        .json(&json!({"agent_did": did2, "owner": SEED_USER_ID,
+                      "proof": owner_proof(&a2, SEED_USER_ID)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let claim: Value = r.json().await.unwrap();
+    assert_eq!(
+        (claim["state"].as_str(), claim["confirmed"].as_bool()),
+        (Some("eligible"), Some(true))
+    );
     assert_eq!(mint(&client, &base, &a2).await.status(), 200);
 
     // Owner recovery, citing the incident: the key is unassessed, and the

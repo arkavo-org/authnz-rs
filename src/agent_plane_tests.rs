@@ -45,6 +45,8 @@ pub(crate) fn router(state: AppState) -> Router {
             get(crate::agent::generate_agent_challenge),
         )
         .route("/agents/token", post(crate::agent::issue_agent_token))
+        .route("/agents/claim", post(crate::agent_owner::read_claim))
+        .route("/agents/confirm", post(crate::agent_owner::confirm_owner))
         .route(
             "/agents/:did/quarantine",
             post(crate::agent_state::quarantine_agent),
@@ -58,7 +60,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/agents/:did/appraisal",
             post(crate::agent_state::appraise_agent),
         )
-        .route("/guardians", post(crate::guardian::enroll_guardian))
+        .route(
+            "/guardians",
+            get(crate::guardian::list_guardians).post(crate::guardian::enroll_guardian),
+        )
         .route(
             "/guardians/:guardian_id",
             delete(crate::guardian::revoke_guardian),
@@ -1671,7 +1676,7 @@ async fn an_expired_delegation_does_not_clear_the_latch() {
 }
 
 #[tokio::test]
-async fn refusal_bodies_are_contract_v2() {
+async fn refusal_bodies_are_contract_v3() {
     let Some(p) = Plane::new().await else { return };
     let (owner, cwt) = p.user(&[READ]).await;
     let auth = ("X-Auth-Token", cwt.as_str());
@@ -1706,7 +1711,7 @@ async fn refusal_bodies_are_contract_v2() {
         StatusCode::OK
     );
 
-    // The texts are pinned in docs/agent-credentials-contract.md v2; edge
+    // The texts are pinned in docs/agent-credentials-contract.md v3; edge
     // matches them byte for byte.
     let refused = |text: &str| (StatusCode::FORBIDDEN, json!(text));
     assert_eq!(
@@ -1760,6 +1765,26 @@ async fn refusal_bodies_are_contract_v2() {
         refused(
             "Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again"
         )
+    );
+    // A claim that waits for the agent's key.
+    let mut enforcing = p.state.clone();
+    enforcing.agent_owner_proof = crate::agent_owner::Mode::Enforce;
+    let waiting = Plane {
+        app: router(enforcing.clone()),
+        state: enforcing,
+        store: p.store.clone(),
+    };
+    let claimed = fresh_agent();
+    assert_eq!(
+        waiting
+            .authorize(auth, authorize_body(&claimed, "kit-1", false))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        waiting.mint(&claimed).await,
+        refused("Forbidden: agent has not confirmed its owner")
     );
 }
 
@@ -2763,6 +2788,18 @@ async fn guardians_get_403_everywhere_but_quarantine_and_appraisal() {
         ),
         (
             "POST",
+            "/agents/claim".into(),
+            "/agents/claim".into(),
+            Some(json!({"agent_did": did, "proof": "1.AA"}).to_string()),
+        ),
+        (
+            "POST",
+            "/agents/confirm".into(),
+            "/agents/confirm".into(),
+            Some(json!({"agent_did": did, "owner": Uuid::nil(), "proof": "1.AA"}).to_string()),
+        ),
+        (
+            "POST",
             format!("/agents/{agent}/recover"),
             format!("/agents/{agent}/recover"),
             Some(json!({"incident": "g-inc-1"}).to_string()),
@@ -2782,6 +2819,7 @@ async fn guardians_get_403_everywhere_but_quarantine_and_appraisal() {
                     .to_string(),
             ),
         ),
+        ("GET", "/guardians".into(), "/guardians".into(), None),
         (
             "DELETE",
             format!("/guardians/{gid}"),
@@ -3001,6 +3039,73 @@ async fn a_public_key_enrolls_only_once_whoever_the_owner() {
             .await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
     }
+}
+
+/// A Guardian outlives every token, so a captured one more than five
+/// minutes from its passkey assertion (a renewed one included) adds none.
+#[tokio::test]
+async fn enrolling_a_guardian_needs_a_fresh_assertion() {
+    let Some(p) = Plane::new().await else { return };
+    let (owner, _) = p.user(&[READ]).await;
+    let gsk = fresh_agent();
+    let old = crate::test_helpers::auth_cwt_aged(&p.state, owner, 301);
+    let (st, body) = p
+        .post_json(
+            "/guardians",
+            ("X-Auth-Token", &old),
+            enroll_body(owner, &gsk, "pager"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    let recent = crate::test_helpers::auth_cwt_aged(&p.state, owner, 290);
+    p.enroll_guardian(owner, &recent, &gsk).await;
+}
+
+/// The owner sees every Guardian they enrolled, revoked ones marked, and
+/// nobody else's.
+#[tokio::test]
+async fn an_owner_lists_their_guardians() {
+    let Some(p) = Plane::new().await else { return };
+    let (owner, cwt) = p.user(&[READ]).await;
+    let (other, other_cwt) = p.user(&[READ]).await;
+    let list = |cwt: String| {
+        p.send(
+            Request::get("/guardians")
+                .header("X-Auth-Token", cwt)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        list(cwt.clone()).await,
+        (StatusCode::OK, json!({"guardians": []}))
+    );
+
+    let (kept, gone) = (fresh_agent(), fresh_agent());
+    let kept_id = p.enroll_guardian(owner, &cwt, &kept).await;
+    let gone_id = p.enroll_guardian(owner, &cwt, &gone).await;
+    p.enroll_guardian(other, &other_cwt, &fresh_agent()).await;
+    assert_eq!(p.revoke_guardian(&cwt, &gone_id).await.0, 204);
+
+    let (st, body) = list(cwt).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let guardians = body["guardians"].as_array().unwrap();
+    assert_eq!(guardians.len(), 2, "{body}");
+    let of = |id: &str| guardians.iter().find(|g| g["guardian_id"] == id).unwrap();
+    assert_eq!(of(&kept_id)["revoked"], false);
+    assert_eq!(of(&kept_id)["name"], "pager");
+    assert_eq!(
+        of(&kept_id)["public_key"],
+        b64url(kept.verifying_key().as_bytes())
+    );
+    assert!(of(&kept_id).get("revoked_at").is_none());
+    assert_eq!(of(&gone_id)["revoked"], true);
+    assert!(of(&gone_id)["revoked_at"].is_i64());
+
+    let (st, _) = p
+        .send(Request::get("/guardians").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

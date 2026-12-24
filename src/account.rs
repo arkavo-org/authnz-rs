@@ -37,7 +37,9 @@
 //!
 //! The sweep is idempotent. A failed one is retried
 //! ([`ACCOUNT_DELETION_RETRY_SECONDS`]), and every unfinished deletion is
-//! resumed at startup.
+//! resumed at startup. An accepted deletion runs in its own task, so a client
+//! that disconnects never leaves one without its sweep; a repeated request
+//! for a pending deletion schedules the sweep if this process has none.
 
 use crate::AppState;
 use crate::apple_tokens::{AppleTokenError, AppleTokens};
@@ -187,14 +189,49 @@ pub async fn delete_account(
     }
 
     let db = &app_state.db_store;
-    // A retry after the deletion was accepted: report it, unchanged.
+    // A retry after the deletion was accepted: report it, unchanged. Make
+    // sure its sweep is on its way too: the process that accepted it may
+    // have stopped before the sweep ran, and only a restart resumes it there.
     if let Some(existing) = db.get_account_deletion(&user_id).await? {
+        if existing.state == DeletionState::Pending {
+            ensure_sweep(&app_state, &patreon, &apple, &existing, now);
+        }
         return Ok(accepted(&existing));
     }
     let Some(user) = db.get_user_by_id(&user_id).await? else {
         return Err(AccountError::Unauthorized("account does not exist".into()));
     };
-    let handle = user.handle;
+    // Its own task: from the tombstone on, the deletion must run to its end
+    // whether or not the client is still there. A handler is dropped when its
+    // client disconnects, which would leave the account deleted and nothing
+    // scheduled to remove what it held.
+    let deletion = tokio::spawn(accept_deletion(
+        app_state,
+        patreon,
+        apple,
+        user_id,
+        user.handle,
+        now,
+    ))
+    .await
+    .map_err(|e| {
+        error!("Account deletion task for {user_id} failed: {e}");
+        AccountError::Internal
+    })??;
+    Ok(accepted(&deletion))
+}
+
+/// Tombstone the account, schedule its sweep and do at once what must not
+/// wait for it. Never cancelled by the client (see [`delete_account`]).
+async fn accept_deletion(
+    app_state: AppState,
+    patreon: PatreonState,
+    apple: AppleTokens,
+    user_id: Uuid,
+    handle: String,
+    now: i64,
+) -> Result<AccountDeletion, AccountError> {
+    let db = &app_state.db_store;
     let deletion_id = new_deletion_id(&user_id).map_err(|e| {
         error!("No randomness for a deletion id: {e}");
         AccountError::Internal
@@ -209,12 +246,18 @@ pub async fn delete_account(
         .await?
     {
         Tombstoned::Created(d) => d,
-        // Lost a race with a concurrent request for the same account.
-        Tombstoned::AlreadyDeleted(d) => return Ok(accepted(&d)),
+        // This call's own write, applied by an SDK attempt whose reply was
+        // lost: the retry saw the tombstone it had just written.
+        Tombstoned::AlreadyDeleted(d) if d.deletion_id == deletion_id => d,
+        // Lost a race with a concurrent request for the same account, which
+        // schedules the sweep.
+        Tombstoned::AlreadyDeleted(d) => return Ok(d),
         Tombstoned::NotFound => {
             return Err(AccountError::Unauthorized("account does not exist".into()));
         }
     };
+    // First, so that nothing below can keep it from being scheduled.
+    ensure_sweep(&app_state, &patreon, &apple, &deletion, now);
     // The deletion id is a bearer secret for the status endpoint: not logged.
     info!("audit account_deletion outcome=accepted user_id={user_id}");
 
@@ -231,15 +274,67 @@ pub async fn delete_account(
     if let Err(e) = db.revoke_and_scrub_delegations_of(&user_id, now).await {
         warn!("Revoking the agents of deleted account {user_id} failed (sweep retries): {e}");
     }
+    Ok(deletion)
+}
 
+/// Accounts whose sweep this process has scheduled and not finished, so a
+/// repeated request never starts a second one.
+static SWEEPING: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A place in [`SWEEPING`], given up when the sweep's task ends however it
+/// ends.
+struct Sweeping(Uuid);
+
+impl Sweeping {
+    /// `None` when this process already has a sweep for the account.
+    fn claim(user_id: Uuid) -> Option<Self> {
+        let first = SWEEPING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(user_id);
+        // Built only for the first claim, with the lock released: dropping a
+        // `Sweeping` takes the lock and gives the claim up.
+        first.then(|| Self(user_id))
+    }
+}
+
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        SWEEPING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Whether this process has a sweep scheduled for the account.
+#[cfg(test)]
+pub(crate) fn sweep_is_scheduled(user_id: &Uuid) -> bool {
+    SWEEPING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(user_id)
+}
+
+/// Schedule the sweep of `deletion` for the end of its grace, unless this
+/// process already has. Another instance may run one too: a sweep is
+/// idempotent.
+fn ensure_sweep(
+    app_state: &AppState,
+    patreon: &PatreonState,
+    apple: &AppleTokens,
+    deletion: &AccountDeletion,
+    now: i64,
+) {
+    let delay = deletion.deleted_at + ACCOUNT_DELETION_GRACE_SECONDS - now;
     schedule_sweep(
         app_state.db_store.clone(),
-        patreon,
-        apple,
-        user_id,
-        ACCOUNT_DELETION_GRACE_SECONDS,
+        patreon.clone(),
+        apple.clone(),
+        deletion.user_id,
+        delay,
     );
-    Ok(accepted(&deletion))
 }
 
 fn accepted(d: &AccountDeletion) -> Response {
@@ -283,25 +378,24 @@ pub(crate) async fn sweep(
     }
     db.delete_patreon_link(uid).await?;
     patreon.cache.invalidate(*uid).await;
-    let links = db.delete_identity_links_of(uid).await?;
-    // Kept, revoked as of the deletion: the status route already reports
-    // them revoked from the tombstone on, with this same time (#104).
-    let passkeys = db.revoke_passkey_links_of(uid, deletion.deleted_at).await?;
-    // Kept and retired, never deleted: a freed route id could be claimed by
-    // a recipient of the owner's files (#148).
-    let routes = db
-        .retire_owner_kas_routes_of(uid, deletion.deleted_at)
-        .await?;
+    // Passkey index rows are kept, revoked as of the deletion: the status
+    // route already reports them revoked from the tombstone on, with this
+    // same time (#104). Owner-KAS routes are kept and retired (#148).
+    let links = db.clear_identity_links_of(uid, deletion.deleted_at).await?;
     let devices = db.delete_device_bindings_of(uid).await?;
+    // Not found by the link step: the registrations item names no account.
+    let moderator_phones = db.remove_moderator_push_of(uid).await?;
     let agents = db.revoke_and_scrub_delegations_of(uid, now).await?;
     let guardians = db.revoke_and_scrub_guardians_of(uid, now).await?;
     // Last: a deletion that stops here holds nothing but the sealed tokens
     // it still has to revoke.
     let apple_tokens = revoke_apple_tokens(db, apple, uid).await?;
     info!(
-        "audit account_deletion outcome=swept user_id={uid} identity_links={links} \
-         passkeys={passkeys} owner_kas_routes={routes} device_bindings={devices} agents={agents} guardians={guardians} \
-         apple_tokens={apple_tokens}"
+        "audit account_deletion outcome=swept user_id={uid} identity_links={} \
+         passkeys={} owner_kas_routes={} device_bindings={devices} \
+         moderator_phones={moderator_phones} agents={agents} guardians={guardians} \
+         apple_tokens={apple_tokens}",
+        links.deleted, links.passkeys, links.owner_kas_routes
     );
     Ok(())
 }
@@ -365,6 +459,7 @@ async fn revoke_apple_tokens(
 /// Run the sweep for `user_id` after `delay` seconds, in the background,
 /// retrying a transient failure on [`ACCOUNT_DELETION_RETRY_SECONDS`]. A
 /// permanent failure ([`SweepError::is_permanent`]) is not retried here.
+/// Does nothing when this process already has a sweep for the account.
 pub(crate) fn schedule_sweep(
     db: Arc<DynamoDBStore>,
     patreon: PatreonState,
@@ -372,7 +467,9 @@ pub(crate) fn schedule_sweep(
     user_id: Uuid,
     delay: i64,
 ) -> tokio::task::JoinHandle<()> {
+    let claimed = Sweeping::claim(user_id);
     tokio::spawn(async move {
+        let Some(_claimed) = claimed else { return };
         let mut wait = delay.max(0);
         let mut retries = ACCOUNT_DELETION_RETRY_SECONDS.iter();
         loop {

@@ -66,6 +66,8 @@ impl AttestKey {
             counter,
             app_id: self.app_id.clone(),
             app_env: Some(AppEnv::Production),
+            key_policy_verified: false,
+            validation_category: None,
             created_at: now,
             updated_at: now,
         }

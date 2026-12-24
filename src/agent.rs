@@ -16,6 +16,9 @@
 //!      {did, challenge, signature: b64(Ed25519 over challenge bytes), nonce}
 //! ```
 //!
+//! - The agent's key agrees to its owner by a signature naming it, in the
+//!   authorize (`proof`) or afterwards (`POST /agents/confirm`); see
+//!   [`crate::agent_owner`].
 //! - `token` is a CWT access token (`sub` = agent DID, `aud` = the configured
 //!   `AGENT_TOKEN_AUDIENCES` list, `act` = `AGENT_AUTHORIZED_ACTORS`,
 //!   `arkavo_roles = ["agent"]`, `arkavo_entitlements` = delegated set,
@@ -32,6 +35,7 @@
 //! the ERS resolution surface (#48).
 
 use crate::AppState;
+use crate::agent_owner::{self, verify_owner_proof};
 use crate::agent_state::{AppraisalConfig, owner_appraisal_deadline, validate_label};
 use crate::constants::{
     AGENT_CHALLENGE_TTL_SECONDS, AGENT_DELEGATION_DAYS, AGENT_NAME_MAX_LEN,
@@ -72,6 +76,9 @@ pub struct AgentConfiguration {
     pub agent_revocation_endpoint: String,
     pub agent_challenge_endpoint: String,
     pub agent_token_endpoint: String,
+    /// Where an agent asks who claims it, and agrees to its owner.
+    pub agent_claim_endpoint: String,
+    pub agent_confirmation_endpoint: String,
     pub max_delegation_depth: u8,
     pub max_agents_per_user: u32,
     pub delegation_lifetime_seconds: i64,
@@ -103,6 +110,8 @@ impl AgentConfiguration {
             agent_revocation_endpoint: format!("{}/agents/delegations", base),
             agent_challenge_endpoint: format!("{}/agents/challenge", base),
             agent_token_endpoint: format!("{}/agents/token", base),
+            agent_claim_endpoint: format!("{}/agents/claim", base),
+            agent_confirmation_endpoint: format!("{}/agents/confirm", base),
             max_delegation_depth: MAX_DELEGATION_DEPTH,
             max_agents_per_user: MAX_AGENTS_PER_USER,
             delegation_lifetime_seconds: AGENT_DELEGATION_DAYS * 24 * 60 * 60,
@@ -120,7 +129,7 @@ impl AgentConfiguration {
             agent_status_lease_seconds: AGENT_STATUS_LEASE_SECONDS,
             owner_appraisal_ttl_seconds: appraisal.owner_ttl_seconds,
             guardian_appraisal_max_seconds: appraisal.guardian_max_seconds,
-            contract_version: "v2",
+            contract_version: "v3",
         }
     }
 }
@@ -129,11 +138,12 @@ impl AgentConfiguration {
 pub async fn serve_agent_configuration(
     Extension(app_state): Extension<AppState>,
 ) -> impl IntoResponse {
-    Json(AgentConfiguration::new(
+    let doc = AgentConfiguration::new(
         &app_state.issuer,
         app_state.agent_tokens.minutes,
         app_state.appraisal,
-    ))
+    );
+    (crate::oidc::PUBLIC_METADATA_CACHE, Json(doc))
 }
 
 // ============================================================================
@@ -154,6 +164,11 @@ pub struct AuthorizeAgentRequest {
     /// [`crate::constants::AGENT_SHORT_LIVED_TOKEN_MINUTES`].
     #[serde(default)]
     pub short_lived: bool,
+    /// The agent key's agreement to act for the authorizing owner
+    /// ([`agent_owner::owner_message`]). Absent when the agent does not know
+    /// its owner yet; it then confirms afterwards.
+    #[serde(default)]
+    pub proof: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,10 +177,14 @@ pub struct AuthorizeAgentResponse {
     pub message: String,
     /// The agent identity (its DID).
     pub agent: String,
-    /// Always `eligible`: authorize is the owner's bootstrap appraisal.
+    /// `eligible`: authorize is the owner's bootstrap appraisal. `unassessed`
+    /// while it waits for the agent's key to agree to the owner.
     pub state: &'static str,
     pub state_version: u64,
+    /// When the appraisal ends, waiting or not.
     pub appraised_until: i64,
+    /// The agent's key has agreed to act for this owner.
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,11 +239,18 @@ pub struct DelegationInfo {
     pub state: &'static str,
     pub state_version: u64,
     pub appraised_until: Option<i64>,
+    /// The agent's key has agreed to act for this owner.
+    pub confirmed: bool,
 }
 
 // ============================================================================
 // did:key utilities
 // ============================================================================
+
+/// Characters of a multicodec-prefixed Ed25519 key (`0xed01` + 32 bytes) in
+/// base58btc, the `z` left out. The fixed prefix makes it the same for every
+/// key.
+const ED25519_BASE58_LEN: usize = 47;
 
 /// Extract the Ed25519 public key from `did:key:z6Mk…` (multicodec 0xed01,
 /// base58btc). The key must decode to a curve point of large order: a
@@ -236,6 +262,13 @@ pub fn extract_ed25519_pubkey(did: &str) -> Result<[u8; 32], AgentError> {
         .strip_prefix("did:key:z")
         .ok_or_else(|| AgentError::InvalidDID("Must start with did:key:z".into()))?;
 
+    // Before decoding: base58 decoding is not linear in its input.
+    if key_part.len() != ED25519_BASE58_LEN {
+        return Err(AgentError::InvalidDID(format!(
+            "Invalid length: expected {ED25519_BASE58_LEN} base58 characters, got {}",
+            key_part.len()
+        )));
+    }
     let decoded = bs58::decode(key_part)
         .into_vec()
         .map_err(|e| AgentError::InvalidDID(format!("Invalid base58: {}", e)))?;
@@ -263,6 +296,12 @@ pub fn extract_ed25519_pubkey(did: &str) -> Result<[u8; 32], AgentError> {
         ));
     }
     Ok(key)
+}
+
+/// The verifying key of `key`, as [`extract_ed25519_pubkey`] returned it.
+pub(crate) fn key_of(key: &[u8; 32]) -> Result<VerifyingKey, AgentError> {
+    VerifyingKey::from_bytes(key)
+        .map_err(|e| AgentError::InvalidDID(format!("Invalid public key: {}", e)))
 }
 
 pub fn validate_did_key(did: &str) -> Result<(), AgentError> {
@@ -525,7 +564,9 @@ fn user_id_from_claims(claims: &cwt::ArkavoClaims) -> Result<Uuid, AgentError> {
 /// also the owner's bootstrap appraisal: the identity becomes `eligible`
 /// until `owner_appraisal_ttl` after the passkey assertion behind the
 /// owner's credential. One identity is one key; a new key
-/// is a new identity.
+/// is a new identity. The agent's key agrees to the owner by `proof`, or had
+/// agreed before; what becomes of an authorize it has not agreed to is
+/// `AGENT_OWNER_PROOF`'s to say ([`agent_owner::Mode`]).
 pub async fn authorize_agent(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
@@ -592,6 +633,15 @@ pub async fn authorize_agent(
     }
 
     let now = Utc::now().timestamp();
+    if let Some(proof) = &request.proof {
+        // 400, not 401: the owner's credential is fine.
+        verify_owner_proof(human.user_id, &request.agent_did, proof, now)
+            .map_err(AgentError::InvalidRequest)?;
+    }
+    let agreement = Agreement {
+        proved: request.proof.is_some(),
+        mode: app_state.agent_owner_proof,
+    };
     // The appraisal runs from the passkey assertion behind
     // the credential (auth CWT `iat`, or the Bearer token's `auth_time`), not
     // from this request; an assertion older than the lifetime is refused.
@@ -629,6 +679,7 @@ pub async fn authorize_agent(
             existing.as_ref(),
             human.user_id,
             request.swarm.as_deref(),
+            agreement,
             now,
         )?;
         // The quota counts live delegations, so only an authorize that adds
@@ -659,22 +710,45 @@ pub async fn authorize_agent(
                 new_version: plan.new_version,
                 appraised_until,
                 appraised_by: &appraised_by,
+                pending: plan.pending,
+                proved: agreement.proved,
                 now,
             })
             .await
         {
             Ok(()) => {
-                info!(
-                    "Agent {} authorized and appraised by owner {} until {} (state_version {})",
-                    request.agent_did, human.user_id, appraised_until, plan.new_version
-                );
+                let (state, message) = if plan.pending {
+                    info!(
+                        "Agent {} claimed by owner {}; waiting for its key to agree \
+                         (state_version {})",
+                        request.agent_did, human.user_id, plan.new_version
+                    );
+                    (
+                        AgentState::Unassessed,
+                        "Waiting for the agent to confirm its owner",
+                    )
+                } else {
+                    info!(
+                        "Agent {} authorized and appraised by owner {} until {} (state_version {})",
+                        request.agent_did, human.user_id, appraised_until, plan.new_version
+                    );
+                    if plan.unproved {
+                        warn!(
+                            "Agent {} authorized without its key's agreement to owner {}; \
+                             AGENT_OWNER_PROOF=enforce waits for it",
+                            request.agent_did, human.user_id
+                        );
+                    }
+                    (AgentState::Eligible, "Agent authorized successfully")
+                };
                 return Ok(Json(AuthorizeAgentResponse {
                     success: true,
-                    message: "Agent authorized successfully".to_string(),
+                    message: message.to_string(),
                     agent: request.agent_did,
-                    state: AgentState::Eligible.as_str(),
+                    state: state.as_str(),
                     state_version: plan.new_version,
                     appraised_until,
+                    confirmed: plan.confirmed,
                 }));
             }
             Err(DynamoDBError::ConditionalConflict) => continue,
@@ -686,16 +760,32 @@ pub async fn authorize_agent(
     ))
 }
 
+/// The agent key's side of an authorize: whether this request carries its
+/// verified agreement to the owner, and what the server does without one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Agreement {
+    pub proved: bool,
+    pub mode: agent_owner::Mode,
+}
+
 /// What an authorize by `owner` writes over `existing`, the row read for the
 /// DID: the version to condition on, the version to store, and what the row
 /// must still be when the write lands (`over`: absent, the owner's live
 /// delegation, which stays the same delegation so an omitted swarm keeps its
-/// value, or a dead one replaced by a new delegation).
+/// value, a dead one replaced by a new delegation, or another owner's the
+/// key never agreed to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AuthorizePlan {
     pub read_version: u64,
     pub new_version: u64,
     pub over: AuthorizeOver,
+    /// The key has agreed to `owner`, now or before.
+    pub confirmed: bool,
+    /// The key has not agreed and this is not a renewal: what
+    /// [`agent_owner::Mode::Enforce`] makes wait.
+    pub unproved: bool,
+    /// Written as a claim that waits for the key.
+    pub pending: bool,
 }
 
 impl AuthorizePlan {
@@ -708,7 +798,12 @@ impl AuthorizePlan {
 /// Refused while the key's quarantine latch is set (whatever the
 /// delegation's liveness: moving or re-authorizing the key is no way out),
 /// once the key has been recovered (only a Guardian may appraise it), and
-/// while another owner's delegation of the key is live. The version bumps
+/// while another owner's delegation of the key is live. That last one stands
+/// only as far as the key agreed to it: a claim that waits gives way to
+/// anybody, and a delegation the key never agreed to gives way to an owner
+/// whose request carries its agreement. Renewing a delegation in force needs
+/// no agreement, so one written before contract v3 keeps working; anything
+/// else waits for the key when `agreement.mode` says so. The version bumps
 /// unless the row is a live, eligible delegation of the same owner whose
 /// swarm stays as it is (`swarm` is the request's, `None` keeping it), so a
 /// token from a revoked or expired delegation, or one minted in an earlier
@@ -717,13 +812,18 @@ pub(crate) fn plan_authorize(
     existing: Option<&AgentDelegation>,
     owner: Uuid,
     swarm: Option<&str>,
+    agreement: Agreement,
     now: i64,
 ) -> Result<AuthorizePlan, AgentError> {
+    let waits = |unproved: bool| unproved && agreement.mode == agent_owner::Mode::Enforce;
     let Some(d) = existing else {
         return Ok(AuthorizePlan {
             read_version: 0,
             new_version: 1,
             over: AuthorizeOver::Absent,
+            confirmed: agreement.proved,
+            unproved: !agreement.proved,
+            pending: waits(!agreement.proved),
         });
     };
     if d.trust.state == AgentState::Quarantined {
@@ -733,10 +833,14 @@ pub(crate) fn plan_authorize(
         return Err(AgentError::Forbidden(REFUSE_RECOVERED.into()));
     }
     let live = is_live(d, now);
-    if live && d.root_user_id != owner {
+    let gives_way = d.trust.pending() || (agreement.proved && !d.owner_proved());
+    if live && d.root_user_id != owner && !gives_way {
         return Err(AgentError::DelegationAlreadyExists);
     }
     let keeps_delegation = live && d.root_user_id == owner;
+    let confirmed = agreement.proved || d.trust.proved_owner == Some(owner);
+    let in_force = keeps_delegation && !d.trust.pending();
+    let unproved = !confirmed && !in_force;
     let swarm_changes = swarm.is_some_and(|s| s != d.swarm);
     let read_version = d.trust.state_version;
     let new_version = if keeps_delegation && d.trust.state == AgentState::Eligible && !swarm_changes
@@ -750,11 +854,18 @@ pub(crate) fn plan_authorize(
         new_version,
         over: if keeps_delegation {
             AuthorizeOver::Live
+        } else if live {
+            AuthorizeOver::Unproved {
+                owner: d.root_user_id,
+            }
         } else {
             AuthorizeOver::Dead {
                 owner: d.root_user_id,
             }
         },
+        confirmed,
+        unproved,
+        pending: waits(unproved),
     })
 }
 
@@ -777,6 +888,7 @@ pub async fn list_delegations(
         delegations: delegations
             .into_iter()
             .map(|d| DelegationInfo {
+                confirmed: d.owner_proved(),
                 agent_did: d.agent_did,
                 name: d.name,
                 entitlements: d.entitlements,
@@ -787,7 +899,8 @@ pub async fn list_delegations(
                 short_lived: d.short_lived,
                 state: d.trust.effective(now).as_str(),
                 state_version: d.trust.state_version,
-                appraised_until: d.trust.appraised_until,
+                // A claim that waits is not appraised yet.
+                appraised_until: d.trust.appraised_until.filter(|_| !d.trust.pending()),
                 swarm: d.swarm,
             })
             .collect(),
@@ -853,7 +966,7 @@ pub async fn revoke_delegation(
     };
     let cascaded = app_state
         .db_store
-        .revoke_delegations_with_chain(&agent_did)
+        .revoke_delegations_with_chain(&human.user_id, &agent_did)
         .await
         .map_err(|e| AgentError::DatabaseError(Box::new(e)))?;
 
@@ -927,12 +1040,15 @@ pub(crate) fn issuable(d: &AgentDelegation, now: i64) -> Result<(), AgentError> 
     match d.trust.effective(now) {
         EffectiveState::Eligible => Ok(()),
         EffectiveState::Quarantined => Err(AgentError::WorkloadQuarantined),
+        EffectiveState::Unassessed if d.trust.pending() => {
+            Err(AgentError::Forbidden(REFUSE_UNCONFIRMED.into()))
+        }
         EffectiveState::Unassessed => Err(AgentError::Forbidden(REFUSE_UNASSESSED.into())),
         EffectiveState::Suspended => Err(AgentError::Forbidden(REFUSE_SUSPENDED.into())),
     }
 }
 
-/// Contract v2 refusal texts (docs/agent-credentials-contract.md, "Refusal
+/// Contract v3 refusal texts (docs/agent-credentials-contract.md, "Refusal
 /// bodies"), each after the `Forbidden: ` prefix. arkavo-edge sorts 403s by
 /// these; changing one is a contract change. The other two pinned bodies are
 /// the `Display` of `AgentError::WorkloadQuarantined` and
@@ -942,6 +1058,7 @@ pub(crate) const REFUSE_SUSPENDED: &str = "agent appraisal expired; it needs a f
 pub(crate) const REFUSE_RECOVERED: &str = "agent was recovered; only a Guardian may appraise it";
 pub(crate) const REFUSE_STALE_ASSERTION: &str =
     "passkey assertion is older than the owner appraisal lifetime; sign in again";
+pub(crate) const REFUSE_UNCONFIRMED: &str = "agent has not confirmed its owner";
 
 /// Whether a delegation can still mint: not revoked, not expired at `now`.
 /// The one liveness test: authorize asks it whether a DID is already taken.
@@ -978,7 +1095,10 @@ pub async fn generate_agent_challenge(
             .await
         {
             Ok(()) => {
-                info!("Challenge issued for agent: {}", params.did);
+                info!(
+                    "Challenge issued for agent: {}",
+                    crate::edge::loggable(&params.did)
+                );
                 return Ok(Json(ChallengeResponse { challenge, nonce }));
             }
             Err(DynamoDBError::ConditionalConflict) => continue,
@@ -1013,8 +1133,8 @@ pub async fn issue_agent_token(
     Json(request): Json<TokenRequest>,
 ) -> Result<impl IntoResponse, AgentError> {
     refuse_guardian(&headers)?;
-    info!("Issuing agent token for DID: {}", request.did);
     validate_did_key(&request.did)?;
+    info!("Issuing agent token for DID: {}", request.did);
 
     // Take the challenge first so a bad proof still burns it (no retries on
     // the same challenge), then check TTL.
@@ -1038,9 +1158,7 @@ pub async fn issue_agent_token(
         .map_err(|e| AgentError::InvalidProof(format!("Invalid signature base64: {}", e)))?;
     let signature = Signature::from_slice(&signature_bytes)
         .map_err(|e| AgentError::InvalidProof(format!("Invalid signature format: {}", e)))?;
-    let verifying_key = VerifyingKey::from_bytes(&extract_ed25519_pubkey(&request.did)?)
-        .map_err(|e| AgentError::InvalidDID(format!("Invalid public key: {}", e)))?;
-    verifying_key
+    key_of(&extract_ed25519_pubkey(&request.did)?)?
         .verify_strict(&challenge_bytes, &signature)
         .map_err(|_| AgentError::InvalidProof("Signature verification failed".into()))?;
 
@@ -1260,6 +1378,7 @@ pub(crate) fn agent_cwt_claims(
             device_id: None,
             app_id_hash: None,
             app_env: None,
+            key_policy_verified: None,
             delegation_id: Some(delegation.agent_did.clone()),
             depth: Some(delegation.depth),
             chain: Some(delegation.chain.clone()),
@@ -1386,15 +1505,17 @@ impl IntoResponse for AgentError {
             }
             AgentError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AgentError::GuardianNotFound => (StatusCode::NOT_FOUND, self.to_string()),
-            AgentError::TokenGenerationError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
-            }
+            AgentError::TokenGenerationError(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Token generation error".into(),
+            ),
+            // The details are for the log below, never for the caller.
             AgentError::DatabaseError(e) => match e.as_ref() {
                 DynamoDBError::TableNotExists(table) => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Service setup incomplete: {} table not configured", table),
                 ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "Database error".into()),
             },
         };
         if status.is_server_error() {
@@ -1721,6 +1842,12 @@ mod tests {
         d.trust.state = AgentState::Unassessed;
         assert_eq!(
             issuable(&d, now).unwrap_err().to_string(),
+            "Forbidden: agent has not confirmed its owner",
+            "it holds an appraisal that waits for the key"
+        );
+        d.trust.appraised_until = None;
+        assert_eq!(
+            issuable(&d, now).unwrap_err().to_string(),
             "Forbidden: agent is unassessed; it needs an appraisal"
         );
         d.trust.state = AgentState::Quarantined;
@@ -1737,34 +1864,37 @@ mod tests {
         let mut d = sample_delegation(TEST_DID);
         d.root_user_id = owner;
         d.expires_at = Some(now + 86_400);
-        let plan = |d: Option<&AgentDelegation>| plan_authorize(d, owner, None, now);
-        assert_eq!(
-            plan(None).unwrap(),
-            AuthorizePlan {
-                read_version: 0,
-                new_version: 1,
-                over: AuthorizeOver::Absent
-            }
-        );
+        let log = Agreement {
+            proved: false,
+            mode: agent_owner::Mode::Log,
+        };
+        let plan = |d: Option<&AgentDelegation>| plan_authorize(d, owner, None, log, now);
+        // What a request without the key's agreement plans in log mode; only
+        // a renewal is not an unproved start.
+        let planned = |read_version, new_version, over| AuthorizePlan {
+            read_version,
+            new_version,
+            over,
+            confirmed: false,
+            unproved: over != AuthorizeOver::Live,
+            pending: false,
+        };
+        assert_eq!(plan(None).unwrap(), planned(0, 1, AuthorizeOver::Absent));
         assert_eq!(
             plan(Some(&d)).unwrap(),
-            AuthorizePlan {
-                read_version: 3,
-                new_version: 3,
-                over: AuthorizeOver::Live
-            },
+            planned(3, 3, AuthorizeOver::Live),
             "renewing a live eligible delegation keeps the version"
         );
         // A swarm change is an authorization-binding change.
         assert_eq!(
-            plan_authorize(Some(&d), owner, Some("kit-alpha"), now)
+            plan_authorize(Some(&d), owner, Some("kit-alpha"), log, now)
                 .unwrap()
                 .new_version,
             3,
             "naming the current swarm is a renewal"
         );
         assert_eq!(
-            plan_authorize(Some(&d), owner, Some("kit-beta"), now)
+            plan_authorize(Some(&d), owner, Some("kit-beta"), log, now)
                 .unwrap()
                 .new_version,
             4,
@@ -1788,11 +1918,7 @@ mod tests {
         };
         assert_eq!(
             plan(Some(&legacy)).unwrap(),
-            AuthorizePlan {
-                read_version: 0,
-                new_version: 1,
-                over: AuthorizeOver::Live
-            }
+            planned(0, 1, AuthorizeOver::Live)
         );
         let revoked = AgentDelegation {
             revoked_at: Some(now - 1),
@@ -1800,11 +1926,7 @@ mod tests {
         };
         assert_eq!(
             plan(Some(&revoked)).unwrap(),
-            AuthorizePlan {
-                read_version: 3,
-                new_version: 4,
-                over: AuthorizeOver::Dead { owner }
-            },
+            planned(3, 4, AuthorizeOver::Dead { owner }),
             "a new delegation over a revoked one bumps the version"
         );
         let expired = AgentDelegation {
@@ -1826,13 +1948,13 @@ mod tests {
         };
         assert_eq!(
             plan(Some(&foreign_expired)).unwrap(),
-            AuthorizePlan {
-                read_version: 3,
-                new_version: 4,
-                over: AuthorizeOver::Dead {
+            planned(
+                3,
+                4,
+                AuthorizeOver::Dead {
                     owner: Uuid::from_u128(2)
                 }
-            },
+            ),
             "taken over only while still the former owner's and still dead"
         );
         let latched = AgentDelegation {
@@ -1859,6 +1981,118 @@ mod tests {
             plan(Some(&recovered)).unwrap_err().to_string(),
             "Forbidden: agent was recovered; only a Guardian may appraise it"
         );
+    }
+
+    /// Whose word an authorize needs: renewing what is in force needs only
+    /// the owner's; anything else needs the key's too, now or from before,
+    /// and waits for it when enforcing.
+    #[test]
+    fn authorize_plans_wait_for_the_keys_agreement_when_enforcing() {
+        use agent_owner::Mode::{Enforce, Log};
+        let (owner, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let now = 1_790_000_000;
+        let plan = |d: Option<&AgentDelegation>, proved, mode| {
+            plan_authorize(d, owner, None, Agreement { proved, mode }, now)
+        };
+        // (confirmed, unproved, pending)
+        let outcome = |d: Option<&AgentDelegation>, proved, mode| {
+            let p = plan(d, proved, mode).unwrap();
+            (p.confirmed, p.unproved, p.pending)
+        };
+        let row = |root: Uuid, proved_owner: Option<Uuid>| {
+            let mut d = sample_delegation(TEST_DID);
+            d.root_user_id = root;
+            d.expires_at = Some(now + 86_400);
+            d.trust.proved_owner = proved_owner;
+            d
+        };
+        let dead = |d: AgentDelegation| AgentDelegation {
+            revoked_at: Some(now - 1),
+            ..d
+        };
+        let waiting = |root: Uuid| {
+            let mut d = row(root, None);
+            d.trust.state = AgentState::Unassessed;
+            assert!(d.trust.pending());
+            d
+        };
+        const PROVED: (bool, bool, bool) = (true, false, false);
+        const HELD: (bool, bool, bool) = (false, true, true);
+        const LOGGED: (bool, bool, bool) = (false, true, false);
+
+        // A new key, a dead delegation of either owner, a waiting claim.
+        for start in [
+            None,
+            Some(dead(row(owner, None))),
+            Some(dead(row(other, None))),
+            Some(dead(row(other, Some(other)))),
+            Some(waiting(owner)),
+            Some(waiting(other)),
+            Some(dead(waiting(other))),
+        ] {
+            let start = start.as_ref();
+            assert_eq!(outcome(start, true, Enforce), PROVED, "{start:?}");
+            assert_eq!(outcome(start, true, Log), PROVED, "{start:?}");
+            assert_eq!(outcome(start, false, Enforce), HELD, "{start:?}");
+            assert_eq!(outcome(start, false, Log), LOGGED, "{start:?}");
+        }
+        // The key agreed to this owner before, and to nobody since.
+        for start in [
+            dead(row(owner, Some(owner))),
+            dead(row(other, Some(owner))),
+            waiting(other),
+        ] {
+            let mut start = start;
+            start.trust.proved_owner = Some(owner);
+            assert_eq!(outcome(Some(&start), false, Enforce), PROVED);
+        }
+        // A delegation in force: renewed as it is, agreed to or not.
+        let mut pre_v2 = row(owner, None);
+        pre_v2.trust = AgentTrust::default();
+        for start in [row(owner, None), pre_v2] {
+            for mode in [Enforce, Log] {
+                assert_eq!(outcome(Some(&start), false, mode), (false, false, false));
+                assert_eq!(outcome(Some(&start), true, mode), PROVED);
+            }
+        }
+
+        // Another owner's live delegation stands, unless the key never
+        // agreed to it and agrees to this one now.
+        for mode in [Enforce, Log] {
+            for (stands, proved) in [
+                (row(other, Some(other)), true),
+                (row(other, Some(other)), false),
+                (row(other, None), false),
+                (row(other, Some(owner)), false),
+            ] {
+                assert!(
+                    matches!(
+                        plan(Some(&stands), proved, mode),
+                        Err(AgentError::DelegationAlreadyExists)
+                    ),
+                    "{stands:?} {proved} {mode:?}"
+                );
+            }
+            let p = plan(Some(&row(other, None)), true, mode).unwrap();
+            assert_eq!(
+                (p.over, p.new_version),
+                (AuthorizeOver::Unproved { owner: other }, 4),
+                "the version moves, so no token of the old owner's passes again"
+            );
+        }
+        // No agreement lifts the latch or a recovery.
+        let mut latched = row(other, None);
+        latched.trust.state = AgentState::Quarantined;
+        assert!(matches!(
+            plan(Some(&latched), true, Enforce),
+            Err(AgentError::WorkloadQuarantined)
+        ));
+        let mut recovered = dead(row(other, None));
+        recovered.trust.recovered_at = Some(now - 10);
+        assert!(matches!(
+            plan(Some(&recovered), true, Enforce),
+            Err(AgentError::Forbidden(_))
+        ));
     }
 
     #[test]
@@ -1969,6 +2203,7 @@ mod tests {
             device_id: None,
             app_id_hash: None,
             app_env: None,
+            key_policy_verified: None,
             delegation_id: None,
             depth: None,
             chain: None,
@@ -2357,6 +2592,14 @@ mod tests {
             ),
             (3_600, 300)
         );
-        assert_eq!(c.contract_version, "v2");
+        assert_eq!(c.contract_version, "v3");
+        assert_eq!(
+            c.agent_claim_endpoint,
+            "https://identity.arkavo.net/agents/claim"
+        );
+        assert_eq!(
+            c.agent_confirmation_endpoint,
+            "https://identity.arkavo.net/agents/confirm"
+        );
     }
 }

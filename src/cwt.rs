@@ -63,6 +63,9 @@ pub struct ArkavoNpe {
     pub app_id_hash: Option<String>,
     /// Device only (#114): `production` | `development`, from the aaguid.
     pub app_env: Option<String>,
+    /// Device only: `Some(true)` when the key passed the Mac checks at
+    /// attest; identity never mints `false`, only leaves it out.
+    pub key_policy_verified: Option<bool>,
     pub delegation_id: Option<String>,
     pub depth: Option<u8>,
     pub chain: Option<Vec<String>>,
@@ -767,6 +770,9 @@ pub(crate) fn claims_to_cbor(c: &ArkavoClaims) -> Result<Vec<u8>, CwtError> {
         if let Some(v) = &n.app_env {
             m.push((Value::Text("app_env".into()), Value::Text(v.clone())));
         }
+        if let Some(v) = n.key_policy_verified {
+            m.push((Value::Text("key_policy_verified".into()), Value::Bool(v)));
+        }
         if let Some(v) = &n.delegation_id {
             m.push((Value::Text("delegation_id".into()), Value::Text(v.clone())));
         }
@@ -1327,6 +1333,7 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                     device_id: None,
                     app_id_hash: None,
                     app_env: None,
+                    key_policy_verified: None,
                     delegation_id: None,
                     depth: None,
                     chain: None,
@@ -1347,6 +1354,9 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                             n.app_id_hash = Some(v)
                         }
                         (Value::Text(k), Value::Text(v)) if k == "app_env" => n.app_env = Some(v),
+                        (Value::Text(k), Value::Bool(v)) if k == "key_policy_verified" => {
+                            n.key_policy_verified = Some(v)
+                        }
                         (Value::Text(k), Value::Text(v)) if k == "delegation_id" => {
                             n.delegation_id = Some(v)
                         }
@@ -1373,6 +1383,7 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                                     | "device_id"
                                     | "app_id_hash"
                                     | "app_env"
+                                    | "key_policy_verified"
                                     | "delegation_id"
                                     | "depth"
                                     | "chain"
@@ -2478,6 +2489,7 @@ mod tests {
             device_id: None,
             app_id_hash: None,
             app_env: None,
+            key_policy_verified: None,
             delegation_id: Some("deleg-1".into()),
             depth: Some(0),
             chain: Some(vec![]),
@@ -2555,6 +2567,7 @@ mod tests {
                 device_id: Some("keyid".into()),
                 app_id_hash: Some("ab12".into()),
                 app_env: Some("production".into()),
+                key_policy_verified: None,
                 delegation_id: None,
                 depth: None,
                 chain: None,

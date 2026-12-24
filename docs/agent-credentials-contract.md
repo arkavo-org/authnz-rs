@@ -1,10 +1,22 @@
 # Agent credentials contract
 
-**Version:** v2 (2026-09-28)
+**Version:** v3, proposed (2026-12-22, authnz-rs 0.61.0). v2 is of 2026-09-28.
 **Owner:** authnz-rs (identity.arkavo.net)
 **Design:** the agent trust state machine amendment of 2026-09-27, tracked at [arkavo-org/arkavo-edge#711](https://github.com/arkavo-org/arkavo-edge/issues/711).
 
-Other repos cite this file as "authnz-rs docs/agent-credentials-contract.md v2". Any change to a name, shape, header, status code or bound below is a new version.
+Other repos cite this file as "authnz-rs docs/agent-credentials-contract.md v3". Any change to a name, shape, header, status code or bound below is a new version.
+
+## What changed from v2
+
+An agent's key agrees to its owner. An authorize was the owner's word alone; v3 adds the agent's, a signature that names the owner (see "The agent's agreement to its owner").
+
+- `POST /agents/authorize` takes an optional `proof`, and its response adds `confirmed`.
+- `POST /agents/claim` and `POST /agents/confirm` are new: an agent that does not know its owner when it is authorized (a scanned QR code) reads who claims it and agrees afterwards.
+- `AGENT_OWNER_PROOF` decides what becomes of an authorize the key has not agreed to: `enforce` (the default since 0.61.1; `log` in 0.61.0) makes it a claim that waits for the key, `log` keeps v2's behaviour.
+- One new pinned refusal body: `Forbidden: agent has not confirmed its owner`.
+- `GET /agents/delegations` entries add `confirmed`; the discovery document adds two endpoints.
+
+A v2 client that sends no `proof` sees no difference under `log`. Delegations written before v3 stay in force and are renewed by their owner without a proof, under either setting.
 
 ## What changed from v1
 
@@ -20,12 +32,13 @@ v1 was never deployed. v2 replaces it:
 
 | State | Stored? | Tokens minted? | Entered by |
 |---|---|---|---|
-| `unassessed` | yes | no | a delegation row written before v2; owner recovery |
+| `unassessed` | yes | no | a delegation row written before v2; owner recovery; a claim that waits for the agent's key (v3) |
 | `eligible` | yes, with `appraised_until` | yes, until `appraised_until` | an appraisal: the owner (authorize, or `/appraisal`) or an enrolled Guardian (`/appraisal`) |
 | `suspended` | no: `eligible` with `now ≥ appraised_until` | no | time |
 | `quarantined` | yes, a latch | no | the owner or an enrolled Guardian (`/quarantine`) |
 
 - `state_version` is server-assigned and never decreases. It increases by exactly 1 when the stored state changes (`unassessed` → `eligible`, any → `quarantined`, `quarantined` → `unassessed`), when the swarm changes, when the delegation is revoked (`DELETE /agents/delegations/{did}`), and when an authorize starts a new delegation over one that was revoked, expired, or written before v2. A renewal (`eligible` → `eligible`, including out of `suspended`) and a change of entitlements or `short_lived` leave it unchanged, so a renewal never invalidates the tokens the identity already holds. A swarm change does invalidate them: a token minted in an earlier swarm never matches again, even after the agent moves back.
+- A claim that waits holds its owner's appraisal without being appraised yet: `unassessed`, with the `appraised_until` it will have once the key agrees. The agreement makes it `eligible` (`state_version + 1`). Until then it is nobody's agent: see "The agent's agreement to its owner".
 - An appraisal (owner or Guardian) never clears a quarantine, and never extends the delegation itself: the delegation expires `AGENT_DELEGATION_DAYS` (30) days after the identity's last authorize, and only an owner re-authorize (not `/appraisal`) resets that clock.
 - Recovery is owner-only and moves the identity to `unassessed`. Once recovered, the key is Guardian-appraised for the rest of its delegation; the owner's authorize and `/appraisal` are refused for that key from then on, so the owner cannot change its entitlements, swarm, or delegation lifetime either. Because a recovered key can never be re-authorized, it stops minting at most 30 days after its last authorize even while a Guardian keeps appraising it — the owner's path from there is a new key. A Guardian's appraisals (each at most 15 min) renew the appraisal, not the delegation, as for any key.
 
@@ -35,6 +48,7 @@ v1 was never deployed. v2 replaces it:
 |---|---|---|---|
 | `AGENT_OWNER_APPRAISAL_TTL_SECONDS` | how long an owner appraisal lasts, counted from the owner's passkey assertion (`auth_time`), not from the request | 43200 (12 h) | 1 to 86400 (24 h) |
 | `AGENT_GUARDIAN_APPRAISAL_MAX_SECONDS` | the latest `appraised_until` a Guardian may set, from now | 900 (15 min) | 1 to 900 |
+| `AGENT_OWNER_PROOF` | what an authorize the agent's key has not agreed to becomes: a claim that waits, or a delegation and a log line | `enforce` | `enforce`, `log` |
 
 A value outside its range stops the server at startup. So does an `AGENT_TOKEN_AUDIENCES` list containing `arkavo` (the passkey auth CWT audience, which an agent token must never carry) or `https://kas.arkavo.net` (the KAS does not ask for agent status, so it must not accept agent tokens). The bounds follow NIST SP 800-63B-4 reauthentication: 12 h is the AAL3 bound (§2.3.3), 24 h the AAL2 bound (§2.3.2, a synced passkey is at most AAL2), and 15 min the AAL3 inactivity bound, which is also the agent token's maximum lifetime.
 
@@ -85,7 +99,7 @@ Two entitlements are held by every live account without being stored on it, so a
 - They appear only in agent tokens whose owner delegated them, never in a person's own token.
 - **Audience.** An agent token's `aud` is the whole `AGENT_TOKEN_AUDIENCES` list; there is no per-request audience. Once that list includes the market, every agent token names both the platform and the market. A verifier must therefore not rely on `aud` alone: the market requires its entitlement and a per-request signature by the `cnf` key (arkavo-com/market `docs/market-identity-interface.md`, "Requests: the tokens identity issues"), and the platform ignores an entitlement it does not define.
 
-## Refusal bodies (part of v2)
+## Refusal bodies (part of v3)
 
 Every error response from the endpoints below has a `text/plain` body. Clients such as arkavo-edge sort 403s by this text, so the bodies below are part of this contract: changing any of them is a new contract version.
 
@@ -93,12 +107,13 @@ Every error response from the endpoints below has a `text/plain` body. Clients s
 |---|---|---|---|---|
 | `Workload quarantined` | v1 | 403 | `/agents/challenge`, `/agents/token`, `/agents/authorize`, `/agents/{did}/appraisal` | The identity's quarantine latch is set. Unchanged from v1: "workload" now means the agent identity. Takes precedence over `Delegation revoked` and `Delegation expired`: a latched key gets this body whatever its delegation's liveness. |
 | `Delegation revoked` | v1 | 403 | `/agents/challenge`, `/agents/token`, `/agents/{did}/appraisal` | Revoked by `DELETE /agents/delegations/{did}`. |
+| `Forbidden: agent has not confirmed its owner` | v3 | 403 | `/agents/challenge`, `/agents/token`, `/agents/{did}/appraisal`, `/agents/{did}/quarantine`, `/agents/{did}/recover` | A claim waits for the agent's key to agree. The agent reads it (`POST /agents/claim`) and agrees (`POST /agents/confirm`), or the owner authorizes again with a `proof`. |
 | `Forbidden: agent is unassessed; it needs an appraisal` | v2 | 403 | `/agents/challenge`, `/agents/token` | No current appraisal: a row written before v2 (the owner authorizes again), or a recovered identity (a Guardian appraises it). |
 | `Forbidden: agent appraisal expired; it needs a fresh appraisal` | v2 | 403 | `/agents/challenge`, `/agents/token` | Suspended: the owner (authorize or `/appraisal`) or a Guardian (`/appraisal`) renews it. |
 | `Forbidden: agent was recovered; only a Guardian may appraise it` | v2 | 403 | `/agents/authorize`, `/agents/{did}/appraisal` (owner) | The owner may not appraise a key it has recovered; the owner's path back is a new key. |
 | `Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again` | v2 | 403 | `/agents/authorize`, `/agents/{did}/appraisal` (owner) | The owner's passkey assertion is older than `AGENT_OWNER_APPRAISAL_TTL_SECONDS`: sign in again (a fresh passkey tap) and retry. |
 
-v1's `Forbidden: delegation predates workloads; …` and `Forbidden: agent DID is not the workload's current binding` are not returned. Other 4xx bodies are informative and may change within v2. A client that sorts 403s by text (arkavo-edge) treats the two "v1" rows as it did under v1 and must add the four "v2" rows.
+v1's `Forbidden: delegation predates workloads; …` and `Forbidden: agent DID is not the workload's current binding` are not returned. Other 4xx bodies are informative and may change within v3. A client that sorts 403s by text (arkavo-edge) must know every row; the "v3" row is the one a v2 client lacks.
 
 ## Operator authorization (owner bootstrap appraisal)
 
@@ -117,10 +132,14 @@ Request (JSON):
 | `entitlements` | string[] | each held by the owner now (see "Entitlements every account holds"); empty is refused (403) |
 | `swarm` | string | optional, 1–128 chars when present: the SwarmKit `kit_id`. Omit it (or send `null`) before the agent has a kit; an empty string is 400. |
 | `short_lived` | bool | optional, default `false`: tokens for this delegation live ≤ 300 s |
+| `proof` | string | optional (or `null`), v3: the agent key's agreement to the authorizing owner, below. Checked whenever it is sent, under either `AGENT_OWNER_PROOF`; one that does not hold is 400 and nothing is written. |
 
 A v1 `workload_name` field is ignored.
 
-Response 200: `{"success": true, "message": "Agent authorized successfully", "agent": "did:key:…", "state": "eligible", "state_version": 1, "appraised_until": 1790043200}`
+Response 200: `{"success": true, "message": "Agent authorized successfully", "agent": "did:key:…", "state": "eligible", "state_version": 1, "appraised_until": 1790043200, "confirmed": true}`
+
+- `confirmed` (v3): the agent's key has agreed to this owner, in this request or before.
+- Under `AGENT_OWNER_PROOF=enforce` an authorize that starts something the key has not agreed to is written as a claim that waits: 200 with `"state": "unassessed"`, `"confirmed": false`, `"message": "Waiting for the agent to confirm its owner"`, and the `appraised_until` the appraisal will have.
 
 The per-owner agent limit (`MAX_AGENTS_PER_USER` live delegations) applies only when an authorize adds a delegation; re-authorizing a live one the owner already holds (including a row written before v2) is never refused for it.
 
@@ -132,10 +151,77 @@ Semantics:
 - The write is conditioned on the row the server read, not only its `state_version` (a renewal keeps that): a renewal lands only while the delegation is still the owner's and live, and a new delegation replaces a revoked or expired one only while it is still revoked or expired and still its previous owner's. When the row changed in between, the server reads it again and decides again, so another owner's concurrent renewal is answered 409, never taken over.
 - Refused (403 `Workload quarantined`) while the DID's latch is set, whatever its delegation's liveness: revoking or letting a delegation expire is no way out of quarantine.
 - Refused (403 `Forbidden: agent was recovered; only a Guardian may appraise it`) once the DID has been recovered.
-- Refused (409) while another owner's delegation of the DID is live, including one written before v2.
+- Refused (409) while another owner's delegation of the DID is live, including one written before v2. v3: with two exceptions. A claim that waits never stands in another owner's way, and a live delegation the key never agreed to gives way to a request whose `proof` names its owner. Both start a new delegation (`state_version + 1`), conditioned on the key still not having agreed. A delegation the key agreed to stands until it is revoked or expires.
+- v3: renewing a live delegation needs no agreement, so one from before v3 is renewed as before. Anything else (a new DID, a revoked or expired delegation, a claim that waits) needs the key's agreement, in `proof` or from before: the last owner a key agreed to is remembered on the identity, so that owner may authorize it again without a new proof until the key agrees to another one.
+- v3: the key's agreement lifts neither the quarantine latch nor a recovery.
 - A delegation row written before v2 has no state: it reads as `unassessed` at `state_version = 0`, cannot mint, and its own owner's authorize upgrades it (`state_version = 1`).
 
-Errors: 400 invalid DID or field, or the owner already holds `MAX_AGENTS_PER_USER` live delegations (a new delegation only); 422 missing required JSON field (`agent_did`, `name`, `entitlements`); 401 missing, invalid or stale operator credential; 403 entitlements empty or not held, scope or client not allowed, quarantined, recovered, or a passkey assertion older than the appraisal lifetime; 409 live delegation of another owner, or `agent changed concurrently; retry`.
+Errors: 400 invalid DID or field, a `proof` that does not hold, or the owner already holds `MAX_AGENTS_PER_USER` live delegations (a new delegation only); 422 missing required JSON field (`agent_did`, `name`, `entitlements`); 401 missing, invalid or stale operator credential; 403 entitlements empty or not held, scope or client not allowed, quarantined, recovered, or a passkey assertion older than the appraisal lifetime; 409 live delegation of another owner, or `agent changed concurrently; retry`.
+
+## The agent's agreement to its owner
+
+New in v3. The agent's key signs a message that names the owner. Every proof an agent sends has the same form:
+
+```
+proof = <unix_ts>.<base64url-no-pad Ed25519 signature>
+```
+
+`unix_ts` is decimal seconds and at most 300 s from the server's time, either way. The signature is verified strictly against the key in the DID. The signed bytes are UTF-8 and start with a line that fixes the purpose, so neither message can stand for the other, for a challenge or for a Guardian's enrollment:
+
+| Purpose | Sent to | Signed bytes |
+|---|---|---|
+| agree to an owner | `/agents/authorize`, `/agents/confirm` | `"arkavo-agent-owner" "\n" owner_uuid "\n" agent_did "\n" unix_ts` |
+| ask who claims the key | `/agents/claim` | `"arkavo-agent-claim" "\n" agent_did "\n" unix_ts` |
+
+`owner_uuid` is the owner's account UUID, hyphenated, lower case, without the `arkavo:` prefix that an access token's `sub` has. `agent_did` is the DID exactly as sent. The agreement names the owner, so no other account can use it, and it is dated, so an old one does not count again once the key has moved on.
+
+An agent agrees only to an owner the person running it has approved. `owner_username` is a label its account chose and can change; `owner` is what the signature covers and what the agent token's `arkavo_account_id` will carry, so an agent that knows its owner compares that.
+
+**When the agent knows its owner at authorize** (one program holds the agent's key and the owner's sign-in): send `proof` with the authorize. The delegation is in force at once.
+
+**When it does not** (the owner scans the agent's QR code): the owner authorizes without a proof, and the agent then agrees:
+
+1. `POST /agents/claim` until it answers 200. It answers 404 until somebody has authorized the key; ask again after a few seconds.
+2. Show the owner and the entitlements to the person at the agent.
+3. On approval, `POST /agents/confirm` with that `owner`. The agent can run the challenge exchange from then on.
+
+Under `log` the same calls work on a delegation already in force: the agreement is recorded and changes nothing else.
+
+While a claim waits:
+
+- `/agents/challenge` and `/agents/token` answer 403 `Forbidden: agent has not confirmed its owner`, as do quarantine, recover and `/appraisal` for the claimant and its Guardians, so a claim leaves no mark on the key.
+- Once the claim is revoked or expired, quarantine, recover and `/appraisal` still answer that; `/agents/challenge` and `/agents/token` answer 403 `Delegation revoked` or `Delegation expired`, as for any dead delegation.
+- `GET /agents/{did}/status` answers 404.
+- Any account may authorize the DID in its place.
+- Its owner sees it in `GET /agents/delegations` (`"state": "unassessed"`, `"confirmed": false`, `"appraised_until": null`) and may revoke it.
+
+### `POST /agents/claim`
+
+No credential but the proof. Request: `{"agent_did": "did:key:…", "proof": string}`.
+
+Response 200:
+
+```json
+{ "agent": "did:key:…", "owner": "<owner account UUID>", "owner_username": "alice",
+  "name": "build agent", "entitlements": ["https://…"],
+  "state": "unassessed", "appraised_until": 1790043200, "confirmed": false }
+```
+
+It describes the live claim or delegation on the key. `state` is as defined under **States**; `appraised_until` is when the owner's appraisal ends, also while the claim waits. The proof is checked before anything is read, so only the key's holder learns who the owner is.
+
+Errors: 400 invalid DID; 401 `Invalid proof: …` when the proof does not hold; 403 the request carries `X-Guardian-Signature`; 404 `Delegation not found`: nobody claims the key, the claim was revoked or has expired, or its owner's account is gone; 422 missing field; 429 with `Retry-After`.
+
+### `POST /agents/confirm`
+
+No credential but the proof. Request: `{"agent_did": "did:key:…", "owner": "<owner account UUID>", "proof": string}`.
+
+Response 200: as for `/agents/claim`, after the call.
+
+- A claim that waits becomes `eligible` until its `appraised_until`, `state_version + 1`. An appraisal that ended meanwhile leaves it `suspended`: the owner renews it as usual.
+- A delegation already in force has the agreement recorded; `state` and `state_version` stay as they are.
+- Repeating it changes nothing.
+
+Errors: 400 invalid DID or `owner`; 401, 403 (Guardian), 422 and 429 as for `/agents/claim`; 403 `Workload quarantined`; 404 `Delegation not found` as for `/agents/claim`, or `owner` is not the account that claims the key now (read the claim again); 409 `agent changed concurrently; retry`.
 
 ## The `agents:delegate` OIDC scope
 
@@ -171,7 +257,7 @@ Response 200: the status body (below) after the call: `state = eligible`, `appra
 - `unassessed` → `eligible`: `state_version + 1`.
 - `eligible` (or `suspended`) → `eligible`: `state_version` unchanged.
 
-Errors: 400 bad body, bad DID, or an `appraised_until` not in the future; 401 bad or missing credential, stale `auth_time`, or a replayed, unknown or revoked Guardian signature; 403 the agent belongs to another owner, `Workload quarantined`, `Delegation revoked`, `Delegation expired`, the owner appraising a recovered key (`Forbidden: agent was recovered; only a Guardian may appraise it`), an owner assertion older than the appraisal lifetime (`Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again`), or a Guardian whose enrolled key is the agent's own key (`Forbidden: an agent cannot appraise itself`); 404 unknown DID; 409 `agent changed concurrently; read its status and retry` (the write is conditioned on the version read and on the delegation being live, so a concurrent revocation or quarantine makes it re-read).
+Errors: 400 bad body, bad DID, or an `appraised_until` not in the future; 401 bad or missing credential, stale `auth_time`, or a replayed, unknown or revoked Guardian signature; 403 the agent belongs to another owner, `Forbidden: agent has not confirmed its owner`, `Workload quarantined`, `Delegation revoked`, `Delegation expired`, the owner appraising a recovered key (`Forbidden: agent was recovered; only a Guardian may appraise it`), an owner assertion older than the appraisal lifetime (`Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again`), or a Guardian whose enrolled key is the agent's own key (`Forbidden: an agent cannot appraise itself`); 404 unknown DID; 409 `agent changed concurrently; read its status and retry` (the write is conditioned on the version read and on the delegation being live, so a concurrent revocation or quarantine makes it re-read).
 
 ## Quarantine
 
@@ -189,7 +275,7 @@ Response 200: the status body after the call.
 - Already quarantined with a different `incident`: 409, nothing changes.
 - Not latched, and `incident` equals the incident the last recovery cleared (`last_cleared_incident`): 409, nothing changes. A cleared incident cannot re-latch; report a new incident id.
 
-Errors: 400 bad body or DID; 401 bad or missing credential, stale `auth_time`, or a replayed Guardian signature; 403 caller is neither the owner nor one of the owner's Guardians, or the Bearer token lacks the scope or the client; 404 unknown DID; 409 as above, or `agent changed concurrently; retry` when the write raced a concurrent change (e.g. a recovery landing between the read and the write) — retry the request.
+Errors: 400 bad body or DID; 401 bad or missing credential, stale `auth_time`, or a replayed Guardian signature; 403 caller is neither the owner nor one of the owner's Guardians, the Bearer token lacks the scope or the client, or `Forbidden: agent has not confirmed its owner`; 404 unknown DID; 409 as above, or `agent changed concurrently; retry` when the write raced a concurrent change (e.g. a recovery landing between the read and the write) — retry the request.
 
 The latch holds until recovery. While quarantined, `/agents/challenge`, `/agents/token`, `/agents/authorize` and `/agents/{did}/appraisal` refuse the DID with 403 `Workload quarantined`, also once its delegation is revoked or expired.
 
@@ -203,7 +289,7 @@ Request: `{"incident": string (1–256 chars, no control characters)}` — must 
 
 Effect, in one conditional write: `state = unassessed`, `state_version + 1`, `incident` cleared and recorded as `last_cleared_incident`, `recovered_at` set, the appraisal removed. The delegation itself is kept, and `recovered_at` is never removed. **Once recovered, the key is Guardian-appraised for the rest of its delegation; the owner's path back is a new key.** The identity mints again only after a Guardian appraises it, and Guardian renewals (each at most 15 min) keep it eligible, as for any key — but an appraisal never extends the delegation itself: the owner may not re-authorize this key (authorize and `/appraisal` answer 403 `Forbidden: agent was recovered; only a Guardian may appraise it` for that key from now on, so the owner cannot change its entitlements, swarm, or delegation lifetime either), so a recovered key stops minting at most `AGENT_DELEGATION_DAYS` (30) days after its last authorize, even while a Guardian keeps appraising it — the owner's path from there is a new key. Until a Guardian is enrolled for the owner, a recovered identity stays `unassessed`; the owner authorizes a new key instead.
 
-Response 200: the status body. Errors: 400 malformed or empty JSON body, bad DID, or a bad `incident`; 401 missing, invalid or stale credential; 403 not the owner, or the Bearer token lacks the scope or the client; 404 unknown DID; 409 not quarantined, incident mismatch, or concurrent change; 415 if `Content-Type` isn't `application/json`; 422 missing or mistyped `incident` field.
+Response 200: the status body. Errors: 400 malformed or empty JSON body, bad DID, or a bad `incident`; 401 missing, invalid or stale credential; 403 not the owner, the Bearer token lacks the scope or the client, or `Forbidden: agent has not confirmed its owner`; 404 unknown DID; 409 not quarantined, incident mismatch, or concurrent change; 415 if `Content-Type` isn't `application/json`; 422 missing or mistyped `incident` field.
 
 ## Revocation
 
@@ -229,7 +315,7 @@ Response 200 (`Cache-Control: no-store`):
 - `valid_until = now + 5` (seconds), and no later than `appraised_until` while `eligible`. A consumer caches for at most `min(valid_until − now, 5)` seconds. The status lease and the appraisal are different clocks: the lease bounds how stale an answer may be, the appraisal how long the identity stays eligible.
 - `state_version` as defined under **States**. `appraised_until` and `appraised_by` (`owner` or `guardian`) are `null` until the identity is appraised, and again after recovery. `swarm` is `""` while the agent has no swarm.
 - `owner` equals the agent token's `arkavo_account_id`.
-- A DID with no delegation, or whose delegation is revoked or expired, answers 404 — unless its quarantine latch is set, which is reported (200, `quarantined`, with the incident) whatever the delegation's liveness.
+- A DID with no delegation, whose delegation is revoked or expired, or whose claim waits for the agent's key (v3), answers 404 — unless its quarantine latch is set, which is reported (200, `quarantined`, with the incident) whatever the delegation's liveness.
 
 Errors: 400 malformed DID; 401 missing or invalid token; 403 not a service CWT or client not allowlisted; 404 as above.
 
@@ -239,7 +325,11 @@ Platform rule (informative; opentdf-platform, arkavo entity resolver): withhold 
 
 `POST /guardians`
 
-Caller: the owner (`X-Auth-Token` passkey auth CWT). Request: `{"public_key": "<base64url, no padding, 32-byte Ed25519 public key>", "name": string (1–64 chars), "proof": "<base64url, no padding, Ed25519 signature>"}`. `proof` is the Guardian key's signature, verified strictly, over the UTF-8 bytes `"arkavo-guardian-enroll" "\n" owner_uuid "\n" public_key`, where `owner_uuid` is the enrolling owner's account UUID (hyphenated, lower case; the account the auth CWT authenticates, not an `arkavo:` prefixed form) and `public_key` is the base64url string sent. Proof of possession stops anyone who merely learns a Guardian's public key from enrolling it first, and binding the owner stops a captured proof from being replayed by another owner. `guardian_id` is not chosen by the caller: it is a UUID derived from the enrolled key's SHA-256, so the same key always enrolls under the same id. Response 200: `{"guardian_id": "<uuid>"}`. Errors: 400 key not 32 bytes, not a valid point, or weak (small-order), or `proof` missing, malformed, or not a valid signature by that key over that owner's enrollment; 401; 409 the key is already enrolled — by any owner, including a Guardian since revoked. A key enrolls at most once, so it has exactly one replay clock, and a revoked key cannot come back with a fresh one; enroll a new key instead.
+Caller: the owner (`X-Auth-Token` passkey auth CWT, with a passkey assertion at most 300 s old, as for recovery; an older one is 401 since 0.60.0). Request: `{"public_key": "<base64url, no padding, 32-byte Ed25519 public key>", "name": string (1–64 chars), "proof": "<base64url, no padding, Ed25519 signature>"}`. `proof` is the Guardian key's signature, verified strictly, over the UTF-8 bytes `"arkavo-guardian-enroll" "\n" owner_uuid "\n" public_key`, where `owner_uuid` is the enrolling owner's account UUID (hyphenated, lower case; the account the auth CWT authenticates, not an `arkavo:` prefixed form) and `public_key` is the base64url string sent. Proof of possession stops anyone who merely learns a Guardian's public key from enrolling it first, and binding the owner stops a captured proof from being replayed by another owner. `guardian_id` is not chosen by the caller: it is a UUID derived from the enrolled key's SHA-256, so the same key always enrolls under the same id. Response 200: `{"guardian_id": "<uuid>"}`. Errors: 400 key not 32 bytes, not a valid point, or weak (small-order), or `proof` missing, malformed, or not a valid signature by that key over that owner's enrollment; 401; 409 the key is already enrolled — by any owner, including a Guardian since revoked. A key enrolls at most once, so it has exactly one replay clock, and a revoked key cannot come back with a fresh one; enroll a new key instead.
+
+`GET /guardians` (0.60.0)
+
+Caller: the owner (`X-Auth-Token` passkey auth CWT). Response 200: `{"guardians": [{"guardian_id": "<uuid>", "name": string, "public_key": "<base64url, no padding>", "created_at": <unix>, "revoked": bool, "revoked_at": <unix, only when revoked>}]}`: every Guardian the owner enrolled, revoked ones included, so an owner can see which keys may quarantine and appraise its agents. Errors: 401; 403 the request carries `X-Guardian-Signature`; 429 with `Retry-After`.
 
 `DELETE /guardians/{guardian_id}`
 
@@ -257,9 +347,9 @@ signed bytes (UTF-8): METHOD "\n" PATH "\n" unix_ts "\n" hex(sha256(body))
 - Verified with strict Ed25519 verification against the public key enrolled under `guardian_id`, never a key carried by the request. A `guardian_id` that is not a canonical UUID (hyphenated, lower case), unknown, or revoked is refused (401) exactly as a signature that does not verify.
 - Replay protection: the server stores `last_signed_at`, the `unix_ts` of the most recent request from that Guardian whose signature verified — the clock advances whenever a request's signature verifies, regardless of whether the request then succeeds or is refused for another reason. A request whose `unix_ts` is not strictly greater than `last_signed_at` is refused (401), even inside the ±60 s window. A Guardian therefore sends at most one request per second, with increasing timestamps; a Guardian renewing appraisals for several agents spaces its requests accordingly.
 - Guardian throughput: because a Guardian's signed requests all share this one replay clock with whole-second timestamps that must strictly increase, a Guardian makes at most one signed request per second — about 900 agents at the 15-minute Guardian appraisal cap, fewer if it keeps headroom for quarantines. A Guardian client should allocate timestamps monotonically (`max(now, last + 1)`) and never send signed requests in parallel; a renewal and a quarantine stamped with the same second collide, and the second one to reach the server gets 401.
-- A Guardian may call only quarantine and appraisal, only for its owner's agents. Any other agent-plane request carrying `X-Guardian-Signature` (`/agents/authorize`, `/agents/delegations`, `/agents/challenge`, `/agents/token`, recover, status, `POST /guardians`, `DELETE /guardians/{guardian_id}`) gets 403 whether or not the signature verifies. That 403 applies to a well-formed request: a malformed JSON body or query string on one of those endpoints is rejected by request parsing (400/415/422) before the handler runs — quarantine and appraisal are the exception, since they read the raw body themselves and authenticate the caller (Guardian or owner) before parsing it as JSON.
-- Out of scope in v2: the Guardian's own health state, its observation pipeline, and escalation to the owner (the Guardian notifies the owner through its own channel, arkavo-edge#630 CAEP/SSF).
+- A Guardian may call only quarantine and appraisal, only for its owner's agents. Any other agent-plane request carrying `X-Guardian-Signature` (`/agents/authorize`, `/agents/claim`, `/agents/confirm`, `/agents/delegations`, `/agents/challenge`, `/agents/token`, recover, status, `POST /guardians`, `GET /guardians`, `DELETE /guardians/{guardian_id}`) gets 403 whether or not the signature verifies. That 403 applies to a well-formed request: a malformed JSON body or query string on one of those endpoints is rejected by request parsing (400/415/422) before the handler runs — quarantine and appraisal are the exception, since they read the raw body themselves and authenticate the caller (Guardian or owner) before parsing it as JSON.
+- Out of scope in v3: the Guardian's own health state, its observation pipeline, and escalation to the owner (the Guardian notifies the owner through its own channel, arkavo-edge#630 CAEP/SSF).
 
 ## Discovery
 
-`GET /.well-known/agent-configuration` carries `agent_state_endpoint` (`<issuer>/agents/{did}`: a template; append `/quarantine`, `/recover`, `/appraisal` or `/status`), `guardian_registration_endpoint` (`<issuer>/guardians`), `short_lived_token_lifetime_seconds` (`min(agent_token_lifetime_seconds, 300)`), `agent_status_lease_seconds` (5), `owner_appraisal_ttl_seconds`, `guardian_appraisal_max_seconds` and `contract_version` (`"v2"`). v1's `agent_workloads_endpoint` and `workload_status_lease_seconds` are gone.
+`GET /.well-known/agent-configuration` carries `agent_state_endpoint` (`<issuer>/agents/{did}`: a template; append `/quarantine`, `/recover`, `/appraisal` or `/status`), `guardian_registration_endpoint` (`<issuer>/guardians`), `short_lived_token_lifetime_seconds` (`min(agent_token_lifetime_seconds, 300)`), `agent_status_lease_seconds` (5), `owner_appraisal_ttl_seconds`, `guardian_appraisal_max_seconds`, `agent_claim_endpoint` (`<issuer>/agents/claim`) and `agent_confirmation_endpoint` (`<issuer>/agents/confirm`), both new in v3, and `contract_version` (`"v3"`). v1's `agent_workloads_endpoint` and `workload_status_lease_seconds` are gone.

@@ -67,6 +67,9 @@ account by its UUID.
 | `DELETE /admin/users/:id/moderator` | `{"reason": "…"}` | 200, whether or not the account held the role |
 | `GET /admin/users/:id/moderator` | none | 200 |
 
+Removing the role also stops and erases the account's report-alert phones
+([moderator-push.md](moderator-push.md)).
+
 `reason` is required: 1 to 1024 characters, otherwise 400. An account that
 doesn't exist or was deleted is 404. A concurrent change is 409; retry.
 

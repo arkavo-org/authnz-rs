@@ -227,6 +227,33 @@ lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
   reason) appears only where info logging is on.
 - `UserCredentials::moderator` reads a malformed record as not held.
 
+## moderator_push.rs: Moderators' alert phones (0.59.0)
+
+Contract: [docs/moderator-push.md](docs/moderator-push.md), built against by
+arks (the read and prune) and the Arkavo app (register, sign out).
+
+- `PUT`/`DELETE /me/moderator-push` (passkey auth CWT, original or renewed,
+  `agent::verify_passkey_auth_token`): `{apns_token (lowercase hex 64–200),
+  environment: "production"}` / `{apns_token}`. The `PUT` reads the role
+  from the row (`holds_moderator_role`, consistent), never from the token's
+  claim: 403 `not_moderator`; a deleted account 401. The `DELETE` takes any
+  live account. Checks run auth, body, then the store.
+- `GET`/`DELETE /moderators/push`: service CWT on
+  `MODERATOR_PUSH_CLIENT_IDS` (production `owner-kas-relay`, its own grant;
+  `arks-media` is kept away from push tokens on purpose). The read lists
+  the phones of accounts whose row holds the role **at that read** (one
+  `holds_moderator_role` per registered account), `no-store`, no account
+  ids, `[]` when none; a store fault is 500, never "none". The `DELETE`
+  removes exactly that token wherever registered.
+- `register`: a token moves to the account registering it (one token per
+  install), at most `MAX_DEVICES_PER_ACCOUNT` (5, the oldest replaced),
+  `MAX_DEVICES_TOTAL` (500, 503 `moderator_push_full`).
+- The role's removal (`moderator::delete_moderator`, either outcome) erases
+  the account's phones, best effort (`forget_on_role_removal`): the read
+  never lists them anyway. The deletion sweep erases them as a step that
+  stops the sweep on failure.
+- An APNs token is never logged, only `token_ref` (a SHA-256 prefix).
+
 ## market.rs: market.arkavo.com lifetime membership (#141)
 
 - Treated like Patreon (#91): identity stores only the link and asks the

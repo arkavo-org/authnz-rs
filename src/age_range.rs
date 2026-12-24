@@ -453,7 +453,7 @@ pub async fn submit_age_range(
     }
     // The last refusals before the writes: a deleted account or a sealing
     // failure spends no counter and stores nothing.
-    let Some(record) = app_state.db_store.get_user_by_id(&user_id).await? else {
+    let Some(record) = app_state.db_store.get_user_for_mint(&user_id).await? else {
         return Err(AgeRangeError::Unauthorized("account does not exist".into()));
     };
     let age_range_tdf = sealer
