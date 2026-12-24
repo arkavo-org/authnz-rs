@@ -27,7 +27,8 @@
 
 use authnz_rs::activity_token::{self, ActivityToken};
 use authnz_rs::constants::{
-    DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_TDF_CREATE, ENTITLEMENT_TDF_DECRYPT, creator_entitlement,
+    DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_TDF_CREATE,
+    ENTITLEMENT_TDF_DECRYPT, creator_entitlement,
 };
 use authnz_rs::credential_attestation::{self, CredentialAttestation};
 use authnz_rs::cwt::{
@@ -416,6 +417,34 @@ fn main() {
         "passkey_auth",
         "passkey auth CWT",
         &auth_token,
+        "phase2",
+        "accept",
+        None,
+    );
+
+    // The same person as a creator who may publish: the derived publishing
+    // entitlement, so a node can publish a bundle with identity's token.
+    let mut publisher_user = person_user(default_entitlements());
+    publisher_user
+        .derived_entitlements
+        .push(ENTITLEMENT_CREATOR_PUBLISH.into());
+    let publisher = fixed(
+        ArkavoClaims::auth(iss, ACCOUNT, 1, Some(&platform))
+            .with_idp("webauthn")
+            .with_arkavo_user(&publisher_user)
+            .with_arkavo_apple_linked(false)
+            .with_cnf(passkey_cnf.clone()),
+        3600,
+    );
+    let publisher_token = cwt::mint(&publisher, &mldsa, &kid).unwrap();
+    assert!(
+        String::from_utf8_lossy(&publisher_token).contains(ENTITLEMENT_CREATOR_PUBLISH),
+        "the publishing entitlement reaches the token"
+    );
+    add(
+        "passkey_auth_publisher",
+        "passkey auth CWT of a creator with the publishing entitlement",
+        &publisher_token,
         "phase2",
         "accept",
         None,
