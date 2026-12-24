@@ -14,7 +14,7 @@
 use crate::cwt::{CWT_TAG_PREFIX, CwtError, strip_cwt_tag};
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::{Signature, signature::Verifier};
 
 /// The payload key of the account's permanent handle.
 pub const HANDLE_CLAIM: &str = "arkavo_handle";
@@ -130,7 +130,7 @@ fn int(n: i64) -> Value {
 pub fn mint(
     profile: &Profile,
     claims: &Claims,
-    key: &SigningKey,
+    key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
     if !profile.allows(claims) {
@@ -163,17 +163,14 @@ pub fn mint(
         .map_err(|_| CwtError::Malformed)?;
 
     let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
+        .algorithm(key.algorithm())
         .key_id(kid.to_vec())
         .content_type(profile.content_type.to_string())
         .build();
     let inner = CoseSign1Builder::new()
         .protected(protected)
         .payload(bytes)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
+        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
         .build()
         .to_vec()
         .map_err(|_| CwtError::Malformed)?;
@@ -334,6 +331,7 @@ fn parse_cnf(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
     use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"purpose-test-kid";
