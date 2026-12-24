@@ -14,7 +14,6 @@
 use crate::cwt::{CWT_TAG_PREFIX, CwtError, strip_cwt_tag};
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, signature::Verifier};
 
 /// The payload key of the account's permanent handle.
 pub const HANDLE_CLAIM: &str = "arkavo_handle";
@@ -180,7 +179,8 @@ pub fn mint(
     Ok(out)
 }
 
-/// A verifier's first checks, as a reference: the tag, ES256, the content
+/// A verifier's first checks, as a reference: the tag, the `alg` (that of
+/// the key the `kid` names: ES256 or ML-DSA-87), the content
 /// type, a `kid` in `keys`, the signature, and exactly the profile's claims.
 /// The caller then checks the issuer, the audience and
 /// [`Claims::check_time`]. Identity never accepts a purpose token; this
@@ -193,9 +193,8 @@ pub fn open(
     let sign1 =
         coset::CoseSign1::from_slice(strip_cwt_tag(bytes)?).map_err(|_| CwtError::Malformed)?;
     let header = &sign1.protected.header;
-    match header.alg {
-        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
+    if !crate::keys::is_supported_alg(&header.alg) {
+        return Err(CwtError::UnsupportedAlg);
     }
     if header.content_type != Some(coset::ContentType::Text(profile.content_type.into()))
         || !header.crit.is_empty()
@@ -203,13 +202,7 @@ pub fn open(
     {
         return Err(CwtError::Malformed);
     }
-    let key = keys.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
+    keys.verify_sign1(&sign1)?;
     let claims = parse_payload(sign1.payload.as_deref().ok_or(CwtError::Malformed)?)?;
     if !profile.allows(&claims) {
         return Err(CwtError::Malformed);

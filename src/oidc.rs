@@ -716,9 +716,15 @@ impl OidcConfig {
         let issuer = env::var("OIDC_ISSUER")
             .unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
 
+        // ML-DSA-87 keys join the JWKS only once one signs (`jwks_keys`);
+        // id_tokens are ES256 until then, and JWKs of other kinds are built
+        // from the key once the KMS signer is in (#208).
         let jwks = keys
-            .iter()
-            .map(|(_, vk)| ec_public_key_to_jwk(&PublicKey::from(vk)))
+            .jwks_keys()
+            .map(|(_, key)| match key.es256() {
+                Some(vk) => ec_public_key_to_jwk(&PublicKey::from(vk)),
+                None => Err("an ML-DSA-87 key cannot be listed in jwks.json yet".to_string()),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let signing_kid = jwks[0].kid.clone();
 
@@ -938,8 +944,8 @@ pub async fn jwks(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl IntoRespo
 pub async fn cose_keys(Extension(app_state): Extension<AppState>) -> impl IntoResponse {
     use coset::AsCborValue;
     let mut key_values = Vec::new();
-    for (kid, vk) in app_state.cwt_keys.iter() {
-        match crate::cwt::cose_key_from_p256_verifying_key(vk, kid).to_cbor_value() {
+    for (kid, key) in app_state.cwt_keys.iter() {
+        match key.cose_key(kid).to_cbor_value() {
             Ok(v) => key_values.push(v),
             Err(e) => {
                 error!("cose_keys: CoseKey -> CBOR conversion failed: {:?}", e);
