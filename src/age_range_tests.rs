@@ -646,6 +646,81 @@ async fn facts_endpoint_serves_a_live_account_and_never_a_deleted_one() {
 }
 
 #[tokio::test]
+async fn a_canary_s_age_range_token_is_ml_dsa_87() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(acct) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let mut state =
+        crate::test_helpers::build_test_app_state_with_store(acct.ceremony.store.clone());
+    let kas = TestFactsKas::generate();
+    state.facts_sealer = Arc::new(Some(kas.sealer.clone()));
+    let key = AttestKey::new("M8GS7ZT95Y.com.arkavo.Arkavo");
+    state.app_attest_app_id = Arc::new(vec![key.app_id.clone()]);
+    state
+        .db_store
+        .create_device_binding(&key.binding(acct.user_id, 0))
+        .await
+        .unwrap();
+    let (state, kid) = with_canary(state, &[acct.user_id], &[], Canary::Up);
+    let sign_in = crate::test_helpers::auth_cwt_aged(&state, acct.user_id, 10);
+    let app = router(state.clone());
+    let peer = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 443));
+
+    let dev_key = SigningKey::generate();
+    let dev_pub = URL_SAFE_NO_PAD.encode(dev_key.verifying_key().to_sec1_point(false).as_bytes());
+    let orig = claims_of(&state, &sign_in);
+    let open_sig: Signature = dev_key.sign(open_message(&orig.sub, &orig.cti, &dev_pub).as_bytes());
+    let (st, opened) = send_json(
+        &app,
+        "POST",
+        "/session",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(peer),
+        Some(json!({
+            "publicKey": dev_pub,
+            "proof": URL_SAFE_NO_PAD.encode(open_sig.to_bytes()),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let session_id: Uuid = opened["sessionId"].as_str().unwrap().parse().unwrap();
+    let (st, ch) = send_json(
+        &app,
+        "GET",
+        "/age-range/challenge",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(peer),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch}");
+    let challenge = ch["challenge"].as_str().unwrap().to_string();
+    let (st, resp) = send_json(
+        &app,
+        "POST",
+        "/age-range",
+        Some(("X-Auth-Token", &sign_in)),
+        Some(peer),
+        Some(json!({
+            "sessionId": session_id,
+            "challenge": challenge,
+            "keyId": key.key_id,
+            "assertion": key.sign_age_range(&challenge, &session_id, Some(18), None, Some("self_declared"), 1),
+            "sessionProof": session_proof(&dev_key, &challenge, &session_id, Some(18), None, Some("self_declared")),
+            "lowerBound": 18,
+            "declaration": "self_declared",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(
+        alg_and_kid(resp["token"].as_str().unwrap()),
+        (ML_DSA_87, kid)
+    );
+}
+
+#[tokio::test]
 async fn end_to_end_age_range_tdf_is_session_scoped_and_rides_renewal_with_geoip() {
     let Some(acct) = registered_account(&unique_name()).await else {
         return;

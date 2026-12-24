@@ -130,7 +130,6 @@ impl MlDsa87KmsSigner {
     /// ML-DSA-87 signing key that allows `ML_DSA_SHAKE_256`. `key_arn` is the
     /// key's ARN.
     pub async fn connect(client: aws_sdk_kms::Client, key_arn: &str) -> Result<Self, String> {
-        use aws_sdk_kms::types::{KeySpec, KeyUsageType, SigningAlgorithmSpec};
         if !key_arn.starts_with("arn:") || !key_arn.contains(":key/") {
             return Err("the KMS key must be named by its key ARN, not an alias".to_string());
         }
@@ -145,6 +144,21 @@ impl MlDsa87KmsSigner {
                     aws_sdk_kms::error::DisplayErrorContext(&e)
                 )
             })?;
+        let mu_signer = Box::new(KmsMu {
+            client,
+            key_arn: key_arn.to_string(),
+        });
+        Self::from_public_key_output(&out, mu_signer)
+    }
+
+    /// The signer `GetPublicKey`'s answer describes, once it is an ML-DSA-87
+    /// signing key that allows `ML_DSA_SHAKE_256`, its μ signed by
+    /// `mu_signer`.
+    pub fn from_public_key_output(
+        out: &aws_sdk_kms::operation::get_public_key::GetPublicKeyOutput,
+        mu_signer: Box<dyn MuSigner>,
+    ) -> Result<Self, String> {
+        use aws_sdk_kms::types::{KeySpec, KeyUsageType, SigningAlgorithmSpec};
         if out.key_spec() != Some(&KeySpec::MlDsa87) {
             return Err(format!(
                 "the KMS key is {:?}, not ML_DSA_87",
@@ -167,13 +181,7 @@ impl MlDsa87KmsSigner {
             .public_key()
             .ok_or_else(|| "GetPublicKey returned no public key".to_string())?;
         let public_key = public_key_from_spki(der.as_ref())?;
-        Self::with_mu_signer(
-            public_key,
-            Box::new(KmsMu {
-                client,
-                key_arn: key_arn.to_string(),
-            }),
-        )
+        Self::with_mu_signer(public_key, mu_signer)
     }
 
     /// A signer over `public_key` whose μ is signed by `mu_signer`.
@@ -363,5 +371,92 @@ mod tests {
             skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
         };
         assert!(crate::cwt::verify(&token, &set, &opts).is_ok());
+    }
+
+    fn public_key_output(
+        spec: aws_sdk_kms::types::KeySpec,
+        usage: aws_sdk_kms::types::KeyUsageType,
+        algorithm: aws_sdk_kms::types::SigningAlgorithmSpec,
+        public_key: &[u8],
+    ) -> aws_sdk_kms::operation::get_public_key::GetPublicKeyOutput {
+        let mut der = ML_DSA_87_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(public_key);
+        aws_sdk_kms::operation::get_public_key::GetPublicKeyOutput::builder()
+            .key_spec(spec)
+            .key_usage(usage)
+            .signing_algorithms(algorithm)
+            .public_key(aws_sdk_kms::primitives::Blob::new(der))
+            .build()
+    }
+
+    #[tokio::test]
+    async fn the_key_kms_describes_is_read_with_its_thumbprint_kid() {
+        use aws_sdk_kms::types::{KeySpec, KeyUsageType, SigningAlgorithmSpec};
+        use base64::Engine;
+        use sha2::Digest;
+        let (mu, public_key) = LocalMu::generate();
+        let out = public_key_output(
+            KeySpec::MlDsa87,
+            KeyUsageType::SignVerify,
+            SigningAlgorithmSpec::MlDsaShake256,
+            &public_key,
+        );
+        let signer = MlDsa87KmsSigner::from_public_key_output(&out, Box::new(mu)).unwrap();
+        assert_eq!(signer.public_key(), &public_key[..]);
+        // RFC 7638 over the AKP JWK's required members, in order, written
+        // out here rather than through `akp_thumbprint`.
+        let jwk = format!(
+            r#"{{"alg":"ML-DSA-87","kty":"AKP","pub":"{}"}}"#,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&public_key)
+        );
+        assert_eq!(signer.kid(), &sha2::Sha256::digest(jwk.as_bytes())[..]);
+        assert!(signer.self_test().await.is_ok());
+    }
+
+    #[test]
+    fn a_key_that_is_not_an_ml_dsa_87_signing_key_is_refused() {
+        use aws_sdk_kms::types::{KeySpec, KeyUsageType, SigningAlgorithmSpec};
+        let (_, public_key) = LocalMu::generate();
+        for (spec, usage, algorithm, key) in [
+            (
+                KeySpec::EccNistP256,
+                KeyUsageType::SignVerify,
+                SigningAlgorithmSpec::MlDsaShake256,
+                &public_key[..],
+            ),
+            (
+                KeySpec::MlDsa87,
+                KeyUsageType::EncryptDecrypt,
+                SigningAlgorithmSpec::MlDsaShake256,
+                &public_key[..],
+            ),
+            (
+                KeySpec::MlDsa87,
+                KeyUsageType::SignVerify,
+                SigningAlgorithmSpec::EcdsaSha256,
+                &public_key[..],
+            ),
+            (
+                KeySpec::MlDsa87,
+                KeyUsageType::SignVerify,
+                SigningAlgorithmSpec::MlDsaShake256,
+                &public_key[..100],
+            ),
+        ] {
+            let out = public_key_output(spec.clone(), usage.clone(), algorithm.clone(), key);
+            let (mu, _) = LocalMu::generate();
+            assert!(
+                MlDsa87KmsSigner::from_public_key_output(&out, Box::new(mu)).is_err(),
+                "{spec:?} {usage:?} {algorithm:?} {}",
+                key.len()
+            );
+        }
+        let no_key = aws_sdk_kms::operation::get_public_key::GetPublicKeyOutput::builder()
+            .key_spec(KeySpec::MlDsa87)
+            .key_usage(KeyUsageType::SignVerify)
+            .signing_algorithms(SigningAlgorithmSpec::MlDsaShake256)
+            .build();
+        let (mu, _) = LocalMu::generate();
+        assert!(MlDsa87KmsSigner::from_public_key_output(&no_key, Box::new(mu)).is_err());
     }
 }

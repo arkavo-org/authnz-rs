@@ -51,6 +51,7 @@ pub const PROFILE: Profile = Profile {
     bound: true,
     handle: true,
     may_entitle: None,
+    pseudonymous: false,
 };
 
 /// Crockford base-32 in canonical (uppercase) form: no I, L, O or U.

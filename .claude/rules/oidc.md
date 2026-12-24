@@ -34,7 +34,9 @@ paths:
   `temporarily_unavailable`, for writes too (nothing is kept locally that
   another process would not find), never `invalid_grant`, on which a client
   throws its session away. A code whose refresh session could not be stored
-  goes back for a retry.
+  goes back for a retry. An access token that cannot be signed (an
+  ML-DSA-87 canary whose KMS key is down or unread, #208) is the same 503
+  `temporarily_unavailable` with `Retry-After`, and its code goes back too.
 - **Refresh sessions** (0.60.0, `oidc::RefreshSession`; RFC 9700):
   - One record per session, `authnz:eph:oidc-refresh-session:<id>`, beside
     its current token's `oidc:refresh:<sha256>`: **two keys, however often the

@@ -41,4 +41,13 @@ paths:
   never `cwt_signing_key` directly: `mint_cwt`, `mint_purpose` (with the
   account the token is for) or `mint_attestation`. It picks the KMS key for
   the `MLDSA_CANARY_*` accounts and clients and the PEM key for everyone
-  else. A KMS failure fails only that mint, never falls back to ES256.
+  else. A KMS failure fails only that mint, never falls back to ES256; nor
+  does a key that could not be read at startup. Handlers never see the PEM
+  key: `AppState::cwt_signing_key` exists only in tests.
+- **A pseudonymous profile is never canary-signed** (`Profile::pseudonymous`,
+  the activity token): a canary key's signature would tell which account a
+  pseudonym belongs to. Set it on any profile whose `sub` is not the account.
+- **A canary mint that cannot be signed is `CwtError::SignerUnavailable`**,
+  answered 503 with `Retry-After` (`edge::signer_unavailable`) on every
+  route, never 401 or 500: a client signs in again on a 401. Keep a new
+  route's error type mapping it the same way.

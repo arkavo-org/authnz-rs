@@ -37,6 +37,11 @@ pub struct Profile {
     /// Which entitlements it may carry, each only while the account holds it.
     /// `None`: no entitlement.
     pub may_entitle: Option<fn(&str) -> bool>,
+    /// Whether the token names no account, only a pseudonym (the activity
+    /// token). Such a token is never a canary token (#208,
+    /// `token_signer`): a key only the canary's tokens carry would tie the
+    /// pseudonym to the canary list.
+    pub pseudonymous: bool,
 }
 
 /// Every profile.
@@ -398,6 +403,7 @@ mod tests {
             bound: false,
             handle: false,
             may_entitle: Some(|e| e == HELD),
+            pseudonymous: false,
         };
         let key = SigningKey::generate();
         let keys = crate::keys::KeySet::new(*key.verifying_key(), KID.to_vec());

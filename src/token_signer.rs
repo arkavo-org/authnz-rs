@@ -12,18 +12,31 @@
 //!   (OIDC client ids, for service tokens): whose tokens the KMS key signs in
 //!   `pem` mode, so a real ML-DSA-87 token reaches the running verifiers
 //!   before the switch. Empty by default. A malformed entry, or a list
-//!   without the key ARN, fails startup. A failed KMS signature fails that
-//!   token's mint (never an ES256 fallback, so the canary stays honest) and
-//!   touches no one else's sign-in. Each canary signature is logged with the
-//!   `kid` and the time it took, never the token.
+//!   without the key ARN, fails startup. **The canary never falls back to
+//!   ES256**: a failed KMS signature fails that token's mint, and a key that
+//!   could not be read at startup fails every canary mint until a restart
+//!   reads it, so the canary stays honest. Either touches no one else's
+//!   sign-in, and the routes answer 503 with `Retry-After`, never 401. Each
+//!   canary signature is logged with the `kid` and the time it took, never
+//!   the token.
 //! - Everything for a canary account is ML-DSA-87: its passkey and renewed
 //!   tokens, OIDC access tokens, DeviceCheck tokens, agent tokens whose root
-//!   it is, purpose tokens and passkey credential attestations. Its
-//!   id_tokens stay ES256 in Phase 1: `jwks.json` lists no ML-DSA key yet.
+//!   it is, purpose tokens and passkey credential attestations. Two
+//!   exceptions: its id_tokens stay ES256 in Phase 1 (`jwks.json` lists no
+//!   ML-DSA key yet), and so do its pseudonymous tokens
+//!   ([`crate::purpose_token::Profile::pseudonymous`], the activity token):
+//!   a key only the canary's tokens carry would tie the pseudonym to the
+//!   canary list.
+//! - List the canary in a second deploy, after the key's: a verifier caches
+//!   `cose-keys` (identity answers `max-age=600`, the platform refreshes
+//!   every 10 minutes and does not refetch on an unknown `kid`), so a canary
+//!   token minted before every verifier has loaded the key is refused there.
+//!   The first deploy sets `TOKEN_SIGNER_KMS_KEY_ARN` alone; the canary
+//!   lists follow once every verifier's refresh shows the key's `kid`.
 
 use crate::cwt::{ArkavoClaims, CwtError};
 use crate::kms_signer::MlDsa87KmsSigner;
-use crate::signer::AsyncCoseSigner;
+use crate::signer::{AsyncCoseSigner, CoseSigner, MlDsa87Key, SignError};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use log::info;
@@ -167,11 +180,82 @@ pub fn signee_of(claims: &ArkavoClaims) -> Signee {
         .map_or(Signee::Nobody, Signee::Account)
 }
 
+/// The future [`CanaryKey::self_test`] returns.
+pub type SelfTestFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<std::time::Duration, SignError>> + Send + 'a>,
+>;
+
+/// The canary's ML-DSA-87 key: the KMS key ([`MlDsa87KmsSigner`]), or in
+/// tests an in-process one ([`LocalCanaryKey`]).
+pub trait CanaryKey: AsyncCoseSigner {
+    /// RFC 7638 thumbprint of the key's AKP JWK, raw 32 bytes: its `kid`.
+    fn kid(&self) -> &[u8];
+    /// The raw 2,592-byte public key.
+    fn public_key(&self) -> &[u8];
+    /// One signature over a fixed message that can't parse as a token,
+    /// checked; how long it took.
+    fn self_test(&self) -> SelfTestFuture<'_>;
+}
+
+impl CanaryKey for MlDsa87KmsSigner {
+    fn kid(&self) -> &[u8] {
+        MlDsa87KmsSigner::kid(self)
+    }
+
+    fn public_key(&self) -> &[u8] {
+        MlDsa87KmsSigner::public_key(self)
+    }
+
+    fn self_test(&self) -> SelfTestFuture<'_> {
+        Box::pin(MlDsa87KmsSigner::self_test(self))
+    }
+}
+
+/// An in-process ML-DSA-87 key in the canary's place, for tests. No setting
+/// selects it: startup only ever connects to KMS.
+pub struct LocalCanaryKey {
+    key: MlDsa87Key,
+    kid: Vec<u8>,
+}
+
+impl LocalCanaryKey {
+    /// A fresh key.
+    pub fn generate() -> Self {
+        let key = MlDsa87Key::generate().expect("an ML-DSA-87 key");
+        let kid = key.kid();
+        Self { key, kid }
+    }
+}
+
+impl CoseSigner for LocalCanaryKey {
+    fn algorithm(&self) -> coset::iana::Algorithm {
+        CoseSigner::algorithm(&self.key)
+    }
+
+    fn cose_sign(&self, to_sign: &[u8]) -> Vec<u8> {
+        self.key.cose_sign(to_sign)
+    }
+}
+
+impl CanaryKey for LocalCanaryKey {
+    fn kid(&self) -> &[u8] {
+        &self.kid
+    }
+
+    fn public_key(&self) -> &[u8] {
+        self.key.public_key()
+    }
+
+    fn self_test(&self) -> SelfTestFuture<'_> {
+        Box::pin(async { Ok(std::time::Duration::ZERO) })
+    }
+}
+
 /// The signer of every token identity mints.
 pub struct TokenSigners {
     es256: Arc<p256::ecdsa::SigningKey>,
     es256_kid: Vec<u8>,
-    kms: Option<Arc<MlDsa87KmsSigner>>,
+    kms: Option<Arc<dyn CanaryKey>>,
     canary_accounts: HashSet<Uuid>,
     canary_clients: HashSet<String>,
 }
@@ -196,42 +280,47 @@ impl TokenSigners {
     }
 
     /// ES256 for everyone but the canary, whose tokens `kms` signs. Without
-    /// `kms` (its key could not be read at startup) the canary is off.
+    /// `kms` (its key could not be read at startup) every canary mint fails,
+    /// never falling back to ES256.
     pub fn with_canary(
         key: Arc<p256::ecdsa::SigningKey>,
         kid: Vec<u8>,
-        kms: Option<Arc<MlDsa87KmsSigner>>,
+        kms: Option<Arc<dyn CanaryKey>>,
         canary_accounts: HashSet<Uuid>,
         canary_clients: HashSet<String>,
     ) -> Self {
-        let on = kms.is_some();
         Self {
             es256: key,
             es256_kid: kid,
             kms,
-            canary_accounts: if on { canary_accounts } else { HashSet::new() },
-            canary_clients: if on { canary_clients } else { HashSet::new() },
+            canary_accounts,
+            canary_clients,
         }
     }
 
-    fn pick(&self, who: &Signee) -> Pick<'_> {
-        let canary = match who {
+    /// Whether `who` is on a canary list.
+    fn is_canary(&self, who: &Signee) -> bool {
+        match who {
             Signee::Account(id) => self.canary_accounts.contains(id),
             Signee::Client(id) => self.canary_clients.contains(id),
             Signee::Nobody => false,
-        };
-        match (&self.kms, canary) {
-            (Some(kms), true) => Pick {
-                key: kms.as_ref(),
-                kid: kms.kid(),
-                canary: true,
-            },
-            _ => Pick {
+        }
+    }
+
+    fn pick(&self, who: &Signee) -> Result<Pick<'_>, CwtError> {
+        if !self.is_canary(who) {
+            return Ok(Pick {
                 key: self.es256.as_ref(),
                 kid: &self.es256_kid,
                 canary: false,
-            },
+            });
         }
+        let kms = self.kms.as_ref().ok_or(CwtError::SignerUnavailable)?;
+        Ok(Pick {
+            key: kms.as_ref(),
+            kid: kms.kid(),
+            canary: true,
+        })
     }
 
     fn log_canary(pick: &Pick<'_>, what: &str, who: &Signee, started: std::time::Instant) {
@@ -252,22 +341,27 @@ impl TokenSigners {
     /// Sign a CWT with the key [`signee_of`] its claims picks.
     pub async fn mint_cwt(&self, claims: &ArkavoClaims) -> Result<Vec<u8>, CwtError> {
         let who = signee_of(claims);
-        let pick = self.pick(&who);
+        let pick = self.pick(&who)?;
         let started = std::time::Instant::now();
         let bytes = crate::cwt::mint_with(claims, pick.key, pick.kid).await?;
         Self::log_canary(&pick, "cwt", &who, started);
         Ok(bytes)
     }
 
-    /// Sign a purpose token for `account`.
+    /// Sign a purpose token for `account`. A pseudonymous profile's token is
+    /// never a canary token.
     pub async fn mint_purpose(
         &self,
         profile: &crate::purpose_token::Profile,
         claims: &crate::purpose_token::Claims,
         account: &Uuid,
     ) -> Result<Vec<u8>, CwtError> {
-        let who = Signee::Account(*account);
-        let pick = self.pick(&who);
+        let who = if profile.pseudonymous {
+            Signee::Nobody
+        } else {
+            Signee::Account(*account)
+        };
+        let pick = self.pick(&who)?;
         let started = std::time::Instant::now();
         let bytes = crate::purpose_token::mint_with(profile, claims, pick.key, pick.kid).await?;
         Self::log_canary(&pick, profile.name, &who, started);
@@ -281,7 +375,7 @@ impl TokenSigners {
         account: &Uuid,
     ) -> Result<Vec<u8>, CwtError> {
         let who = Signee::Account(*account);
-        let pick = self.pick(&who);
+        let pick = self.pick(&who)?;
         let started = std::time::Instant::now();
         let bytes =
             crate::credential_attestation::mint_with(attestation, pick.key, pick.kid).await?;
@@ -388,11 +482,25 @@ mod tests {
         let signers = TokenSigners::with_canary(
             Arc::new(es),
             es_kid,
-            Some(Arc::new(kms)),
+            Some(Arc::new(kms) as Arc<dyn CanaryKey>),
             accounts.iter().copied().collect(),
             clients.iter().map(|c| c.to_string()).collect(),
         );
         (signers, set)
+    }
+
+    fn header_of(token: &[u8]) -> coset::Header {
+        use coset::{CborSerializable, TaggedCborSerializable};
+        let inner = token
+            .strip_prefix(&crate::cwt::CWT_TAG_PREFIX[..])
+            .unwrap_or(token);
+        // A CWT is tag 61 around an untagged COSE_Sign1; a purpose token or
+        // an attestation may carry the COSE_Sign1 tag (18) itself.
+        coset::CoseSign1::from_tagged_slice(inner)
+            .or_else(|_| coset::CoseSign1::from_slice(inner))
+            .unwrap()
+            .protected
+            .header
     }
 
     fn alg_of(token: &[u8]) -> Option<coset::Algorithm> {
@@ -435,7 +543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_the_kms_key_the_canary_is_off() {
+    async fn without_the_kms_key_every_canary_mint_fails_and_never_falls_back() {
         let canary: Uuid = ACCOUNT.parse().unwrap();
         let es = p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap();
         let signers = TokenSigners::with_canary(
@@ -443,13 +551,90 @@ mod tests {
             b"kid".to_vec(),
             None,
             [canary].into_iter().collect(),
-            HashSet::new(),
+            ["test-client".to_string()].into_iter().collect(),
         );
-        let token = signers.mint_cwt(&claims(ACCOUNT)).await.unwrap();
+        for sub in [ACCOUNT, "client:test-client"] {
+            assert!(
+                matches!(
+                    signers.mint_cwt(&claims(sub)).await,
+                    Err(CwtError::SignerUnavailable)
+                ),
+                "{sub}"
+            );
+        }
+        let profile = &crate::game_token::PROFILE;
+        assert!(matches!(
+            signers
+                .mint_purpose(profile, &claims_for(profile), &canary)
+                .await,
+            Err(CwtError::SignerUnavailable)
+        ));
+        let other = signers
+            .mint_cwt(&claims(&Uuid::new_v4().to_string()))
+            .await
+            .unwrap();
         assert_eq!(
-            alg_of(&token),
+            alg_of(&other),
             Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256))
         );
+    }
+
+    /// Claims `profile` accepts: `cnf` and the handle exactly when it binds
+    /// or names them, no entitlement.
+    fn claims_for(profile: &crate::purpose_token::Profile) -> crate::purpose_token::Claims {
+        crate::purpose_token::Claims {
+            iss: "https://identity.example".into(),
+            sub: ACCOUNT.into(),
+            aud: "https://purpose.example".into(),
+            iat: 1,
+            exp: 2,
+            cti: [7; 16],
+            handle: profile.handle.then(|| "someone.arkavo.social".to_string()),
+            entitlements: Vec::new(),
+            cnf: profile.bound.then_some(([2; 32], [3; 32])),
+        }
+    }
+
+    #[tokio::test]
+    async fn purpose_tokens_and_attestations_follow_the_canary_except_pseudonymous_ones() {
+        let canary: Uuid = ACCOUNT.parse().unwrap();
+        let (signers, _) = signers(&[canary], &[]);
+        let ml = Some(coset::Algorithm::Assigned(
+            coset::iana::Algorithm::ML_DSA_87,
+        ));
+        let es = Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256));
+        for (profile, want) in [
+            (&crate::owner_kas_token::PROFILE, &ml),
+            (&crate::game_token::PROFILE, &ml),
+            (&crate::activity_token::PROFILE, &es),
+        ] {
+            let token = signers
+                .mint_purpose(profile, &claims_for(profile), &canary)
+                .await
+                .unwrap();
+            assert_eq!(&header_of(&token).alg, want, "{}", profile.name);
+            let other = signers
+                .mint_purpose(profile, &claims_for(profile), &Uuid::new_v4())
+                .await
+                .unwrap();
+            assert_eq!(&header_of(&other).alg, &es, "{}", profile.name);
+        }
+        const { assert!(crate::activity_token::PROFILE.pseudonymous) };
+        let attestation = crate::credential_attestation::CredentialAttestation {
+            iss: "https://identity.example".into(),
+            sub: ACCOUNT.into(),
+            credential_id: vec![1; 16],
+            x: [2; 32],
+            y: [3; 32],
+            rp_id: "identity.example".into(),
+            iat: 1,
+            handle: None,
+        };
+        let token = signers
+            .mint_attestation(&attestation, &canary)
+            .await
+            .unwrap();
+        assert_eq!(header_of(&token).alg, ml);
     }
 
     #[tokio::test]
@@ -463,12 +648,23 @@ mod tests {
         let signers = TokenSigners::with_canary(
             Arc::new(es),
             b"kid".to_vec(),
-            Some(Arc::new(kms)),
+            Some(Arc::new(kms) as Arc<dyn CanaryKey>),
             [canary].into_iter().collect(),
             HashSet::new(),
         );
         assert!(matches!(
             signers.mint_cwt(&claims(ACCOUNT)).await,
+            Err(CwtError::SignerUnavailable)
+        ));
+        // No ES256 fallback on any path.
+        assert!(matches!(
+            signers
+                .mint_purpose(
+                    &crate::owner_kas_token::PROFILE,
+                    &claims_for(&crate::owner_kas_token::PROFILE),
+                    &canary,
+                )
+                .await,
             Err(CwtError::SignerUnavailable)
         ));
         assert!(

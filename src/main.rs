@@ -77,6 +77,8 @@ mod apple_tokens_tests;
 #[cfg(test)]
 mod authentication_tests;
 mod authn;
+#[cfg(test)]
+mod canary_tests;
 mod creator_access;
 mod db;
 mod device_check;
@@ -428,10 +430,14 @@ pub struct AppState {
     pub signing_key: Arc<SigningKey<NistP256>>,
     pub encoding_key: Arc<EncodingKey>,
     pub decoding_key: Arc<DecodingKey>,
+    /// The ES256 token key, for tests that build tokens by hand. Only test
+    /// builds have it, so a handler that signs without
+    /// [`AppState::token_signers`] does not build (#208).
+    #[cfg(test)]
     pub cwt_signing_key: Arc<p256::ecdsa::SigningKey>,
-    /// What signs each token (#208): the ES256 key above, or for the
-    /// ML-DSA-87 canary the KMS key (`authnz_rs::token_signer`). Every mint
-    /// goes through it.
+    /// What signs each token (#208): the ES256 key from `ENCODING_KEY_PATH`,
+    /// or for the ML-DSA-87 canary the KMS key (`authnz_rs::token_signer`).
+    /// Every mint goes through it.
     pub token_signers: Arc<authnz_rs::token_signer::TokenSigners>,
     /// Every key inbound CWTs are verified against, by `kid`: the current
     /// signing key first, then the `VERIFY_ONLY_KEY_PATHS` keys (#107).
@@ -440,6 +446,8 @@ pub struct AppState {
     /// RFC 7638 JWK thumbprint as raw 32-byte SHA-256 hash.
     /// JWKS advertises the base64url-encoded form of the same bytes
     /// (see oidc::ec_public_key_to_jwk), so CWT and JWT share the same kid.
+    /// Test builds only, beside [`AppState::cwt_signing_key`].
+    #[cfg(test)]
     pub cwt_kid: Arc<Vec<u8>>,
     /// CWT/OIDC issuer string. Resolved once at startup from `OIDC_ISSUER`
     /// (falling back to [`crate::constants::DEFAULT_OIDC_ISSUER`]) so mint
@@ -894,9 +902,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         signing_key: Arc::new(signing_key),
         encoding_key: Arc::new(encoding_key),
         decoding_key: Arc::new(decoding_key),
+        #[cfg(test)]
         cwt_signing_key,
         token_signers: Arc::new(token_signers),
         cwt_keys: Arc::new(cwt_keys),
+        #[cfg(test)]
         cwt_kid: Arc::new(cwt_kid),
         issuer: Arc::new(issuer),
         platform_audience: Arc::new(platform_audience),
@@ -1809,11 +1819,31 @@ async fn token_signers(
     ),
     Box<dyn std::error::Error>,
 > {
-    use authnz_rs::token_signer::{Mode, SignerConfig, TokenSigners};
+    let config = authnz_rs::token_signer::SignerConfig::parse(|k| env::var(k).ok())
+        .map_err(|e| format!("Token signer config: {e}"))?;
+    let signers = build_token_signers(&config, es256, kid, cwt_keys, async |arn: String| {
+        let client = aws_sdk_kms::Client::new(&db::aws_config().await);
+        authnz_rs::kms_signer::MlDsa87KmsSigner::connect(client, &arn)
+            .await
+            .map(|signer| Arc::new(signer) as Arc<dyn authnz_rs::token_signer::CanaryKey>)
+    })
+    .await?;
+    Ok((signers, config))
+}
+
+/// The token signers `config` describes. `connect` reads the KMS key named
+/// by its ARN. A key it cannot read is not published, and every canary mint
+/// then fails (503) until a restart reads it: never an ES256 fallback.
+async fn build_token_signers(
+    config: &authnz_rs::token_signer::SignerConfig,
+    es256: &Arc<p256::ecdsa::SigningKey>,
+    kid: &[u8],
+    cwt_keys: &mut keys::KeySet,
+    connect: impl AsyncFnOnce(String) -> Result<Arc<dyn authnz_rs::token_signer::CanaryKey>, String>,
+) -> Result<authnz_rs::token_signer::TokenSigners, Box<dyn std::error::Error>> {
+    use authnz_rs::token_signer::{Mode, TokenSigners};
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let config = SignerConfig::parse(|k| env::var(k).ok())
-        .map_err(|e| format!("Token signer config: {e}"))?;
     if config.mode == Mode::Kms {
         return Err(
             "TOKEN_SIGNER=kms: this build signs with the PEM key only (the switch \
@@ -1823,10 +1853,9 @@ async fn token_signers(
     }
     let Some(arn) = &config.kms_key_arn else {
         log::info!("Token signer: pem, no ML-DSA-87 key");
-        return Ok((TokenSigners::es256(es256.clone(), kid.to_vec()), config));
+        return Ok(TokenSigners::es256(es256.clone(), kid.to_vec()));
     };
-    let client = aws_sdk_kms::Client::new(&db::aws_config().await);
-    let kms = match authnz_rs::kms_signer::MlDsa87KmsSigner::connect(client, arn).await {
+    let kms = match connect(arn.clone()).await {
         Ok(signer) => {
             let key = keys::VerifyKey::ml_dsa_87(signer.public_key().to_vec())?;
             cwt_keys
@@ -1842,11 +1871,16 @@ async fn token_signers(
                     "ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail"
                 ),
             }
-            Some(Arc::new(signer))
+            Some(signer)
         }
         Err(e) => {
             log::error!(
-                "ML-DSA-87 KMS key unavailable ({e}): no ML-DSA-87 key published, canary off"
+                "ML-DSA-87 KMS key unavailable ({e}): no ML-DSA-87 key published{}",
+                if config.has_canary() {
+                    "; every canary mint fails (503) until a restart reads the key"
+                } else {
+                    ""
+                }
             );
             None
         }
@@ -1859,18 +1893,17 @@ async fn token_signers(
             if kms.is_some() {
                 ""
             } else {
-                " (off: no KMS key)"
+                " (failing: no KMS key)"
             }
         );
     }
-    let signers = TokenSigners::with_canary(
+    Ok(TokenSigners::with_canary(
         es256.clone(),
         kid.to_vec(),
         kms,
         config.canary_accounts.clone(),
         config.canary_clients.clone(),
-    );
-    Ok((signers, config))
+    ))
 }
 
 fn load_single_ec_key(key_path: &str) -> Result<SigningKey<NistP256>, Box<dyn std::error::Error>> {
@@ -2127,6 +2160,120 @@ enum LoadKeysError {
 mod tests {
 
     use super::parse_app_attest_app_ids;
+
+    #[tokio::test]
+    async fn startup_publishes_the_kms_key_and_never_falls_back_when_it_is_unread() {
+        use authnz_rs::token_signer::{
+            CanaryKey, ENV_CANARY_ACCOUNTS, ENV_KMS_KEY_ARN, ENV_TOKEN_SIGNER, LocalCanaryKey,
+            SignerConfig,
+        };
+        use std::sync::Arc;
+        const ARN: &str =
+            "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000";
+        let es = Arc::new(p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap());
+        let kid = super::keys::thumbprint_kid(es.verifying_key()).unwrap();
+        let fresh_set = || super::keys::KeySet::new(*es.verifying_key(), kid.clone());
+        let config = |pairs: &[(&str, &str)]| {
+            SignerConfig::parse(|k| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            })
+            .unwrap()
+        };
+        let canary = uuid::Uuid::new_v4();
+        let claims = |sub: &str| {
+            authnz_rs::cwt::ArkavoClaims::auth("https://identity.example", sub, 1, None)
+        };
+        let alg = |token: &[u8]| {
+            use coset::CborSerializable;
+            let inner = authnz_rs::cwt::strip_cwt_tag(token).unwrap();
+            coset::CoseSign1::from_slice(inner)
+                .unwrap()
+                .protected
+                .header
+                .alg
+        };
+        let ml = Some(coset::Algorithm::Assigned(
+            coset::iana::Algorithm::ML_DSA_87,
+        ));
+        let es256 = Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256));
+
+        // `kms` mode is refused by this build, before any connection.
+        let mut set = fresh_set();
+        let kms_mode = config(&[(ENV_TOKEN_SIGNER, "kms"), (ENV_KMS_KEY_ARN, ARN)]);
+        assert!(
+            super::build_token_signers(&kms_mode, &es, &kid, &mut set, async |_| {
+                panic!("kms mode connects to nothing")
+            })
+            .await
+            .is_err()
+        );
+
+        // No key ARN: ES256 alone, nothing to connect to.
+        let mut set = fresh_set();
+        let signers = super::build_token_signers(&config(&[]), &es, &kid, &mut set, async |_| {
+            panic!("no ARN, no connection")
+        })
+        .await
+        .unwrap();
+        assert_eq!(set.iter().count(), 1);
+        assert_eq!(
+            alg(&signers
+                .mint_cwt(&claims(&canary.to_string()))
+                .await
+                .unwrap()),
+            es256
+        );
+
+        let with_canary = config(&[
+            (ENV_KMS_KEY_ARN, ARN),
+            (ENV_CANARY_ACCOUNTS, &canary.to_string()),
+        ]);
+        // The key read: published under its own kid, and the canary's.
+        let local = Arc::new(LocalCanaryKey::generate());
+        let key_kid = local.kid().to_vec();
+        let mut set = fresh_set();
+        let signers = super::build_token_signers(&with_canary, &es, &kid, &mut set, {
+            let local = local.clone();
+            async move |arn: String| {
+                assert_eq!(arn, ARN);
+                Ok(local as Arc<dyn CanaryKey>)
+            }
+        })
+        .await
+        .unwrap();
+        assert!(set.get(&key_kid).is_some());
+        let c = claims(&canary.to_string());
+        let token = signers.mint_cwt(&c).await.unwrap();
+        assert_eq!(alg(&token), ml);
+        let opts = authnz_rs::cwt::VerifyOptions {
+            expected_iss: None,
+            expected_aud: None,
+            now: c.iat,
+            skew_secs: authnz_rs::cwt::DEFAULT_SKEW_SECS,
+        };
+        assert!(authnz_rs::cwt::verify(&token, &set, &opts).is_ok());
+
+        // The key unread: not published, and every canary mint fails.
+        let mut set = fresh_set();
+        let signers = super::build_token_signers(&with_canary, &es, &kid, &mut set, async |_| {
+            Err("KMS unreachable".to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(set.iter().count(), 1);
+        assert!(matches!(
+            signers.mint_cwt(&claims(&canary.to_string())).await,
+            Err(authnz_rs::cwt::CwtError::SignerUnavailable)
+        ));
+        let other = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            alg(&signers.mint_cwt(&claims(&other)).await.unwrap()),
+            es256
+        );
+    }
 
     /// `VERIFY_ONLY_KEY_PATHS` (#107): each listed PEM joins the set after
     /// the current key; an unreadable path, a non-SPKI file, the current key
@@ -2984,4 +3131,95 @@ pub(crate) mod test_helpers {
             reserved_names: Arc::new(Default::default()),
         }
     }
+
+    /// How the canary's key behaves in [`with_canary`].
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Canary {
+        /// An in-process ML-DSA-87 key in KMS's place, published.
+        Up,
+        /// Published, but every signature fails (KMS down or refusing).
+        Down,
+        /// Never read (KMS unreachable at startup), so not published.
+        Unread,
+    }
+
+    struct DownKey(authnz_rs::token_signer::LocalCanaryKey);
+
+    impl authnz_rs::signer::AsyncCoseSigner for DownKey {
+        fn algorithm(&self) -> coset::iana::Algorithm {
+            coset::iana::Algorithm::ML_DSA_87
+        }
+
+        fn sign<'a>(&'a self, _: &'a [u8]) -> authnz_rs::signer::SignFuture<'a> {
+            Box::pin(async { Err(authnz_rs::signer::SignError::Unavailable) })
+        }
+    }
+
+    impl authnz_rs::token_signer::CanaryKey for DownKey {
+        fn kid(&self) -> &[u8] {
+            authnz_rs::token_signer::CanaryKey::kid(&self.0)
+        }
+
+        fn public_key(&self) -> &[u8] {
+            authnz_rs::token_signer::CanaryKey::public_key(&self.0)
+        }
+
+        fn self_test(&self) -> authnz_rs::token_signer::SelfTestFuture<'_> {
+            Box::pin(async { Err(authnz_rs::signer::SignError::Unavailable) })
+        }
+    }
+
+    /// `state` with the ML-DSA-87 canary on for `accounts` and `clients`,
+    /// and the canary key's `kid`. Its key is published in `cwt_keys`
+    /// unless `Unread`.
+    pub(crate) fn with_canary(
+        mut state: AppState,
+        accounts: &[uuid::Uuid],
+        clients: &[&str],
+        canary: Canary,
+    ) -> (AppState, Vec<u8>) {
+        use authnz_rs::token_signer::{CanaryKey, LocalCanaryKey, TokenSigners};
+        let local = LocalCanaryKey::generate();
+        let kid = local.kid().to_vec();
+        let key: Option<Arc<dyn CanaryKey>> = match canary {
+            Canary::Up => Some(Arc::new(local)),
+            Canary::Down => Some(Arc::new(DownKey(local))),
+            Canary::Unread => None,
+        };
+        if let Some(k) = &key {
+            let mut set = (*state.cwt_keys).clone();
+            set.add_verify_only_key(
+                keys::VerifyKey::ml_dsa_87(k.public_key().to_vec()).unwrap(),
+                kid.clone(),
+            )
+            .unwrap();
+            state.cwt_keys = Arc::new(set);
+        }
+        state.token_signers = Arc::new(TokenSigners::with_canary(
+            state.cwt_signing_key.clone(),
+            state.cwt_kid.to_vec(),
+            key,
+            accounts.iter().copied().collect(),
+            clients.iter().map(|c| c.to_string()).collect(),
+        ));
+        (state, kid)
+    }
+
+    /// The protected header's `alg` and `kid` of a token as a header carries
+    /// it (unpadded base64url): a CWT (tag 61) or a tagged COSE_Sign1.
+    pub(crate) fn alg_and_kid(token: &str) -> (Option<coset::Algorithm>, Vec<u8>) {
+        use coset::{CborSerializable, TaggedCborSerializable};
+        let raw = crate::cwt::decode_from_header(token).expect("base64url");
+        let inner = crate::cwt::strip_cwt_tag(&raw).unwrap_or(&raw);
+        let sign1 = coset::CoseSign1::from_tagged_slice(inner)
+            .or_else(|_| coset::CoseSign1::from_slice(inner))
+            .expect("a COSE_Sign1");
+        (sign1.protected.header.alg, sign1.protected.header.key_id)
+    }
+
+    pub(crate) const ML_DSA_87: Option<coset::Algorithm> = Some(coset::Algorithm::Assigned(
+        coset::iana::Algorithm::ML_DSA_87,
+    ));
+    pub(crate) const ES256: Option<coset::Algorithm> =
+        Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256));
 }

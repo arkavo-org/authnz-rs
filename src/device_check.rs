@@ -1713,6 +1713,15 @@ pub enum DeviceCheckError {
 
 impl IntoResponse for DeviceCheckError {
     fn into_response(self) -> axum::response::Response {
+        if matches!(
+            self,
+            DeviceCheckError::Cwt(crate::cwt::CwtError::SignerUnavailable)
+        ) {
+            return crate::edge::signer_unavailable(axum::Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be signed; try again shortly",
+            })));
+        }
         // CWT verification failures map to 401 Unauthorized; everything else is 400.
         let (status, body) = match self {
             DeviceCheckError::Cwt(err) => {

@@ -634,6 +634,24 @@ pub async fn accept_failed(err: &std::io::Error) {
     tokio::time::sleep(ACCEPT_BACKOFF).await;
 }
 
+/// How long a client waits before it asks again for a token the signer
+/// could not sign (#208).
+pub(crate) const SIGNER_RETRY_AFTER_SECONDS: u32 = 5;
+
+/// The answer to a mint whose signer failed (the canary's KMS key down or
+/// refusing, `CwtError::SignerUnavailable`): `body` as 503 with
+/// `Retry-After`. Never 401 or 400: the caller's credentials were good, and
+/// a client that reads 401 as a refused session signs the person out.
+pub(crate) fn signer_unavailable(body: impl IntoResponse) -> Response {
+    let mut response = body.into_response();
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(SIGNER_RETRY_AFTER_SECONDS),
+    );
+    response
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

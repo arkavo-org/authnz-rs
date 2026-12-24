@@ -2018,6 +2018,15 @@ fn attestation_required_response(refusal: TicketRefusal) -> Response {
 
 impl IntoResponse for WebauthnError {
     fn into_response(self) -> Response {
+        if matches!(
+            self,
+            WebauthnError::Cwt(crate::cwt::CwtError::SignerUnavailable)
+        ) {
+            return crate::edge::signer_unavailable(Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be signed; try again shortly",
+            })));
+        }
         let (status, body) = match self {
             CorruptSession => (
                 StatusCode::INTERNAL_SERVER_ERROR,

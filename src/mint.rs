@@ -174,7 +174,12 @@ pub(crate) async fn sign(
         .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
         .map_err(|e| {
             error!("{}: signing failed: {e}", profile.name);
-            refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER)
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => crate::edge::signer_unavailable(
+                    refuse(StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
+                ),
+                _ => refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER),
+            }
         })
 }
 

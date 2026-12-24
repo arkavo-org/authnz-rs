@@ -1637,6 +1637,14 @@ async fn handle_authorization_code_grant(
         .await
         {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("authorization_code grant: the access token could not be signed");
+                // The code goes back, with its own expiry, for a retry.
+                if let Err(e) = code_store.insert(code.to_string(), record.clone()).await {
+                    warn!("authorization_code grant: the code was not restored: {e}");
+                }
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -1829,6 +1837,10 @@ async fn handle_client_credentials_grant(
         .await
         {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -2129,6 +2141,10 @@ async fn handle_refresh_token_grant(
         .await
         {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -2975,6 +2991,17 @@ fn generate_authz_code() -> String {
 struct OidcErrorBody {
     error: String,
     error_description: String,
+}
+
+/// 503 for an access token the signer could not sign (#208): the grant
+/// itself is good, so never `invalid_grant`, on which a client throws its
+/// session away.
+pub(crate) fn access_token_signer_unavailable() -> Response {
+    crate::edge::signer_unavailable(oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the access token could not be signed; try again shortly",
+    ))
 }
 
 pub(crate) fn oidc_error_response(status: StatusCode, code: &str, description: &str) -> Response {

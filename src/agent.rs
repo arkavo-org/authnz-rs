@@ -1425,7 +1425,10 @@ async fn mint_agent_cwt(
         .token_signers
         .mint_cwt(&claims)
         .await
-        .map_err(|e| AgentError::TokenGenerationError(e.to_string()))?;
+        .map_err(|e| match e {
+            cwt::CwtError::SignerUnavailable => AgentError::SignerUnavailable,
+            e => AgentError::TokenGenerationError(e.to_string()),
+        })?;
     Ok((cwt::encode_for_header(&bytes), expires_at))
 }
 
@@ -1480,10 +1483,16 @@ pub enum AgentError {
     WorkloadQuarantined,
     #[error("Database error: {0}")]
     DatabaseError(#[from] Box<DynamoDBError>),
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for AgentError {
     fn into_response(self) -> axum::response::Response {
+        if matches!(self, AgentError::SignerUnavailable) {
+            return crate::edge::signer_unavailable(self.to_string());
+        }
         let (status, body) = match &self {
             AgentError::InvalidDID(msg) => {
                 (StatusCode::BAD_REQUEST, format!("Invalid DID: {}", msg))
@@ -1512,6 +1521,8 @@ impl IntoResponse for AgentError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Token generation error".into(),
             ),
+            // Answered above.
+            AgentError::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             // The details are for the log below, never for the caller.
             AgentError::DatabaseError(e) => match e.as_ref() {
                 DynamoDBError::TableNotExists(table) => (
@@ -1573,6 +1584,36 @@ mod tests {
                 ..AgentTrust::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn a_canary_owner_s_agent_tokens_are_ml_dsa_87_and_never_fall_back() {
+        use crate::test_helpers::{
+            Canary, ES256, ML_DSA_87, alg_and_kid, build_test_app_state, with_canary,
+        };
+        let delegation = sample_delegation(TEST_DID);
+        let root = delegation.root_user_id;
+        let (state, kid) = with_canary(build_test_app_state().await, &[root], &[], Canary::Up);
+        let (token, _) = mint_agent_cwt(&state, &delegation).await.unwrap();
+        assert_eq!(alg_and_kid(&token), (ML_DSA_87, kid));
+        for mode in [Canary::Down, Canary::Unread] {
+            let (state, _) = with_canary(build_test_app_state().await, &[root], &[], mode);
+            assert!(
+                matches!(
+                    mint_agent_cwt(&state, &delegation).await,
+                    Err(AgentError::SignerUnavailable)
+                ),
+                "{mode:?}"
+            );
+        }
+        let (state, _) = with_canary(
+            build_test_app_state().await,
+            &[Uuid::new_v4()],
+            &[],
+            Canary::Up,
+        );
+        let (token, _) = mint_agent_cwt(&state, &delegation).await.unwrap();
+        assert_eq!(alg_and_kid(&token).0, ES256);
     }
 
     #[test]

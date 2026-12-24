@@ -147,6 +147,9 @@ pub enum AgeRangeError {
     ServiceUnavailable(String),
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for AgeRangeError {
@@ -157,12 +160,17 @@ impl IntoResponse for AgeRangeError {
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::ServiceUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
         let body = serde_json::json!({
             "error": code,
             "error_description": self.to_string(),
         });
-        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        let response = (status, [(header::CACHE_CONTROL, "no-store")], Json(body));
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -528,7 +536,10 @@ pub async fn submit_age_range(
         .await
         .map_err(|e| {
             error!("Failed to mint passkey CWT after age-range update for {user_id}: {e}");
-            AgeRangeError::Internal
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => AgeRangeError::SignerUnavailable,
+                _ => AgeRangeError::Internal,
+            }
         })?;
 
     // Privacy: never log the age answer, bracket, declaration, or region.
