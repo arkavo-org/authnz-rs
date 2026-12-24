@@ -124,7 +124,7 @@ paths:
     ML-DSA-87, FIPS 204) are asserted against the request body limit
     (`edge.rs`) and a large registration token (75 memberships of one tier
     each, a 25-tier ladder and the whole key in `cnf`: about 34 KiB of the
-    64 KiB header list, `a_patron_token_is_capped_at_75_active_memberships`).
+    128 KiB header list, `a_patron_token_is_capped_at_75_active_memberships`).
     Not a bound: the tiers within one membership are not capped. No such
     algorithm is accepted; the budgets only keep a limit from being set
     below one.

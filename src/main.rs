@@ -1459,12 +1459,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Largest HTTP/2 request header list accepted (RFC 9113 §6.5.2: names +
-/// values + 32 per field). hyper's default is 16 KiB, but a patron's passkey
-/// CWT in `X-Auth-Token` grows by about 400 bytes per active Patreon
-/// membership and passes 16 KiB at about 37. HTTP/1.1 (hyper's ~400 KB read
-/// buffer) and HTTP/3 (h3, unbounded) already accept more.
-const MAX_REQUEST_HEADER_LIST_BYTES: u32 = 64 * 1024;
+/// Largest HTTP/2 and HTTP/3 request header list accepted (RFC 9113 §6.5.2:
+/// names + values + 32 per field). hyper's default is 16 KiB, but a patron's
+/// passkey CWT in `X-Auth-Token` grows by about 400 bytes per active Patreon
+/// membership. Signed with ML-DSA-87 (#208), a person token is at most
+/// 65,536 characters, and one request may carry it with a DeviceCheck token
+/// (8,192) and a post-quantum DPoP proof (about 11,129): 128 KiB (the
+/// ML-DSA-87 contract, §4.1). HTTP/1.1 (hyper's ~400 KB read buffer)
+/// already accepts more.
+const MAX_REQUEST_HEADER_LIST_BYTES: u32 = 128 * 1024;
 
 /// The HTTP/1.1 + HTTP/2 connection builder for both TCP listeners. hyper
 /// applies its timeouts only with a timer.
@@ -2265,10 +2268,10 @@ mod tests {
         );
     }
 
-    /// An HTTP/2 request whose headers total 48 KiB is served; one past the
-    /// 64 KiB limit is not (hyper's default would refuse both).
+    /// An HTTP/2 request whose headers total 112 KiB is served; one past the
+    /// 128 KiB limit is not (hyper's default would refuse both).
     #[tokio::test]
-    async fn http2_accepts_header_lists_up_to_64_kib() {
+    async fn http2_accepts_header_lists_up_to_128_kib() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route("/health", get(|| async { "ok" }));
@@ -2293,8 +2296,8 @@ mod tests {
             let (response, _) = client.send_request(request, true).ok()?;
             Some(response.await.ok()?.status())
         };
-        assert_eq!(status(48 * 1024).await, Some(StatusCode::OK));
-        assert_ne!(status(65 * 1024).await, Some(StatusCode::OK));
+        assert_eq!(status(112 * 1024).await, Some(StatusCode::OK));
+        assert_ne!(status(129 * 1024).await, Some(StatusCode::OK));
     }
 
     /// A client that sends nothing, or stops inside its first line (which

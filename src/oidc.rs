@@ -3214,7 +3214,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        // About 34 KiB of the 64 KiB header list. A size for this fixture, not
+        // About 34 KiB of the 128 KiB header list. A size for this fixture, not
         // a bound: it holds one tier per membership, as a patron normally
         // does, and the tiers within one membership are not capped.
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
