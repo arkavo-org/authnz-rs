@@ -61,7 +61,7 @@ async fn authorize_challenge_token_refresh_revoke() {
             &json!({"agent_did": did, "name": "it-agent", "entitlements": [
                 "https://arkavo.ai/attr/tdf/value/decrypt",
                 "https://arkavo.ai/attr/action/value/read"
-            ], "swarm": "it-kit"}),
+            ], "swarm": "it-kit", "proof": owner_proof(&sk, SEED_USER_ID)}),
         )
         .send()
         .await
