@@ -33,7 +33,7 @@ use crate::cwt::CwtError;
 pub use crate::purpose_token::HANDLE_CLAIM;
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 /// The payload's `typ`. Every CWT verifier refuses a payload carrying it.
 pub const TYP: &str = "arkavo-passkey-credential";
@@ -48,6 +48,12 @@ pub const CWT_CLAIMS_LABEL: i64 = 15;
 /// Readers refuse an attestation longer than this, so identity never mints
 /// one.
 pub const MAX_ATTESTATION_BYTES: usize = 4096;
+
+/// The cap for an ML-DSA-87 attestation (about 5 KB): the ML-DSA-87 wire
+/// contract guarantees at most this, and readers raise their cap to 16,384
+/// before the cutover. Released readers refuse anything over
+/// [`MAX_ATTESTATION_BYTES`], so no production signer uses it yet.
+pub const MAX_ATTESTATION_BYTES_ML_DSA_87: usize = 8192;
 
 /// The payload's keys, in the order they are written.
 const KEYS: [&str; 7] = [
@@ -116,9 +122,13 @@ fn public_key_cbor(x: &[u8; 32], y: &[u8; 32]) -> Value {
 /// The protected header is deterministically encoded (RFC 8949 §4.2.1): the
 /// labels 1, 3, 4 and, with a handle, 15, all definite-length. A handle that
 /// [`attestable_handle`] refuses is an error, never dropped silently.
-pub fn mint(a: &CredentialAttestation, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
+pub fn mint(
+    a: &CredentialAttestation,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
     let mut protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
+        .algorithm(key.algorithm())
         .key_id(kid.to_vec())
         .content_type(CONTENT_TYPE.to_string());
     if let Some(handle) = &a.handle {
@@ -136,14 +146,16 @@ pub fn mint(a: &CredentialAttestation, key: &SigningKey, kid: &[u8]) -> Result<V
     let bytes = CoseSign1Builder::new()
         .protected(protected.build())
         .payload(payload_bytes(a)?)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
+        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
         .build()
         .to_tagged_vec()
         .map_err(|_| CwtError::Malformed)?;
-    if bytes.len() > MAX_ATTESTATION_BYTES {
+    let cap = if key.algorithm() == iana::Algorithm::ML_DSA_87 {
+        MAX_ATTESTATION_BYTES_ML_DSA_87
+    } else {
+        MAX_ATTESTATION_BYTES
+    };
+    if bytes.len() > cap {
         return Err(CwtError::Malformed);
     }
     Ok(bytes)
@@ -320,6 +332,7 @@ fn parse_public_key(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::{SigningKey, signature::Signer};
     use p256::elliptic_curve::Generate;
 
     fn sample(credential_key: &VerifyingKey) -> CredentialAttestation {

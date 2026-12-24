@@ -18,4 +18,5 @@ pub mod keys;
 pub mod owner_kas_route;
 pub mod owner_kas_token;
 pub mod purpose_token;
+pub mod signer;
 pub mod slh_dsa_key;
