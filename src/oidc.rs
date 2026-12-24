@@ -3071,7 +3071,7 @@ pub(crate) mod tests {
 
     /// #128: a patron's token carries at most 75 active memberships, each
     /// with a 64-byte name and a creator, and the campaign values derived
-    /// from the same 75; it stays well under the 64 KiB HTTP/2 header limit.
+    /// from the same 75; it stays well under the 128 KiB HTTP/2 header limit.
     #[tokio::test]
     async fn a_patron_token_is_capped_at_75_active_memberships() {
         use crate::cwt::{ArkavoPatreon, ArkavoPatreonMembership};
@@ -3148,7 +3148,7 @@ pub(crate) mod tests {
 
         // The worst creator: the same memberships and a 40-tier campaign with
         // 64-byte titles. The ladder lists 25; all 40 tiers keep their
-        // entitlement values; the token stays under the 64 KiB header limit
+        // entitlement values; the token stays under the 128 KiB header limit
         // with room for the other headers.
         let mut creator = snap_for_size;
         creator.role = "creator".into();

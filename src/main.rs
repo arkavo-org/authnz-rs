@@ -2509,9 +2509,9 @@ mod tests {
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(body.contains("rate_limited"), "{body}");
 
-        // The request header cap matches HTTP/2's (#135): 48 KiB is
-        // served, past 64 KiB is not.
-        for (header_bytes, served) in [(48 * 1024, true), (65 * 1024, false)] {
+        // The request header cap matches HTTP/2's (#135, #208): 112 KiB is
+        // served, past 128 KiB is not.
+        for (header_bytes, served) in [(112 * 1024, true), (129 * 1024, false)] {
             let request = http::Request::get("https://localhost/health")
                 .header("x-auth-token", "a".repeat(header_bytes))
                 .body(())

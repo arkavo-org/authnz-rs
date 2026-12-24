@@ -522,7 +522,10 @@ pub async fn submit_age_range(
             .with_arkavo_age_shared(true);
     }
 
-    let token_bytes = authnz_rs::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+    let token_bytes = app_state
+        .token_signers
+        .mint_cwt(&claims)
+        .await
         .map_err(|e| {
             error!("Failed to mint passkey CWT after age-range update for {user_id}: {e}");
             AgeRangeError::Internal

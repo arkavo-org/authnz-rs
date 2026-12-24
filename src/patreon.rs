@@ -1861,7 +1861,7 @@ async fn with_creator_subs(app_state: &AppState, mut snap: ArkavoPatreon) -> Ark
 }
 
 /// Most memberships a token carries (#128). A patron's CWT grows by about
-/// 580 bytes per active membership and must stay under the 64 KiB HTTP/2
+/// 580 bytes per active membership and must stay under the 128 KiB HTTP/2
 /// request-header limit of identity, iroh and arks; 75 is about 44 KB. Rises
 /// once the title-slug tier form is retired (Creator#122).
 pub(crate) const MAX_CLAIM_MEMBERSHIPS: usize = 75;
@@ -2922,7 +2922,7 @@ pub(crate) fn parse_memberships_from_identity(
 
 /// Maximum length (bytes/ASCII chars) of a slugified tier title, matching
 /// `DISPLAY_TEXT_MAX_BYTES` so long Patreon tier titles cannot push CWTs past
-/// the 64 KiB HTTP/2 header limit.
+/// the 128 KiB HTTP/2 header limit.
 const MAX_TIER_SLUG_LEN: usize = 64;
 
 /// Slugify a Patreon tier title to the campaign-qualified entitlement form
