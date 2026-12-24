@@ -98,17 +98,17 @@ with `FACTS_POLICY_ATTRIBUTE`, and protected by an `HS256` `policyBinding` and
   "facts_id": "<facts_id>",
   "exp": 1790003600,
   "location": {
-    "country": "US",
-    "region": "US-TX"
+    "country": "US"
   }
 }
 ```
 
 - `country`: ISO 3166-1 alpha-2 uppercase country code.
-- `region`: optional ISO 3166-2 uppercase subdivision code (`<COUNTRY>-<SUB>`),
-  omitted when the database has none for the IP.
+- No region or anything finer, whatever the GeoIP database holds (0.61.2;
+  before it, an optional ISO 3166-2 `region` was added where the database had
+  one).
 - Re-resolved from `ConnectInfo<SocketAddr>` on every `POST /session/refresh`
-  so traveling viewers get their current region automatically.
+  so traveling viewers get their current country automatically.
 
 ## Endpoints
 
