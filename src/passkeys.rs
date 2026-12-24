@@ -204,7 +204,8 @@ pub struct CredentialStatus {
 /// `GET /passkeys/credentials/:credential_id/status`. No authentication.
 ///
 /// 200 `{sub, revoked, revokedAt?}`; 400 for a malformed id; 404 for a
-/// credential no attestation was ever issued for. `Cache-Control: no-store`:
+/// credential no attestation was ever issued for, or whose account is
+/// deleted (no `sub`: the deleted account is not named). `Cache-Control: no-store`:
 /// the node checks it to refuse a revoked passkey, which a cache would defeat.
 pub async fn credential_status(
     Extension(app_state): Extension<AppState>,
@@ -215,6 +216,7 @@ pub async fn credential_status(
         .db_store
         .passkey_status(&canonical, &bytes)
         .await?
+        .filter(|status| !status.account_deleted)
         .ok_or(PasskeyError::UnknownCredential)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
