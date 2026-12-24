@@ -28,14 +28,13 @@ use crate::cwt::CwtError;
 use crate::purpose_token::{self, Claims, Profile};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Verifier};
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use {
     crate::cwt::CWT_TAG_PREFIX,
     ciborium::value::Value,
     coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana},
-    p256::ecdsa::signature::Signer,
 };
 
 pub use crate::purpose_token::{ENTITLEMENTS_CLAIM, MAX_AUDIENCE_LEN, is_audience};
@@ -224,7 +223,11 @@ impl GameToken {
 }
 
 /// Sign `t` with `key` under `kid`: the tag-61 CWT bytes.
-pub fn mint(t: &GameToken, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
+pub fn mint(
+    t: &GameToken,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
     purpose_token::mint(&PROFILE, &t.claims(), key, kid)
 }
 
@@ -268,6 +271,7 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::owner_kas_token::{self, OwnerKasToken};
+    use p256::ecdsa::{SigningKey, signature::Signer};
     use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"game-test-kid";

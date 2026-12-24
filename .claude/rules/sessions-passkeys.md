@@ -101,9 +101,11 @@ paths:
   `GOLDEN_ATTESTATION_WITH_HANDLE` is pinned by ArkavoKit, as
   `GOLDEN_ATTESTATION` is by tdf-iroh-s3: changing either breaks them.
 - `GET /passkeys/credentials/:id/status` (public, `no-store`):
-  `{sub, revoked, revokedAt?}`; 404 if never attested. Revoked = the index
-  row's `revoked_at`, or the account is a tombstone (`revokedAt` =
-  `deleted_at`), or the account no longer holds the credential.
+  `{sub, revoked, revokedAt?}`; 404 if never attested **or the account is
+  deleted** (a tombstone or no row; 0.61.2), so it never names a deleted
+  account. Revoked = the index row's `revoked_at` on a live account, or the
+  account no longer holds the credential. `PasskeyStatus::account_deleted`
+  carries the deletion to the handler; the row is still read, and kept.
 - Index: `identity_links` row `passkey#<b64url id>` (`db/passkeys.rs`),
   written on first attestation, never deleted; the deletion sweep skips it in
   the link deletion and sets `revoked_at` = `deleted_at`. A future passkey

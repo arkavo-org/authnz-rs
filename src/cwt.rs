@@ -516,7 +516,7 @@ impl ArkavoClaims {
 use base64::Engine;
 use ciborium::value::{Integer, Value};
 use coset::{AsCborValue, CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
 /// Convert a P-256 VerifyingKey into a COSE_Key (RFC 9052 §7).
 pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset::CoseKey {
@@ -635,21 +635,22 @@ pub fn strip_cwt_tag(bytes: &[u8]) -> Result<&[u8], CwtError> {
         .ok_or(CwtError::Malformed)
 }
 
-pub fn mint(claims: &ArkavoClaims, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
+pub fn mint(
+    claims: &ArkavoClaims,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
     let payload = claims_to_cbor(claims)?;
 
     let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
+        .algorithm(key.algorithm())
         .key_id(kid.to_vec())
         .build();
 
     let sign1 = CoseSign1Builder::new()
         .protected(protected)
         .payload(payload)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
+        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
         .build();
 
     let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
@@ -1543,7 +1544,7 @@ pub fn decode_from_header(s: &str) -> Result<Vec<u8>, CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::SigningKey;
+    use p256::ecdsa::{SigningKey, signature::Signer};
     use p256::elliptic_curve::Generate;
 
     fn test_keypair() -> (SigningKey, p256::ecdsa::VerifyingKey) {

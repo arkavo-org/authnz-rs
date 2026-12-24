@@ -764,7 +764,6 @@ pub struct LinkResponse {
 pub async fn patreon_link_handler(
     Extension(app_state): Extension<AppState>,
     Extension(state): Extension<PatreonState>,
-    client_ip: crate::edge::Peer,
     headers: HeaderMap,
     Json(req): Json<LinkRequest>,
 ) -> Response {
@@ -895,13 +894,13 @@ pub async fn patreon_link_handler(
         .await
     {
         Ok(crate::db::PatreonLinkWrite::Linked) => info!(
-            "audit identity_link outcome=linked user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
-            user_id, role, sub_prefix, client_ip
+            "audit identity_link outcome=linked user_id={} provider=patreon role={} subject_prefix={}",
+            user_id, role, sub_prefix
         ),
         Ok(crate::db::PatreonLinkWrite::HeldElsewhere) => {
             warn!(
-                "audit identity_link outcome=conflict user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
-                user_id, role, sub_prefix, client_ip
+                "audit identity_link outcome=conflict user_id={} provider=patreon role={} subject_prefix={}",
+                user_id, role, sub_prefix
             );
             return PatreonError::LinkConflict.into_response();
         }
@@ -960,7 +959,6 @@ pub async fn patreon_link_handler(
 pub async fn patreon_unlink_handler(
     Extension(app_state): Extension<AppState>,
     Extension(state): Extension<PatreonState>,
-    client_ip: crate::edge::Peer,
     headers: HeaderMap,
 ) -> Response {
     let user_id = match extract_authenticated_user_id(&app_state, &headers) {
@@ -981,15 +979,14 @@ pub async fn patreon_unlink_handler(
 
     match app_state.db_store.unlink_patreon(&user_id).await {
         Ok(Some(link)) => info!(
-            "audit identity_link outcome=unlinked user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
+            "audit identity_link outcome=unlinked user_id={} provider=patreon role={} subject_prefix={}",
             user_id,
             link.role,
-            subject_prefix(&link.patreon_user_id),
-            client_ip
+            subject_prefix(&link.patreon_user_id)
         ),
         Ok(None) => info!(
-            "audit identity_link outcome=not_linked user_id={} provider=patreon client_ip={}",
-            user_id, client_ip
+            "audit identity_link outcome=not_linked user_id={} provider=patreon",
+            user_id
         ),
         Err(e) => {
             error!("Failed to unlink Patreon for user {}: {}", user_id, e);

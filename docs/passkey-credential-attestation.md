@@ -173,7 +173,8 @@ canonical form as above.
 - `200 {"sub": "<uuid>", "revoked": true, "revokedAt": <unix secs>}` (`revokedAt`
   omitted when the time is not known)
 - `404 {"error": "unknown_credential", …}`: no attestation was ever issued for
-  this credential (so no pointer can cite it).
+  this credential (so no pointer can cite it), or the account it belonged to
+  is deleted. A 404 names no account.
 - `400 {"error": "invalid_credential_id", …}`
 - `429 {"error": "rate_limited"}` with `Retry-After` (seconds): the caller's
   address made more than 300 requests at once or more than 10 a second after
@@ -181,12 +182,15 @@ canonical form as above.
 - `Cache-Control: no-store` on every answer: the node checks it on write to
   refuse a revoked passkey, which a cache would defeat.
 
-A credential is revoked when its index row is marked revoked, when the
-account has been deleted (reported from the moment of deletion, with
-`revokedAt` = the deletion time, before and after the deletion sweep), or
-when the account no longer holds it. There is no passkey-removal route yet;
-account deletion is today's only removal. A route added later must mark the
-row revoked, never delete it.
+A credential is revoked when its index row is marked revoked or when the
+account no longer holds it. A deleted account's credential is not reported
+as revoked: it answers 404 from the moment of deletion, before and after the
+deletion sweep, so the route never publishes a deleted account's id beside
+its passkey (0.61.2; before, `200` with the `sub`, `revoked: true` and
+`revokedAt` = the deletion time). The node and arks already treat a 404 as
+gone. There is no passkey-removal route yet; account deletion is today's
+only removal. A route added later must mark the row revoked, never delete
+it.
 
 The node refuses a publish on 404 or `revoked: true`, and an unreachable IdP
 is its 502.
