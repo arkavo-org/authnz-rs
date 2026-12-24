@@ -57,9 +57,64 @@ impl CoseSigner for SigningKey {
     }
 
     fn cose_sign(&self, to_sign: &[u8]) -> Vec<u8> {
-        let sig: Signature = self.sign(to_sign);
+        let sig: Signature = Signer::sign(self, to_sign);
         sig.to_bytes().to_vec()
     }
+}
+
+/// Why a signature could not be made. No detail: a signer's own error is
+/// logged where it happens, never carried into a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SignError {
+    /// The signer could not be reached or refused (KMS down, throttled, a
+    /// permission missing).
+    #[error("signing key unavailable")]
+    Unavailable,
+    /// The signer answered, but not with a signature that verifies under its
+    /// public key. It is never used.
+    #[error("signature did not verify")]
+    BadSignature,
+}
+
+/// The future [`AsyncCoseSigner::sign`] returns.
+pub type SignFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, SignError>> + Send + 'a>>;
+
+/// A signer that may wait (AWS KMS), for the mints a request makes. Every
+/// in-process [`CoseSigner`] is one too.
+pub trait AsyncCoseSigner: Send + Sync {
+    /// The protected header's `alg`.
+    fn algorithm(&self) -> iana::Algorithm;
+    /// The signature over `to_sign` (the encoded `Sig_structure`).
+    fn sign<'a>(&'a self, to_sign: &'a [u8]) -> SignFuture<'a>;
+}
+
+impl<T: CoseSigner + Send + Sync> AsyncCoseSigner for T {
+    fn algorithm(&self) -> iana::Algorithm {
+        CoseSigner::algorithm(self)
+    }
+
+    fn sign<'a>(&'a self, to_sign: &'a [u8]) -> SignFuture<'a> {
+        let signature = self.cose_sign(to_sign);
+        Box::pin(async move { Ok(signature) })
+    }
+}
+
+/// Sign a COSE_Sign1 built without its signature (the external AAD is
+/// empty, as everywhere here).
+pub fn sign_now(mut sign1: coset::CoseSign1, key: &impl CoseSigner) -> coset::CoseSign1 {
+    sign1.signature = key.cose_sign(&sign1.tbs_data(b""));
+    sign1
+}
+
+/// [`sign_now`] for a signer that may wait.
+pub async fn sign_later(
+    mut sign1: coset::CoseSign1,
+    key: &dyn AsyncCoseSigner,
+) -> Result<coset::CoseSign1, SignError> {
+    let to_sign = sign1.tbs_data(b"");
+    sign1.signature = key.sign(&to_sign).await?;
+    Ok(sign1)
 }
 
 /// An ML-DSA-87 key pair held in process.

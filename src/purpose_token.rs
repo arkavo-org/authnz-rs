@@ -132,6 +132,28 @@ pub fn mint(
     key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(profile, claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
+
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    profile: &Profile,
+    claims: &Claims,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(profile, claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The COSE_Sign1 of `claims` under `profile`, its signature still empty.
+fn unsigned(
+    profile: &Profile,
+    claims: &Claims,
+    alg: iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
     if !profile.allows(claims) {
         return Err(CwtError::Malformed);
     }
@@ -162,17 +184,19 @@ pub fn mint(
         .map_err(|_| CwtError::Malformed)?;
 
     let protected = HeaderBuilder::new()
-        .algorithm(key.algorithm())
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .content_type(profile.content_type.to_string())
         .build();
-    let inner = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected)
         .payload(bytes)
-        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
-        .build()
-        .to_vec()
-        .map_err(|_| CwtError::Malformed)?;
+        .build())
+}
+
+/// The signed message, in the CWT tag.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
+    let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
     let mut out = Vec::with_capacity(CWT_TAG_PREFIX.len() + inner.len());
     out.extend_from_slice(&CWT_TAG_PREFIX);
     out.extend_from_slice(&inner);

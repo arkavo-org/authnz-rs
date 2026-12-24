@@ -31,6 +31,16 @@ pub enum CwtError {
     /// The protected-header `kid` is absent or names no key in the set (#107).
     #[error("unknown signing key")]
     UnknownKey,
+    /// The signer could not sign (KMS unreachable or refusing), or returned
+    /// a signature that does not verify. Nothing was minted.
+    #[error("signing key unavailable")]
+    SignerUnavailable,
+}
+
+impl From<crate::signer::SignError> for CwtError {
+    fn from(_: crate::signer::SignError) -> Self {
+        Self::SignerUnavailable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,19 +650,39 @@ pub fn mint(
     key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
-    let payload = claims_to_cbor(claims)?;
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
 
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    claims: &ArkavoClaims,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The COSE_Sign1 of `claims`, its signature still empty.
+fn unsigned(
+    claims: &ArkavoClaims,
+    alg: coset::iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
+    let payload = claims_to_cbor(claims)?;
     let protected = HeaderBuilder::new()
-        .algorithm(key.algorithm())
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .build();
-
-    let sign1 = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected)
         .payload(payload)
-        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
-        .build();
+        .build())
+}
 
+/// The signed message, in the CWT tag.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
     let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
     // Wrap in CBOR tag #6.61 (CWT) per RFC 8392 §6 so strict CWT verifiers
     // (HSM-backed validators, opentdf tdf-rs) can disambiguate the message

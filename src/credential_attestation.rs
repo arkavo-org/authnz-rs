@@ -133,8 +133,28 @@ pub fn mint(
     key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(a, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
+
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    a: &CredentialAttestation,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(a, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The attestation's COSE_Sign1, its signature still empty.
+fn unsigned(
+    a: &CredentialAttestation,
+    alg: iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
     let mut protected = HeaderBuilder::new()
-        .algorithm(key.algorithm())
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .content_type(CONTENT_TYPE.to_string());
     if let Some(handle) = &a.handle {
@@ -149,14 +169,18 @@ pub fn mint(
             )]),
         );
     }
-    let bytes = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected.build())
         .payload(payload_bytes(a)?)
-        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
-        .build()
-        .to_tagged_vec()
-        .map_err(|_| CwtError::Malformed)?;
-    let cap = if key.algorithm() == iana::Algorithm::ML_DSA_87 {
+        .build())
+}
+
+/// The signed attestation (tag 18), refused above what readers take.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
+    let ml_dsa =
+        sign1.protected.header.alg == Some(coset::Algorithm::Assigned(iana::Algorithm::ML_DSA_87));
+    let bytes = sign1.to_tagged_vec().map_err(|_| CwtError::Malformed)?;
+    let cap = if ml_dsa {
         MAX_ATTESTATION_BYTES_ML_DSA_87
     } else {
         MAX_ATTESTATION_BYTES
