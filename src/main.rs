@@ -237,7 +237,7 @@ async fn handle_h3_connection(
         let accepted = tokio::select! {
             accepted = h3_conn.accept() => accepted,
             () = activity.idle_for(edge::CONNECTION_IDLE_TIMEOUT) => {
-                debug!("idle HTTP/3 connection from {peer} closed");
+                debug!("idle HTTP/3 connection closed");
                 break;
             }
         };
@@ -264,11 +264,11 @@ async fn handle_h3_connection(
                             {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => debug!("HTTP/3 request error: {}", e),
-                                Err(_) => debug!("HTTP/3 request from {peer} timed out"),
+                                Err(_) => debug!("HTTP/3 request timed out"),
                             }
                         }
                         Ok(Err(e)) => debug!("HTTP/3 request resolve error: {}", e),
-                        Err(_) => debug!("HTTP/3 header read from {peer} timed out"),
+                        Err(_) => debug!("HTTP/3 header read timed out"),
                     }
                 });
             }
@@ -1511,7 +1511,7 @@ async fn serve_tcp(
             }
         };
         let Some(guard) = limits.admit(peer.ip(), place) else {
-            debug!("connection from {peer} refused: its peer holds its share");
+            debug!("connection refused: its peer holds its share");
             continue;
         };
         let app = app.clone();
@@ -1526,8 +1526,8 @@ async fn serve_tcp(
                         Ok(Ok(stream)) => {
                             serve_connection(stream, peer, app, edge::CONNECTION_IDLE_TIMEOUT).await
                         }
-                        Ok(Err(err)) => debug!("TLS handshake with {peer} failed: {err}"),
-                        Err(_) => debug!("TLS handshake with {peer} timed out"),
+                        Ok(Err(err)) => debug!("TLS handshake failed: {err}"),
+                        Err(_) => debug!("TLS handshake timed out"),
                     }
                 }
                 None => serve_connection(stream, peer, app, edge::CONNECTION_IDLE_TIMEOUT).await,
@@ -1570,14 +1570,14 @@ async fn serve_connection<I>(
             match tokio::time::timeout(edge::REQUEST_TIMEOUT, connection).await {
                 Ok(ended) => ended,
                 Err(_) => {
-                    debug!("idle connection from {peer} dropped: it did not close");
+                    debug!("idle connection dropped: it did not close");
                     return;
                 }
             }
         }
     };
     if let Err(err) = ended {
-        debug!("connection from {peer} ended: {err:?}");
+        debug!("connection ended: {err:?}");
     }
 }
 
