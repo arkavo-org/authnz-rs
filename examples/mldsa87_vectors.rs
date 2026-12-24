@@ -29,8 +29,8 @@
 
 use authnz_rs::activity_token::{self, ActivityToken};
 use authnz_rs::constants::{
-    DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_TDF_CREATE,
-    ENTITLEMENT_TDF_DECRYPT, creator_entitlement,
+    DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_MARKET_REQUEST,
+    ENTITLEMENT_TDF_CREATE, ENTITLEMENT_TDF_DECRYPT, creator_entitlement,
 };
 use authnz_rs::credential_attestation::{self, CredentialAttestation};
 use authnz_rs::cwt::{
@@ -624,7 +624,15 @@ fn main() {
             depth: Some(1),
             chain: Some(vec![format!("arkavo:{ACCOUNT}"), agent_did.into()]),
         })
-        .with_arkavo_entitlements(vec![ENTITLEMENT_TDF_DECRYPT.into()])
+        // As `agent::mint_agent_cwt` sets them: the owner's account and the
+        // agent role, and the market request entitlement every account may
+        // delegate.
+        .with_arkavo_account_id(ACCOUNT)
+        .with_arkavo_roles(vec!["agent".into()])
+        .with_arkavo_entitlements(vec![
+            ENTITLEMENT_TDF_DECRYPT.into(),
+            ENTITLEMENT_MARKET_REQUEST.into(),
+        ])
         .with_arkavo_state_version(3)
         .with_cnf(agent_cnf),
         900,
