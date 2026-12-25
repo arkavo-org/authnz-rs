@@ -104,7 +104,11 @@ impl MuSigner for KmsMu {
                 .send()
                 .await
                 .map_err(|e| {
-                    error!("ML-DSA-87 KMS sign failed: {}", kms_failure("Sign", &e));
+                    error!(
+                        target: crate::token_signer::LOG_TARGET,
+                        "ML-DSA-87 KMS sign failed: {}",
+                        kms_failure("Sign", &e)
+                    );
                     log::debug!(
                         "ML-DSA-87 KMS sign failed: {}",
                         aws_sdk_kms::error::DisplayErrorContext(&e)
@@ -272,7 +276,10 @@ impl MlDsa87KmsSigner {
         if signature.len() != ML_DSA_87_SIGNATURE_BYTES
             || !mldsa87_verifies(&self.public_key, message, &signature)
         {
-            error!("ML-DSA-87 KMS signature does not verify under the key's public half");
+            error!(
+                target: crate::token_signer::LOG_TARGET,
+                "ML-DSA-87 KMS signature does not verify under the key's public half"
+            );
             return Err(SignError::BadSignature);
         }
         Ok(signature)
