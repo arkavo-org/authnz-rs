@@ -29,6 +29,16 @@ pub const ML_DSA_87_JOSE: &str = "ML-DSA-87";
 pub const ML_DSA_87_PUBLIC_KEY_BYTES: usize = 2592;
 /// ML-DSA-87 signature length (FIPS 204 Table 2).
 pub const ML_DSA_87_SIGNATURE_BYTES: usize = 4627;
+
+/// The length of a signature by a key of `alg` (raw r‖s for ES256), for
+/// sizing a token before it is signed.
+pub fn signature_len(alg: coset::iana::Algorithm) -> Option<usize> {
+    match alg {
+        coset::iana::Algorithm::ES256 => Some(64),
+        coset::iana::Algorithm::ML_DSA_87 => Some(ML_DSA_87_SIGNATURE_BYTES),
+        _ => None,
+    }
+}
 /// AKP public-key parameter label (RFC 9964 §4).
 pub const AKP_PUB_LABEL: i64 = -1;
 

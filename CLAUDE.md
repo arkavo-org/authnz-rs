@@ -36,14 +36,14 @@ identity.arkavo.net) via `production/build.sh`; see
 ### Configuration Reference
 
 All configuration is via environment variables. Only the four above are
-required at boot; everything else is optional and its feature is disabled
+required at boot (the three key paths not under `TOKEN_SIGNER=kms`); everything else is optional and its feature is disabled
 when unset.
 
 | Variable | Purpose |
 |---|---|
-| `SIGN_KEY_PATH`, `ENCODING_KEY_PATH`, `DECODING_KEY_PATH` | EC P-256 keys (attestation envelope; CWT/JWT sign + verify). Encode/decode must be the same key pair or boot fails. |
+| `SIGN_KEY_PATH`, `ENCODING_KEY_PATH`, `DECODING_KEY_PATH` | EC P-256 keys (attestation envelope; CWT/JWT sign + verify). Encode/decode must be the same key pair or boot fails. Required unless `TOKEN_SIGNER=kms`, which reads none of them. |
 | `VERIFY_ONLY_KEY_PATHS` | Comma-separated SPKI PEM paths of extra P-256 public keys that verify but never sign: the next key, published before a rotation, or a retired one, kept while its tokens and attestations must verify (#107). Published in `cose-keys` and `jwks.json` after the current key. A key equal to the current one, a duplicate, or a file that does not parse fails startup. Runbook: [docs/key-rotation.md](docs/key-rotation.md). |
-| `TOKEN_SIGNER`, `TOKEN_SIGNER_KMS_KEY_ARN`, `MLDSA_CANARY_ACCOUNTS`, `MLDSA_CANARY_CLIENT_IDS` | The ML-DSA-87 KMS token key (#208, `token_signer.rs`). `TOKEN_SIGNER` is `pem` (default) or `kms`; this build refuses `kms` at startup (the switch also needs ML-DSA-87 id_tokens). With the key's ARN set in `pem` mode, identity publishes the key verify-only in `cose-keys` (never `jwks.json`), runs a self-test signature at startup and signs only the canary's tokens with it: the listed account UUIDs (every token of that account, id_tokens and pseudonymous activity tokens excepted) and OIDC client ids (their service tokens). **A canary's token is never ES256**: a key that cannot be read at startup logs an error and is read again in the background (5 s, doubling to 5 min) until it answers, then published at once and signing 11 minutes later, once verifiers have fetched it. Until then every canary mint fails, as a failed KMS signature fails its own, and so does every request carrying an ML-DSA-87 token identity holds no key for, all with 503 and `Retry-After`, never 401. Publish the key one deploy before listing any canary, so verifiers have cached it first. A malformed entry, a list without the ARN, or a client id that is no registered client fails startup. Empty lists ⇒ no canary. |
+| `TOKEN_SIGNER`, `TOKEN_SIGNER_KMS_KEY_ARN`, `MLDSA_CANARY_ACCOUNTS`, `MLDSA_CANARY_CLIENT_IDS` | The ML-DSA-87 KMS token key (#208, `token_signer.rs`). `TOKEN_SIGNER` is `pem` (default) or `kms`. **`kms` is the switch (Phase 2, a hard cutover):** the KMS key signs every token, the id_token (a JWS, `alg` `ML-DSA-87`) and the registration envelope included, and is the only key in `cose-keys` and `jwks.json` (an AKP JWK), so no ES256 token verifies; the three PEM key paths are not read, and `VERIFY_ONLY_KEY_PATHS`, a canary list, a key that cannot be read or a failed self-test fails startup. Back in `pem` mode with the ARN still set, the ML-DSA-87 tokens minted meanwhile still verify. Every token has a size ceiling (`token_signer::MAX_*_TOKEN_CHARS`, the wire contract's: person tokens 65,536 characters, the DeviceCheck token too since it carries the person claims, agent 12,288, others 8,192): a person token over it leaves out Patreon memberships from the end (warn log), any other is not minted. With the key's ARN set in `pem` mode, identity publishes the key verify-only in `cose-keys` (never `jwks.json`), runs a self-test signature at startup and signs only the canary's tokens with it: the listed account UUIDs (every token of that account, id_tokens and pseudonymous activity tokens excepted) and OIDC client ids (their service tokens). **A canary's token is never ES256**: a key that cannot be read at startup logs an error and is read again in the background (5 s, doubling to 5 min) until it answers, then published at once and signing 11 minutes later, once verifiers have fetched it. Until then every canary mint fails, as a failed KMS signature fails its own, and so does every request carrying an ML-DSA-87 token identity holds no key for, all with 503 and `Retry-After`, never 401. Publish the key one deploy before listing any canary, so verifiers have cached it first. A malformed entry, a list without the ARN, or a client id that is no registered client fails startup. Empty lists ⇒ no canary. |
 | `AGENT_TOKEN_AUDIENCES` | **Required.** Comma-separated `aud` for agent CWTs from `POST /agents/token`. Use the audience your verifier checks (normally `OIDC_PLATFORM_AUDIENCE`). **Every agent token carries the whole list**: there is no per-request audience, so adding a verifier (the market's request API wants `https://market.arkavo.com`) makes every agent token valid there too. Each verifier must therefore require its own entitlement and proof of possession. |
 | `AGENT_AUTHORIZED_ACTORS`, `AGENT_TOKEN_MINUTES` | Optional `act` claim and agent CWT lifetime (clamped to 15). |
 | `ADMIN_CLIENT_IDS` | OIDC client_ids (service CWT `sub` = `client:<id>`) allowed on `PUT /admin/users/:id/entitlements` and `GET /entities/:id`. Empty ⇒ 403. |
@@ -202,10 +202,12 @@ holds only what applies across modules.
 
 **Token Strategy**:
 - **Arkavo-issued tokens** (registration, auth, DeviceCheck assertion, OIDC access_token):
-  - **Format**: CWT (CBOR Web Token, RFC 8392) using COSE_Sign1 + ES256.
+  - **Format**: CWT (CBOR Web Token, RFC 8392) using COSE_Sign1 + ES256
+    (ML-DSA-87 for a canary, and for every token under `TOKEN_SIGNER=kms`).
   - **Inbound JWT is rejected** on all Arkavo authentication paths (hard cutover — no dual-format support).
   - **Validation**: exp/iat enforced with ±60s skew. Algorithm restricted to ES256.
-- **OIDC `id_token`**: JWT (ES256). Required by OIDC Core spec.
+- **OIDC `id_token`**: JWT (ES256; ML-DSA-87 under `TOKEN_SIGNER=kms`,
+  `TokenSigners::mint_jwt`). Required by OIDC Core spec.
 - **Apple `id_token`** (inbound): JWT validation against Apple's JWKS.
 - **Key advertisement**:
   - `/.well-known/jwks.json` — JWKS for `id_token` verifiers (OIDC RPs).

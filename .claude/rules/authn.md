@@ -17,6 +17,8 @@ paths:
 - Account token generation with 99-year registration tokens (~5148 weeks)
 - Authentication tokens expire in 1 hour
 - Uses attestation envelope with ECDSA signature for registration response
+  (ML-DSA-87 by the KMS key under `TOKEN_SIGNER=kms`, over a fixed context
+  line then the JSON; no client verifies it)
 
 ## Registration Flow
 

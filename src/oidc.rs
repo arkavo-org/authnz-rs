@@ -33,7 +33,6 @@ use base64::Engine;
 use chrono::Utc;
 use fred::interfaces::{ClientLike, KeysInterface};
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{Algorithm, Header, encode};
 use log::{debug, error, info, warn};
 use p256::PublicKey;
 use p256::elliptic_curve::sec1::ToSec1Point;
@@ -53,8 +52,9 @@ use uuid::Uuid;
 pub struct OidcConfig {
     pub issuer: String,
     pub clients: HashMap<String, OidcClient>,
-    /// `kid` embedded in JWT headers: the current signing key's.
-    pub signing_kid: String,
+    /// The id_token's `alg`: the current key's (`ES256`, or `ML-DSA-87` once
+    /// `TOKEN_SIGNER=kms`). The `kid` comes from the signer.
+    pub id_token_alg: &'static str,
     /// JWKS keys: the CWT key set as JWKs, current signing key first (#107).
     pub jwks: Vec<Jwk>,
 }
@@ -70,9 +70,16 @@ pub struct OidcClient {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jwk {
     pub kty: String,
-    pub crv: String,
-    pub x: String,
-    pub y: String,
+    /// EC keys only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
+    /// AKP (ML-DSA-87) keys only: the public key, base64url (RFC 9964).
+    #[serde(default, rename = "pub", skip_serializing_if = "Option::is_none")]
+    pub pub_: Option<String>,
     #[serde(rename = "use")]
     pub use_: String,
     pub alg: String,
@@ -712,28 +719,40 @@ fn refresh_token_parts(token: &str) -> Option<(Uuid, [u8; REFRESH_TOKEN_BYTES])>
 impl OidcConfig {
     /// `keys` is the CWT key set, so the JWKS and `cose-keys` list the same
     /// keys under the same `kid`s.
-    pub fn from_env(keys: &crate::keys::KeySet) -> Result<Self, String> {
-        let issuer = env::var("OIDC_ISSUER")
-            .unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
-
-        // ML-DSA-87 keys join the JWKS only once one signs (`jwks_keys`);
-        // id_tokens are ES256 until then, and JWKs of other kinds are built
-        // from the key once the KMS signer is in (#208).
+    /// `jwks.json`'s keys and the id_token's `alg`, from the key set. The
+    /// ML-DSA-87 key joins `jwks.json` only once it signs (`jwks_keys`):
+    /// id_tokens are ES256 until `TOKEN_SIGNER=kms` (#208), and then it is the
+    /// only key there.
+    pub(crate) fn key_documents(
+        keys: &crate::keys::KeySet,
+    ) -> Result<(Vec<Jwk>, &'static str), String> {
         let jwks = keys
             .jwks_keys()
-            .map(|(_, key)| match key.es256() {
-                Some(vk) => ec_public_key_to_jwk(&PublicKey::from(vk)),
-                None => Err("an ML-DSA-87 key cannot be listed in jwks.json yet".to_string()),
+            .map(|(kid, key)| match key {
+                crate::keys::VerifyKey::Es256(vk) => ec_public_key_to_jwk(&PublicKey::from(vk)),
+                crate::keys::VerifyKey::MlDsa87(public_key) => {
+                    Ok(akp_public_key_to_jwk(public_key, kid))
+                }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let signing_kid = jwks[0].kid.clone();
+        // The set's first key is the current one, the signer's.
+        let id_token_alg = match keys.iter().next().map(|(_, key)| key) {
+            Some(crate::keys::VerifyKey::MlDsa87(_)) => authnz_rs::signer::ML_DSA_87_JOSE,
+            _ => "ES256",
+        };
+        Ok((jwks, id_token_alg))
+    }
 
+    pub fn from_env(keys: &crate::keys::KeySet) -> Result<Self, String> {
+        let issuer = env::var("OIDC_ISSUER").unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
+
+        let (jwks, id_token_alg) = Self::key_documents(keys)?;
         let clients = load_clients_from_env()?;
 
         Ok(Self {
             issuer,
             clients,
-            signing_kid,
+            id_token_alg,
             jwks,
         })
     }
@@ -861,13 +880,31 @@ pub fn ec_public_key_to_jwk(pub_key: &PublicKey) -> Result<Jwk, String> {
 
     Ok(Jwk {
         kty: "EC".to_string(),
-        crv: "P-256".to_string(),
-        x,
-        y,
+        crv: Some("P-256".to_string()),
+        x: Some(x),
+        y: Some(y),
+        pub_: None,
         use_: "sig".to_string(),
         alg: "ES256".to_string(),
         kid,
     })
+}
+
+/// An ML-DSA-87 public key as a JWK (RFC 9964): `kty` `AKP`, `alg`
+/// `ML-DSA-87`, `pub`, and the `kid` the key set holds (the RFC 9964
+/// thumbprint), base64url, with `use` `sig` like the EC key's.
+pub fn akp_public_key_to_jwk(public_key: &[u8], kid: &[u8]) -> Jwk {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    Jwk {
+        kty: "AKP".to_string(),
+        crv: None,
+        x: None,
+        y: None,
+        pub_: Some(b64.encode(public_key)),
+        use_: "sig".to_string(),
+        alg: authnz_rs::signer::ML_DSA_87_JOSE.to_string(),
+        kid: b64.encode(kid),
+    }
 }
 
 // --------- Endpoint handlers ---------
@@ -889,7 +926,7 @@ pub async fn discovery(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl Into
         issuer: oidc.issuer.clone(),
         response_types_supported: vec!["code"],
         subject_types_supported: vec!["public"],
-        id_token_signing_alg_values_supported: vec!["ES256"],
+        id_token_signing_alg_values_supported: vec![oidc.id_token_alg],
         scopes_supported: vec![
             "openid",
             "email",
@@ -1600,13 +1637,19 @@ async fn handle_authorization_code_grant(
         arkavo_roles: record.user.roles.clone(),
         arkavo_entitlements: arkavo_user.effective_entitlements(),
     };
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            // The code goes back, with its own expiry, for a retry.
+            if let Err(e) = code_store.insert(code.to_string(), record.clone()).await {
+                warn!("authorization_code grant: the code was not restored: {e}");
+            }
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1798,13 +1841,15 @@ async fn handle_client_credentials_grant(
         ],
     };
 
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -2110,13 +2155,15 @@ async fn handle_refresh_token_grant(
         arkavo_roles: refreshed_user.roles.clone(),
         arkavo_entitlements: arkavo_user.effective_entitlements(),
     };
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -2919,7 +2966,7 @@ pub(crate) async fn try_arkavo_user_claims_from(
     ))
 }
 
-fn assemble_user_claims(
+pub(crate) fn assemble_user_claims(
     app_state: &AppState,
     user: &AuthenticatedUser,
     user_id: Option<Uuid>,
@@ -2996,6 +3043,16 @@ struct OidcErrorBody {
 /// 503 for an access token the signer could not sign (#208): the grant
 /// itself is good, so never `invalid_grant`, on which a client throws its
 /// session away.
+/// The id_token could not be signed: 503 with `Retry-After`, as for the
+/// access token.
+pub(crate) fn id_token_signer_unavailable() -> Response {
+    crate::edge::signer_unavailable(oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the id token could not be signed; try again shortly",
+    ))
+}
+
 pub(crate) fn access_token_signer_unavailable() -> Response {
     crate::edge::signer_unavailable(oidc_error_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -3255,13 +3312,28 @@ pub(crate) mod tests {
         ec_public_key_to_jwk(&pub_key).unwrap()
     }
 
+    /// A client-credentials grant for `test-client` / `test-secret`.
+    pub(crate) async fn client_credentials(state: AppState, oidc: Arc<OidcConfig>) -> Response {
+        let form = TokenForm {
+            grant_type: "client_credentials".to_string(),
+            code: None,
+            redirect_uri: None,
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: None,
+            scope: None,
+            resource: None,
+        };
+        handle_client_credentials_grant(state, oidc, HeaderMap::new(), form).await
+    }
+
     pub(crate) fn test_oidc_config() -> Arc<OidcConfig> {
         let jwk = test_jwk();
-        let signing_kid = jwk.kid.clone();
         Arc::new(OidcConfig {
             issuer: "https://identity.arkavo.net".to_string(),
             clients: HashMap::new(),
-            signing_kid,
+            id_token_alg: "ES256",
             jwks: vec![jwk],
         })
     }
@@ -3270,11 +3342,12 @@ pub(crate) mod tests {
     fn test_jwk_serialization_shape() {
         let jwk = test_jwk();
         assert_eq!(jwk.kty, "EC");
-        assert_eq!(jwk.crv, "P-256");
+        assert_eq!(jwk.crv.as_deref(), Some("P-256"));
         assert_eq!(jwk.alg, "ES256");
         assert_eq!(jwk.use_, "sig");
-        assert!(!jwk.x.is_empty());
-        assert!(!jwk.y.is_empty());
+        assert!(!jwk.x.as_deref().unwrap_or_default().is_empty());
+        assert!(!jwk.y.as_deref().unwrap_or_default().is_empty());
+        assert!(jwk.pub_.is_none());
         assert!(!jwk.kid.is_empty());
 
         let json = serde_json::to_string(&jwk).unwrap();
@@ -3810,9 +3883,8 @@ pub(crate) mod tests {
             vec![b64.encode(&current_kid), b64.encode(&retired_kid)]
         );
         assert_eq!(
-            oidc.signing_kid,
-            b64.encode(&current_kid),
-            "id_tokens name the current key"
+            oidc.id_token_alg, "ES256",
+            "id_tokens are the current key's"
         );
 
         let claims =
@@ -3915,7 +3987,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             ),
-            signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
+            signing_key: Some(Arc::new(p256::ecdsa::SigningKey::from(&secret))),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
             token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
@@ -3976,20 +4048,7 @@ pub(crate) mod tests {
         );
         let oidc = Arc::new(oidc);
 
-        let form = TokenForm {
-            grant_type: "client_credentials".to_string(),
-            code: None,
-            redirect_uri: None,
-            client_id: Some("test-client".to_string()),
-            client_secret: Some("test-secret".to_string()),
-            code_verifier: None,
-            refresh_token: None,
-            scope: None,
-            resource: None,
-        };
-
-        let headers = HeaderMap::new();
-        let resp = handle_client_credentials_grant(app_state, oidc, headers, form).await;
+        let resp = client_credentials(app_state, oidc).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
@@ -4518,7 +4577,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             ),
-            signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
+            signing_key: Some(Arc::new(p256::ecdsa::SigningKey::from(&secret))),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
             token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
@@ -5701,7 +5760,7 @@ pub(crate) mod tests {
 
         let oidc = OidcConfig {
             issuer: "https://identity.arkavo.net".into(),
-            signing_kid: "test".into(),
+            id_token_alg: "ES256",
             clients: std::collections::HashMap::new(),
             jwks: vec![test_jwk()],
         };
@@ -5736,7 +5795,7 @@ pub(crate) mod tests {
 
         let oidc = OidcConfig {
             issuer: "https://identity.arkavo.net".into(),
-            signing_kid: "test".into(),
+            id_token_alg: "ES256",
             clients: std::collections::HashMap::new(),
             jwks: vec![test_jwk()],
         };

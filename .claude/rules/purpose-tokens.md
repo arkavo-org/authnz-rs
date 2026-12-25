@@ -63,7 +63,27 @@ paths:
   and key ARN, so it is logged at debug only. No mint reaches the PEM token
   key: `AppState::cwt_signing_key` exists only in tests.
   `AppState::signing_key` stays, but it is the registration attestation
-  envelope's key (`SIGN_KEY_PATH`), never a token's.
+  envelope's key (`SIGN_KEY_PATH`), never a token's; `None` under
+  `TOKEN_SIGNER=kms`, where the KMS key signs the envelope over
+  `token_signer::ENVELOPE_CONTEXT` then the payload's JSON
+  (`TokenSigners::sign_envelope`).
+- **`TOKEN_SIGNER=kms`** (`TokenSigners::kms`, `main::build_kms_signers`):
+  the KMS key signs every token (pseudonymous ones too: with every token
+  ML-DSA-87 the key names nobody) and id_tokens (`mint_jwt`), and the key
+  set is that key alone (`KeySet::with_current`). Nothing falls back: a
+  key that cannot be read or fails its self-test stops startup, and so do
+  `VERIFY_ONLY_KEY_PATHS` and the canary lists. `kms_mode_tests.rs` holds
+  the pem → kms → pem test.
+- **Size ceilings** (`token_signer::MAX_*_TOKEN_CHARS`, `ceiling_of`): the
+  ML-DSA-87 wire contract's guaranteed maximums, in unpadded base64url
+  characters; the DeviceCheck token carries the person claims and shares
+  the person ceiling. `mint_cwt` sizes the token before signing
+  (`cwt::header_chars`), so trimming costs no signature; a person token over
+  65,536 leaves out Patreon memberships from the end with their campaign
+  values (`fit`; the publisher campaign is first, a creator's own campaign
+  keeps its values), any other kind, a purpose token over 8,192 or an
+  id_token over 65,536 is `CwtError::TooLarge`. Keep a new token kind under
+  a ceiling of its own.
 - **While that key is unread, an ML-DSA-87 token under a `kid` the set
   does not hold may be its**: `verify_sign1` answers
   `CwtError::SignerUnavailable`, not `UnknownKey`, and the edge

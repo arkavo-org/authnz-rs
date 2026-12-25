@@ -13,7 +13,10 @@ paths:
   It and the discovery document answer `Cache-Control: public, max-age=600`,
   like `cose-keys` (`PUBLIC_METADATA_CACHE`)
 - `/oauth/authorize`: Authorization endpoint (code flow with PKCE)
-- `/oauth/token`: Token endpoint (issues access_token CWT + id_token JWT, both ES256-signed)
+- `/oauth/token`: Token endpoint (issues access_token CWT + id_token JWT, both ES256-signed;
+  both ML-DSA-87 under `TOKEN_SIGNER=kms`, where `jwks.json` holds the AKP key
+  alone and discovery's `id_token_signing_alg_values_supported` follows it,
+  `OidcConfig::key_documents`)
 - `POST /oauth/revoke` (RFC 7009): the client authenticates as at the token
   endpoint; revoking a refresh token ends its whole session. 200 for an
   unknown token or another client's, which stays; 503 when the store is down.

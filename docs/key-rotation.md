@@ -17,7 +17,8 @@ key plus the public keys listed in `VERIFY_ONLY_KEY_PATHS`.
   the current key listed again, or a duplicate fails startup.
 
 `SIGN_KEY_PATH` (the registration attestation envelope) is a separate key and
-is not part of the set.
+is not part of the set. Under `TOKEN_SIGNER=kms` it is not read: the KMS key
+signs the envelope, and the set holds that key alone.
 
 ## What a key signed, and how long it matters
 

@@ -38,6 +38,10 @@ pub enum CwtError {
     /// `Retry-After`, never 401.
     #[error("signing key unavailable")]
     SignerUnavailable,
+    /// The token would be longer than its kind's ceiling (the ML-DSA-87
+    /// wire contract's guaranteed maximum), so it was not minted.
+    #[error("token over its size ceiling")]
+    TooLarge,
 }
 
 impl From<crate::signer::SignError> for CwtError {
@@ -665,6 +669,24 @@ pub async fn mint_with(
 ) -> Result<Vec<u8>, CwtError> {
     let unsigned = unsigned(claims, key.algorithm(), kid)?;
     finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// How many characters the CWT of `claims` takes as a header carries it
+/// (unpadded base64url), signed by a key of `alg` under `kid`. Computed
+/// without signing: the signature's length is fixed by the algorithm.
+pub fn header_chars(
+    claims: &ArkavoClaims,
+    alg: coset::iana::Algorithm,
+    kid: &[u8],
+) -> Result<usize, CwtError> {
+    let mut sign1 = unsigned(claims, alg, kid)?;
+    sign1.signature = vec![0; crate::signer::signature_len(alg).ok_or(CwtError::UnsupportedAlg)?];
+    Ok(base64url_chars(finish(sign1)?.len()))
+}
+
+/// The length of `bytes` bytes in unpadded base64url.
+pub fn base64url_chars(bytes: usize) -> usize {
+    (bytes * 4).div_ceil(3)
 }
 
 /// The COSE_Sign1 of `claims`, its signature still empty.
