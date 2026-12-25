@@ -540,6 +540,9 @@ pub struct MarketSource {
     /// The account lookup for subscriptions (#151); `None` while
     /// `MARKET_LOOKUP_TOKEN` is unset.
     subscriptions: Option<subscription::SubscriptionLookup>,
+    /// The account deletion signal's secret; `None` while
+    /// `MARKET_DELETION_TOKEN` is unset.
+    deletions: Option<deletion::DeletionToken>,
 }
 
 impl MarketSource {
@@ -557,6 +560,7 @@ impl MarketSource {
             fetches: AtomicU64::new(0),
             link_fetches: Mutex::new(HashMap::new()),
             subscriptions: None,
+            deletions: None,
         })
     }
 
@@ -587,9 +591,26 @@ impl MarketSource {
         let config = MarketConfig::from_env(audience)?;
         // Read and parsed here so the value never passes through a type
         // that can be printed.
-        let token =
-            subscription::LookupToken::parse(std::env::var("MARKET_LOOKUP_TOKEN").ok().as_deref());
-        match Self::new(config) {
+        let lookup_raw = std::env::var("MARKET_LOOKUP_TOKEN").ok();
+        let deletion_raw = std::env::var("MARKET_DELETION_TOKEN").ok();
+        let token = subscription::LookupToken::parse(lookup_raw.as_deref());
+        let deletion =
+            deletion::DeletionToken::parse(deletion_raw.as_deref(), lookup_raw.as_deref());
+        let source = Self::new(config).map(|source| match deletion {
+            Ok(Some(token)) => {
+                info!("market deletion signal ENABLED: deleted accounts are sent to the market");
+                source.with_deletion_token(token)
+            }
+            Ok(None) => {
+                info!("market deletion signal DISABLED: MARKET_DELETION_TOKEN unset");
+                source
+            }
+            Err(reason) => {
+                error!("market deletion signal DISABLED: {reason}");
+                source
+            }
+        });
+        match source {
             Ok(source) => Some(match token {
                 Ok(Some(token)) => {
                     info!("market subscription lookups ENABLED: every human mint asks the market");
@@ -1003,6 +1024,7 @@ async fn post_link(
     .into_response()
 }
 
+pub(crate) mod deletion;
 pub(crate) mod subscription;
 
 #[cfg(test)]

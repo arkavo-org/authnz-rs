@@ -35,6 +35,15 @@
 //! account's tokens no longer work); the id is unguessable. A retried
 //! `DELETE /account` returns the same id.
 //!
+//! **The market is told** ([`schedule_market_signal`], owner decision
+//! 2026-12-24): [`MARKET_DELETION_SIGNAL_DELAY_SECONDS`] after the deletion,
+//! once no token the account held can still create the market's record,
+//! identity sends `DELETE /subscriptions/<id>` (`market::deletion`) and
+//! tries again with growing gaps until the market answers `204`, giving up
+//! with an error after [`MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS`]. The
+//! outcome is a mark on the tombstone, which already keeps the account id;
+//! no other store holds it. Deletion never waits for the market.
+//!
 //! The sweep is idempotent. A failed one is retried
 //! ([`ACCOUNT_DELETION_RETRY_SECONDS`]), and every unfinished deletion is
 //! resumed at startup. An accepted deletion runs in its own task, so a client
@@ -46,8 +55,14 @@ use crate::apple_tokens::{AppleTokenError, AppleTokens};
 use crate::constants::{
     ACCOUNT_DELETION_COMPLETES_WITHIN_SECONDS, ACCOUNT_DELETION_GRACE_SECONDS,
     ACCOUNT_DELETION_RETRY_SECONDS, ACCOUNT_DELETION_TOKEN_MAX_AGE_SECONDS,
+    MARKET_DELETION_SIGNAL_DELAY_SECONDS, MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS,
+    MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS,
 };
-use crate::db::{AccountDeletion, DeletionState, DynamoDBError, DynamoDBStore, Tombstoned};
+use crate::db::{
+    AccountDeletion, DeletionState, DynamoDBError, DynamoDBStore, MarketSignal, Tombstoned,
+};
+use crate::market::MarketSource;
+use crate::market::deletion::Signalled;
 use crate::patreon::PatreonState;
 use axum::{
     extract::{Extension, Json, Path},
@@ -196,6 +211,12 @@ pub async fn delete_account(
         if existing.state == DeletionState::Pending {
             ensure_sweep(&app_state, &patreon, &apple, &existing, now);
         }
+        schedule_market_signal(
+            app_state.db_store.clone(),
+            app_state.market.clone(),
+            &existing,
+            MARKET_SIGNAL_TIMING,
+        );
         return Ok(accepted(&existing));
     }
     let Some(user) = db.get_user_by_id(&user_id).await? else {
@@ -256,8 +277,14 @@ async fn accept_deletion(
             return Err(AccountError::Unauthorized("account does not exist".into()));
         }
     };
-    // First, so that nothing below can keep it from being scheduled.
+    // First, so that nothing below can keep them from being scheduled.
     ensure_sweep(&app_state, &patreon, &apple, &deletion, now);
+    schedule_market_signal(
+        app_state.db_store.clone(),
+        app_state.market.clone(),
+        &deletion,
+        MARKET_SIGNAL_TIMING,
+    );
     // The deletion id is a bearer secret for the status endpoint: not logged.
     info!("audit account_deletion outcome=accepted user_id={user_id}");
 
@@ -277,34 +304,38 @@ async fn accept_deletion(
     Ok(deletion)
 }
 
+type Accounts = std::sync::Mutex<std::collections::BTreeSet<Uuid>>;
+
 /// Accounts whose sweep this process has scheduled and not finished, so a
 /// repeated request never starts a second one.
-static SWEEPING: std::sync::Mutex<std::collections::BTreeSet<Uuid>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static SWEEPING: Accounts = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// A place in [`SWEEPING`], given up when the sweep's task ends however it
+/// Accounts this process is telling the market of, likewise.
+static SIGNALLING: Accounts = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A place in one of those sets, given up when its task ends however it
 /// ends.
-struct Sweeping(Uuid);
+struct InFlight(&'static Accounts, Uuid);
 
-impl Sweeping {
-    /// `None` when this process already has a sweep for the account.
-    fn claim(user_id: Uuid) -> Option<Self> {
-        let first = SWEEPING
+impl InFlight {
+    /// `None` when this process already has a task for the account.
+    fn claim(set: &'static Accounts, user_id: Uuid) -> Option<Self> {
+        let first = set
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(user_id);
-        // Built only for the first claim, with the lock released: dropping a
-        // `Sweeping` takes the lock and gives the claim up.
-        first.then(|| Self(user_id))
+        // Built only for the first claim, with the lock released: dropping
+        // an `InFlight` takes the lock and gives the claim up.
+        first.then(|| Self(set, user_id))
     }
 }
 
-impl Drop for Sweeping {
+impl Drop for InFlight {
     fn drop(&mut self) {
-        SWEEPING
+        self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+            .remove(&self.1);
     }
 }
 
@@ -312,6 +343,15 @@ impl Drop for Sweeping {
 #[cfg(test)]
 pub(crate) fn sweep_is_scheduled(user_id: &Uuid) -> bool {
     SWEEPING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(user_id)
+}
+
+/// Whether this process is telling the market of the account's deletion.
+#[cfg(test)]
+pub(crate) fn market_signal_is_scheduled(user_id: &Uuid) -> bool {
+    SIGNALLING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(user_id)
@@ -467,7 +507,7 @@ pub(crate) fn schedule_sweep(
     user_id: Uuid,
     delay: i64,
 ) -> tokio::task::JoinHandle<()> {
-    let claimed = Sweeping::claim(user_id);
+    let claimed = InFlight::claim(&SWEEPING, user_id);
     tokio::spawn(async move {
         let Some(_claimed) = claimed else { return };
         let mut wait = delay.max(0);
@@ -596,9 +636,197 @@ pub(crate) async fn resume_unfinished(
     }
 }
 
+/// When the market is told of a deletion, and how its tries are spaced.
+#[derive(Clone, Copy)]
+pub(crate) struct SignalTiming {
+    /// Seconds after the deletion before the first try.
+    pub delay: i64,
+    /// The wait after failed try `n` (from 0).
+    pub gap: fn(u32) -> std::time::Duration,
+    /// Seconds after the deletion when identity gives up.
+    pub give_up: i64,
+}
+
+/// Production's timing: 20 minutes, then a minute doubling to an hour, for
+/// 7 days.
+pub(crate) const MARKET_SIGNAL_TIMING: SignalTiming = SignalTiming {
+    delay: MARKET_DELETION_SIGNAL_DELAY_SECONDS,
+    gap: market_signal_gap,
+    give_up: MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS,
+};
+
+/// A minute after the first failed try, doubling, at most an hour.
+fn market_signal_gap(n: u32) -> std::time::Duration {
+    let secs = (60i64 << n.min(6)).min(MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS);
+    std::time::Duration::from_secs(secs as u64)
+}
+
+fn market_signalling(market: &Option<MarketSource>) -> Option<&MarketSource> {
+    market.as_ref().filter(|m| m.signals_deletions())
+}
+
+/// Record how telling the market ended; a storage failure is logged, and
+/// the next startup tells it again (the call is repeatable).
+async fn record_market_signal(db: &DynamoDBStore, user_id: &Uuid, signal: MarketSignal) {
+    let now = Utc::now().timestamp();
+    if let Err(e) = db.record_market_signal(user_id, signal, now).await {
+        warn!(
+            "Recording the market deletion signal of {user_id} failed (sent again at startup): {e}"
+        );
+    }
+}
+
+/// Tell the market of `deletion` in the background, unless the signal is
+/// off, the market has been told, or this process is already telling it.
+/// The first try is `timing.delay` after the deletion; each failure waits
+/// `timing.gap` longer, until `timing.give_up` after the deletion, when it
+/// is recorded as abandoned with an error.
+pub(crate) fn schedule_market_signal(
+    db: Arc<DynamoDBStore>,
+    market: Arc<Option<MarketSource>>,
+    deletion: &AccountDeletion,
+    timing: SignalTiming,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if market_signalling(&market).is_none() || deletion.market_signal.is_some() {
+        return None;
+    }
+    let (user_id, deleted_at) = (deletion.user_id, deletion.deleted_at);
+    let claimed = InFlight::claim(&SIGNALLING, user_id)?;
+    Some(tokio::spawn(async move {
+        let _claimed = claimed;
+        let Some(market) = market_signalling(&market) else {
+            return;
+        };
+        let first = deleted_at + timing.delay - Utc::now().timestamp();
+        tokio::time::sleep(std::time::Duration::from_secs(first.max(0) as u64)).await;
+        let mut failures = 0u32;
+        loop {
+            if market.signal_deletion(&user_id).await == Signalled::Done {
+                record_market_signal(&db, &user_id, MarketSignal::Sent).await;
+                info!("audit account_deletion market_signal=sent user_id={user_id}");
+                return;
+            }
+            if Utc::now().timestamp() >= deleted_at + timing.give_up {
+                record_market_signal(&db, &user_id, MarketSignal::Abandoned).await;
+                error!(
+                    "audit account_deletion market_signal=abandoned user_id={user_id}: the market \
+                     did not answer 204 within {} days; its record for the account may remain",
+                    timing.give_up / 86400
+                );
+                return;
+            }
+            tokio::time::sleep((timing.gap)(failures)).await;
+            failures = failures.saturating_add(1);
+        }
+    }))
+}
+
+/// At startup: tell the market of every deletion it has not been told of.
+/// One deleted within `timing.give_up` is scheduled as at its deletion. An
+/// older one (deleted before the signal existed) gets one call, one at a
+/// time; the first that fails stops the rest until the next startup, so a
+/// market outage at go-live abandons none.
+pub(crate) async fn resume_market_signals(
+    db: Arc<DynamoDBStore>,
+    market: Arc<Option<MarketSource>>,
+    timing: SignalTiming,
+) {
+    if market_signalling(&market).is_none() {
+        return;
+    }
+    let due = match db.list_unsignalled_deletions().await {
+        Ok(v) => v,
+        Err(e) => {
+            error!("Listing deletions the market has not been told of failed: {e}");
+            return;
+        }
+    };
+    if due.is_empty() {
+        return;
+    }
+    info!("Telling the market of {} account deletion(s)", due.len());
+    let (recent, earlier) = split_due(due, Utc::now().timestamp(), timing);
+    for d in &recent {
+        schedule_market_signal(db.clone(), market.clone(), d, timing);
+    }
+    if let Some(source) = market_signalling(&market) {
+        signal_earlier(&db, source, &earlier).await;
+    }
+}
+
+/// Deletions still within `timing.give_up` (scheduled as usual), and older
+/// ones (one call each).
+fn split_due(
+    due: Vec<AccountDeletion>,
+    now: i64,
+    timing: SignalTiming,
+) -> (Vec<AccountDeletion>, Vec<AccountDeletion>) {
+    due.into_iter()
+        .partition(|d| now < d.deleted_at + timing.give_up)
+}
+
+/// One call each, one at a time; the first that fails stops the rest until
+/// the next startup.
+pub(crate) async fn signal_earlier(
+    db: &DynamoDBStore,
+    source: &MarketSource,
+    earlier: &[AccountDeletion],
+) {
+    for (i, d) in earlier.iter().enumerate() {
+        let Some(_claimed) = InFlight::claim(&SIGNALLING, d.user_id) else {
+            continue;
+        };
+        if source.signal_deletion(&d.user_id).await != Signalled::Done {
+            error!(
+                "market deletion signal: {} earlier deletion(s) left for the next start",
+                earlier.len() - i
+            );
+            return;
+        }
+        record_market_signal(db, &d.user_id, MarketSignal::Sent).await;
+        info!(
+            "audit account_deletion market_signal=sent user_id={}",
+            d.user_id
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletions_older_than_the_give_up_get_one_call() {
+        let at = |deleted_at: i64| AccountDeletion {
+            user_id: Uuid::new_v4(),
+            deletion_id: String::new(),
+            state: DeletionState::Completed,
+            deleted_at,
+            completed_at: None,
+            attempts: 0,
+            handle: None,
+            market_signal: None,
+        };
+        let now = 10 * 86400;
+        let week = MARKET_SIGNAL_TIMING.give_up;
+        let (fresh, edge, old) = (at(now - 60), at(now - week + 1), at(now - week));
+        let (recent, earlier) = split_due(
+            vec![fresh.clone(), edge.clone(), old.clone()],
+            now,
+            MARKET_SIGNAL_TIMING,
+        );
+        assert_eq!(recent, [fresh, edge]);
+        assert_eq!(earlier, [old]);
+    }
+
+    #[test]
+    fn the_market_is_retried_after_a_minute_doubling_to_an_hour() {
+        let secs: Vec<u64> = (0..9).map(|n| market_signal_gap(n).as_secs()).collect();
+        assert_eq!(secs, [60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+        assert_eq!(market_signal_gap(u32::MAX).as_secs(), 3600);
+        assert_eq!(MARKET_SIGNAL_TIMING.delay, 1200);
+        assert_eq!(MARKET_SIGNAL_TIMING.give_up, 7 * 86400);
+    }
 
     #[test]
     fn deletion_ids_carry_the_user_and_128_random_bits() {

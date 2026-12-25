@@ -24,14 +24,18 @@ pub(crate) fn patreon_off() -> PatreonState {
 
 /// The agent plane's routes plus the deletion endpoints.
 fn router(p: &Plane) -> Router {
-    crate::agent_plane_tests::router(p.state.clone()).merge(
+    router_for(&p.state)
+}
+
+fn router_for(state: &crate::AppState) -> Router {
+    crate::agent_plane_tests::router(state.clone()).merge(
         Router::new()
             .route("/account", delete(crate::account::delete_account))
             .route(
                 "/account/deletions/:id",
                 get(crate::account::get_deletion_status),
             )
-            .layer(Extension(p.state.clone()))
+            .layer(Extension(state.clone()))
             .layer(Extension(patreon_off()))
             .layer(Extension(crate::apple_tokens::AppleTokens::disabled())),
     )
@@ -730,4 +734,182 @@ async fn a_retried_deletion_schedules_a_sweep_that_was_lost() {
         (StatusCode::ACCEPTED, &"completed".into())
     );
     assert!(!crate::account::sweep_is_scheduled(&done));
+}
+
+// --------- The market's deletion signal (owner decision 2026-12-24) ---------
+
+use crate::account::{SignalTiming, market_signal_is_scheduled, schedule_market_signal};
+use crate::db::MarketSignal;
+use crate::market::deletion::stand_in::{Market, token};
+use std::sync::Arc;
+
+/// Fast tries: none of the 20 minutes, 10 ms between tries.
+fn quick(give_up: i64) -> SignalTiming {
+    SignalTiming {
+        delay: 0,
+        gap: |_| std::time::Duration::from_millis(10),
+        give_up,
+    }
+}
+
+/// A live account tombstoned as if deleted at `deleted_at`.
+async fn tombstoned_at(p: &Plane, deleted_at: i64) -> crate::db::AccountDeletion {
+    let (uid, _) = p.user(&[]).await;
+    let id = format!("{uid}.{}", "0".repeat(32));
+    match p
+        .store
+        .tombstone_account(&uid, &id, None, deleted_at)
+        .await
+        .unwrap()
+    {
+        crate::db::Tombstoned::Created(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Wait for a signal task, failing rather than hanging if it never ends.
+async fn finished(task: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the signal task ended")
+        .unwrap();
+}
+
+async fn signal_of(p: &Plane, uid: &Uuid) -> Option<MarketSignal> {
+    p.store
+        .get_account_deletion(uid)
+        .await
+        .unwrap()
+        .unwrap()
+        .market_signal
+}
+
+#[tokio::test]
+async fn deleting_an_account_schedules_the_market_signal_when_it_is_on() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(204).await;
+    let mut on = p.state.clone();
+    on.market = Arc::new(Some(market.source(Some(&token()))));
+    let app = router_for(&on);
+
+    let (uid, cwt) = p.user(&[]).await;
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(market_signal_is_scheduled(&uid));
+    // Not before the 20 minutes: nothing sent, nothing recorded.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(market.calls_for(&uid), 0);
+    assert_eq!(signal_of(&p, &uid).await, None);
+    // A retried request finds it scheduled already.
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(market_signal_is_scheduled(&uid));
+
+    // Without its token the signal is off.
+    let mut off = p.state.clone();
+    off.market = Arc::new(Some(market.source(None)));
+    let (uid, cwt) = p.user(&[]).await;
+    let (st, _) = delete_account(&router_for(&off), &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(!market_signal_is_scheduled(&uid));
+}
+
+#[tokio::test]
+async fn the_market_is_told_until_it_answers_204() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(204).await;
+    market.then_answer(&[503, 401]);
+    let source = Arc::new(Some(market.source(Some(&token()))));
+    let d = tombstoned_at(&p, chrono::Utc::now().timestamp()).await;
+    let listed = |p: &Plane, uid: Uuid| {
+        let store = p.store.clone();
+        async move {
+            store
+                .list_unsignalled_deletions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.user_id == uid)
+        }
+    };
+    assert!(
+        listed(&p, d.user_id).await,
+        "a fresh tombstone is still to be told"
+    );
+
+    let task = schedule_market_signal(p.store.clone(), source.clone(), &d, quick(7 * 86400))
+        .expect("scheduled");
+    finished(task).await;
+    assert_eq!(market.calls_for(&d.user_id), 3);
+    assert_eq!(signal_of(&p, &d.user_id).await, Some(MarketSignal::Sent));
+    assert!(!market_signal_is_scheduled(&d.user_id));
+    assert!(!listed(&p, d.user_id).await, "told: not listed at startup");
+    // A second record (another instance) changes nothing.
+    p.store
+        .record_market_signal(&d.user_id, MarketSignal::Abandoned, 0)
+        .await
+        .unwrap();
+    assert_eq!(signal_of(&p, &d.user_id).await, Some(MarketSignal::Sent));
+
+    // Told once: never again.
+    let told = p
+        .store
+        .get_account_deletion(&d.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(schedule_market_signal(p.store.clone(), source, &told, quick(7 * 86400)).is_none());
+}
+
+#[tokio::test]
+async fn the_market_signal_gives_up_after_its_time_and_says_so() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(503).await;
+    let source = Arc::new(Some(market.source(Some(&token()))));
+    let now = chrono::Utc::now().timestamp();
+    let d = tombstoned_at(&p, now - 3600).await;
+
+    let task = schedule_market_signal(p.store.clone(), source, &d, quick(3600)).expect("scheduled");
+    finished(task).await;
+    assert_eq!(market.calls_for(&d.user_id), 1);
+    assert_eq!(
+        signal_of(&p, &d.user_id).await,
+        Some(MarketSignal::Abandoned)
+    );
+}
+
+#[tokio::test]
+async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
+    let Some(p) = Plane::new().await else { return };
+    let month_ago = chrono::Utc::now().timestamp() - 30 * 86400;
+    let (a, b) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    let market = Market::answering(503).await;
+
+    // The market is down: the first call fails and stops the rest; nothing
+    // is recorded, so the next startup tries again.
+    let source = Arc::new(market.source(Some(&token())));
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [a.clone(), b.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls().len(), 1);
+    assert_eq!(market.calls_for(&a.user_id), 1);
+    assert_eq!(signal_of(&p, &a.user_id).await, None);
+    assert_eq!(signal_of(&p, &b.user_id).await, None);
+
+    // Up again: one call each, both recorded.
+    market.always_answer(204);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [a.clone(), b.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&a.user_id), 2);
+    assert_eq!(market.calls_for(&b.user_id), 1);
+    assert_eq!(signal_of(&p, &a.user_id).await, Some(MarketSignal::Sent));
+    assert_eq!(signal_of(&p, &b.user_id).await, Some(MarketSignal::Sent));
 }
