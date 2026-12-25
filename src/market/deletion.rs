@@ -12,6 +12,11 @@
 //!   repeated.
 //! - `401` is a wrong token (identity's fault and every account's), `404` an
 //!   id that is not an account id, `503` not finished; each is tried again.
+//! - **Paced** ([`Pace`]): calls start at least
+//!   [`MARKET_DELETION_PACE_MILLIS`] apart per process (at most four a
+//!   second; they may overlap while one waits for its answer), and a `429`
+//!   holds every later call for its `Retry-After`. The market limits each client network, and
+//!   identity's subscription lookups share that allowance.
 //!
 //! When the call is made, and how often, is `account.rs`'s
 //! (`schedule_market_signal`). The token is a secret: it is sent only in the
@@ -20,7 +25,10 @@
 
 use super::MarketSource;
 use super::subscription::bearer_secret;
-use crate::constants::MARKET_DELETION_DEADLINE_SECONDS;
+use crate::constants::{
+    MARKET_DELETION_DEADLINE_SECONDS, MARKET_DELETION_PACE_MILLIS,
+    MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS, MARKET_DELETION_RETRY_AFTER_MAX_SECONDS,
+};
 use log::{error, warn};
 use reqwest::header::HeaderValue;
 use std::time::Duration;
@@ -60,6 +68,51 @@ impl DeletionToken {
     }
 }
 
+/// When the next deletion signal may be sent. Shared by every call of one
+/// [`MarketSource`]; the lock is held while waiting for the turn (not
+/// for the answer), so calls start in turn, a gap apart: the market's
+/// limit counts starts.
+#[derive(Debug)]
+pub(crate) struct Pace {
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+    gap: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            gap: Duration::from_millis(MARKET_DELETION_PACE_MILLIS),
+        }
+    }
+}
+
+impl Pace {
+    /// Wait for this call's turn.
+    async fn turn(&self) {
+        let mut next = self.next.lock().await;
+        tokio::time::sleep_until(*next).await;
+        *next = tokio::time::Instant::now() + self.gap;
+    }
+
+    /// Hold every later call for `wait` (a `429`'s `Retry-After`).
+    async fn hold(&self, wait: Duration) {
+        let mut next = self.next.lock().await;
+        *next = (*next).max(tokio::time::Instant::now() + wait);
+    }
+}
+
+/// A `429`'s wait: `Retry-After` in seconds, at most
+/// [`MARKET_DELETION_RETRY_AFTER_MAX_SECONDS`]; missing or a date (the
+/// market sends seconds) is [`MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS`].
+fn retry_after(value: Option<&HeaderValue>) -> Duration {
+    let secs = value
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS);
+    Duration::from_secs(secs.min(MARKET_DELETION_RETRY_AFTER_MAX_SECONDS))
+}
+
 /// How one call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Signalled {
@@ -68,6 +121,9 @@ pub(crate) enum Signalled {
     /// `404`: the market says the id is no account's. A fault of this
     /// account's call alone; tried again like [`Signalled::NotYet`].
     NotAnAccount,
+    /// `429`: the market's limit. Every later call already waits its
+    /// `Retry-After`; this account's call is to be made again.
+    TooMany,
     /// Any other answer, or none: the market is down, or refuses every
     /// call (`401`). Try again later.
     NotYet,
@@ -90,6 +146,7 @@ impl MarketSource {
             self.config.issuer,
             account.hyphenated()
         );
+        self.deletion_pace.turn().await;
         let response = match self
             .http
             .delete(&url)
@@ -121,6 +178,15 @@ impl MarketSource {
                     "market deletion signal for {account}: the market says 404, not an account id"
                 );
                 Signalled::NotAnAccount
+            }
+            429 => {
+                let wait = retry_after(response.headers().get(reqwest::header::RETRY_AFTER));
+                warn!(
+                    "market deletion signal: the market's limit (429); every signal waits {} s",
+                    wait.as_secs()
+                );
+                self.deletion_pace.hold(wait).await;
+                Signalled::TooMany
             }
             other => {
                 warn!("market deletion signal for {account} answered {other}");
@@ -164,7 +230,8 @@ pub(crate) mod stand_in {
         Path(id): Path<String>,
         headers: HeaderMap,
         body: axum::body::Bytes,
-    ) -> StatusCode {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
         assert!(body.is_empty(), "the signal has no body");
         let auth = headers
             .get("authorization")
@@ -178,7 +245,12 @@ pub(crate) mod stand_in {
             .unwrap()
             .pop_front()
             .unwrap_or(*script.then.lock().unwrap());
-        StatusCode::from_u16(status).unwrap()
+        let status = StatusCode::from_u16(status).unwrap();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            (status, [("retry-after", "1")]).into_response()
+        } else {
+            status.into_response()
+        }
     }
 
     impl Market {
@@ -243,6 +315,58 @@ pub(crate) mod stand_in {
 mod tests {
     use super::stand_in::{Market, token};
     use super::*;
+
+    #[test]
+    fn a_429_waits_its_retry_after_within_bounds() {
+        let h = |v: &'static str| HeaderValue::from_static(v);
+        assert_eq!(retry_after(Some(&h("1"))), Duration::from_secs(1));
+        assert_eq!(retry_after(Some(&h(" 7 "))), Duration::from_secs(7));
+        assert_eq!(retry_after(Some(&h("0"))), Duration::ZERO);
+        let default = Duration::from_secs(MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS);
+        assert_eq!(retry_after(None), default);
+        assert_eq!(
+            retry_after(Some(&h("Wed, 21 Oct 2026 07:28:00 GMT"))),
+            default
+        );
+        assert_eq!(
+            retry_after(Some(&h("100000"))),
+            Duration::from_secs(MARKET_DELETION_RETRY_AFTER_MAX_SECONDS)
+        );
+    }
+
+    #[tokio::test]
+    async fn signals_go_one_at_a_time_at_the_pace_and_a_429_holds_them_all() {
+        let market = Market::answering(204).await;
+        let source = std::sync::Arc::new(market.source(Some(&token())));
+        let started = std::time::Instant::now();
+        let calls: Vec<_> = (0..5)
+            .map(|_| {
+                let source = source.clone();
+                tokio::spawn(async move { source.signal_deletion(&Uuid::new_v4()).await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.unwrap(), Signalled::Done);
+        }
+        // Five calls, four gaps.
+        let pace = Duration::from_millis(MARKET_DELETION_PACE_MILLIS);
+        assert!(started.elapsed() >= pace * 4, "{:?}", started.elapsed());
+
+        // A 429 (Retry-After: 1) holds the next call, whoever's it is.
+        market.then_answer(&[429]);
+        let account = Uuid::new_v4();
+        assert_eq!(source.signal_deletion(&account).await, Signalled::TooMany);
+        let held = std::time::Instant::now();
+        assert_eq!(
+            source.signal_deletion(&Uuid::new_v4()).await,
+            Signalled::Done
+        );
+        assert!(
+            held.elapsed() >= Duration::from_millis(900),
+            "{:?}",
+            held.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn only_204_is_done_and_the_call_carries_its_own_token() {

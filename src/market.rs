@@ -543,6 +543,8 @@ pub struct MarketSource {
     /// The account deletion signal's secret; `None` while
     /// `MARKET_DELETION_TOKEN` is unset.
     deletions: Option<deletion::DeletionToken>,
+    /// When the next deletion signal may go.
+    deletion_pace: deletion::Pace,
 }
 
 impl MarketSource {
@@ -561,6 +563,7 @@ impl MarketSource {
             link_fetches: Mutex::new(HashMap::new()),
             subscriptions: None,
             deletions: None,
+            deletion_pace: deletion::Pace::default(),
         })
     }
 

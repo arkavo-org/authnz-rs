@@ -928,4 +928,38 @@ async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
     assert_eq!(market.calls_for(&e.user_id), 1);
     assert_eq!(signal_of(&p, &c.user_id).await, None);
     assert_eq!(signal_of(&p, &e.user_id).await, Some(MarketSignal::Sent));
+
+    // A 429 is the market's limit: the same account goes again after its
+    // Retry-After, and the pass goes on.
+    let (f, g) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[429]);
+    let started = std::time::Instant::now();
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [f.clone(), g.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    assert_eq!(market.calls_for(&f.user_id), 2);
+    assert_eq!(market.calls_for(&g.user_id), 1);
+    assert_eq!(signal_of(&p, &f.user_id).await, Some(MarketSignal::Sent));
+    assert_eq!(signal_of(&p, &g.user_id).await, Some(MarketSignal::Sent));
+    // A limit that never lifts stops the pass like an outage: ten 429s in a
+    // row, then the rest waits for the next start.
+    let (h, j) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[429; 10]);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [h.clone(), j.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&h.user_id), 10);
+    assert_eq!(market.calls_for(&j.user_id), 0);
+    assert_eq!(signal_of(&p, &h.user_id).await, None);
 }
