@@ -2530,11 +2530,20 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         use std::time::Duration;
-        // The hold outlasts what a verifier may cache of cose-keys.
-        assert_eq!(
-            super::oidc::PUBLIC_METADATA_CACHE[0].1,
-            format!("public, max-age={VERIFIER_KEY_CACHE_SECONDS}")
-        );
+        // The hold outlasts what a verifier may cache of cose-keys: the
+        // max-age the route itself answers.
+        {
+            use axum::response::IntoResponse;
+            let response = super::oidc::cose_keys(axum::Extension(
+                crate::test_helpers::build_test_app_state().await,
+            ))
+            .await
+            .into_response();
+            assert_eq!(
+                response.headers()[http::header::CACHE_CONTROL],
+                format!("public, max-age={VERIFIER_KEY_CACHE_SECONDS}").as_str()
+            );
+        }
         const { assert!(LATE_KEY_HOLD_SECONDS > VERIFIER_KEY_CACHE_SECONDS) };
 
         let es = Arc::new(p256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap());
