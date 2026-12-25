@@ -111,7 +111,7 @@ contract changes only with the teams that build against it.
 | Activity-log pseudonyms and tokens | `activity.rs`, `activity_token.rs` | `activity.md` | `docs/activity-pseudonyms.md` |
 | Game-server token and game sessions | `game.rs`, `game_token.rs` | `game.md` | `docs/game-token.md` |
 | Passkey sessions, credential attestations | `session.rs`, `passkeys.rs`, `credential_attestation.rs` | `sessions-passkeys.md` | `docs/session-renewal.md`, `docs/passkey-credential-attestation.md` |
-| Account deletion | `account.rs`, `db/account.rs` | `account-deletion.md` | `docs/account-deletion.md` |
+| Account deletion | `account.rs`, `db/account.rs` | `account-deletion.md` | `docs/account-deletion.md`, `docs/account-deletion-lookup.md` |
 | DynamoDB tables and rows | `db.rs`, `db/` | `dynamodb-schema.md` | |
 | Operator home page and icons | `site.rs` | `site.md` | |
 | Server edge: connection, time, size and rate limits, response headers | `edge.rs`, `main.rs` | | |
