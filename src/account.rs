@@ -764,10 +764,11 @@ fn split_due(
         .partition(|d| now < d.deleted_at + timing.give_up)
 }
 
-/// One call each, one at a time. A failure every call would meet (the
-/// market down, or refusing identity's token) stops the rest until the
-/// next startup; a `404`, this account's alone, is skipped and left for the
-/// next startup, so one never holds back the others.
+/// One call each, one at a time, paced (`market::deletion::Pace`). A
+/// failure every call would meet (the market down, or refusing identity's
+/// token) stops the rest until the next startup; a `404`, this account's
+/// alone, is skipped and left for the next startup, so one never holds back
+/// the others; a `429` waits out its `Retry-After` and calls again.
 pub(crate) async fn signal_earlier(
     db: &DynamoDBStore,
     source: &MarketSource,
@@ -777,10 +778,19 @@ pub(crate) async fn signal_earlier(
         let Some(_claimed) = InFlight::claim(&SIGNALLING, d.user_id) else {
             continue;
         };
-        match source.signal_deletion(&d.user_id).await {
+        // A `429` is the market's limit, not a failure: the pace already
+        // holds every call for its `Retry-After`, then the same account goes
+        // again. The pass neither skips it nor ends.
+        let answer = loop {
+            match source.signal_deletion(&d.user_id).await {
+                Signalled::TooMany => continue,
+                other => break other,
+            }
+        };
+        match answer {
             Signalled::Done => {}
             Signalled::NotAnAccount => continue,
-            Signalled::NotYet => {
+            Signalled::NotYet | Signalled::TooMany => {
                 error!(
                     "market deletion signal: {} earlier deletion(s) left for the next start",
                     earlier.len() - i

@@ -245,6 +245,18 @@ pub const MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS: i64 = 7 * 86400;
 /// turns off a payment link with Stripe before it answers.
 pub const MARKET_DELETION_DEADLINE_SECONDS: u64 = 30;
 
+/// The least time between two deletion signals from this process: at most
+/// four a second, well inside the market's per-network allowance (20 a
+/// second, bursts of 60), which identity's subscription lookups share.
+pub const MARKET_DELETION_PACE_MILLIS: u64 = 250;
+
+/// How long every deletion signal waits after a `429` whose `Retry-After`
+/// is missing or not a number of seconds.
+pub const MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS: u64 = 5;
+
+/// The longest `Retry-After` the deletion signal honours.
+pub const MARKET_DELETION_RETRY_AFTER_MAX_SECONDS: u64 = 300;
+
 /// `POST /market/link` fetches the claim fresh, for an id the caller chose,
 /// and the market rate-limits identity as one client (20 req/s, bursts of
 /// 60). So each account may make at most this many link fetches a minute
