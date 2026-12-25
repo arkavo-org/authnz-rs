@@ -90,6 +90,14 @@ paths:
   the next start, a `404` (that account's alone) is skipped and left too,
   and a `429` waits out its `Retry-After` and calls the same account again. Deletion
   never waits for the market, and the sweep's state ignores it.
+- **The catalog node learns of a deletion by looking the account up**
+  (owner decision 2026-12-24, #187: no API on either side). Its daily job
+  does a `GetItem` by `user_id` projected to `user_id` and `deleted_at`,
+  under a grant limited to those two. Contract:
+  [docs/account-deletion-lookup.md](docs/account-deletion-lookup.md). So
+  `user_id` (S) and `deleted_at` (N) keep their names and meaning, the
+  tombstone is never deleted, no write sets `deleted_at` except the
+  tombstone put, and no write removes it. Identity sends the node nothing.
 - `GET /account/deletions/:id`: no token; the id is `<user_id>.<128-bit hex>`,
   compared constant-time. `pending | failed | completed`. Contract:
   [docs/account-deletion.md](docs/account-deletion.md).

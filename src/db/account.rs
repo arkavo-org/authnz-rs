@@ -845,6 +845,24 @@ impl DynamoDBStore {
             .cloned()
     }
 
+    /// The catalog node's deletion-job lookup, as
+    /// docs/account-deletion-lookup.md specifies it: one eventually
+    /// consistent `GetItem` projected to `user_id` and `deleted_at`.
+    pub(crate) async fn deletion_job_lookup(
+        &self,
+        user_id: &Uuid,
+    ) -> Option<HashMap<String, AttributeValue>> {
+        self.client
+            .get_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .projection_expression("user_id, deleted_at")
+            .send()
+            .await
+            .unwrap()
+            .item
+    }
+
     /// The raw `credentials` item, tombstone or not.
     pub(crate) async fn raw_credentials_item(
         &self,
