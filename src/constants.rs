@@ -226,6 +226,25 @@ pub const MARKET_FETCH_DEADLINE_SECONDS: u64 = 3;
 /// Largest claim response body read. A claim is a few hundred bytes.
 pub const MARKET_CLAIM_MAX_BYTES: usize = 16 * 1024;
 
+// The market's account deletion signal (owner decision 2026-12-24)
+
+/// How long after an account's deletion the market is first told: longer
+/// than any token that can still create the market's record for the account
+/// (an agent token lives at most 900 s), plus the market's request deadline
+/// and clock difference.
+pub const MARKET_DELETION_SIGNAL_DELAY_SECONDS: i64 = 20 * 60;
+
+/// The longest gap between two tries, which start at a minute and double.
+pub const MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS: i64 = 3600;
+
+/// How long after the deletion identity stops trying and logs an error, so
+/// it never tries for ever.
+pub const MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS: i64 = 7 * 86400;
+
+/// The timeout of one `DELETE`: the market expires checkout sessions and
+/// turns off a payment link with Stripe before it answers.
+pub const MARKET_DELETION_DEADLINE_SECONDS: u64 = 30;
+
 /// `POST /market/link` fetches the claim fresh, for an id the caller chose,
 /// and the market rate-limits identity as one client (20 req/s, bursts of
 /// 60). So each account may make at most this many link fetches a minute

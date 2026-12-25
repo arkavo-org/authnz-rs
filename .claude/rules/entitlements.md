@@ -297,6 +297,16 @@ arks (the read and prune) and the Arkavo app (register, sign out).
 - Deletion: the sweep's link step removes `market#` rows (they carry
   `user_id`); the tombstone drops `market_links`. The purchase is then free
   for another account.
+- **The deletion signal** (`market/deletion.rs`, owner decision
+  2026-12-24): with `MARKET_DELETION_TOKEN` set, a deleted account is sent
+  to the market as `DELETE <issuer>/subscriptions/<account uuid>`, no body,
+  its own bearer secret (never the lookup token; equal values leave it
+  off), 30 s timeout. `204` is the only final answer; `401` (wrong token)
+  and `404` (not an account id) are logged as errors and tried again like
+  any failure (`Signalled::NotAnAccount` lets the startup backlog skip a
+  `404` instead of stopping at it). When and how often: `account.rs` (see
+  `account-deletion.md`). Contract: arkavo-com/market
+  `docs/market-identity-interface.md`.
 
 ## entities.rs: Service-gated entity lookup (spec §2.4)
 

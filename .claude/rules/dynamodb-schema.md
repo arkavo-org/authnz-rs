@@ -77,7 +77,10 @@ paths:
   `deletion_id` (String, `<user_id>.<32 hex>`), `deletion_state`
   (`pending`|`failed`|`completed`), `deletion_attempts` (Number),
   `deletion_completed_at` (Number) and `deletion_handle` (String, removed when
-  the sweep completes). No `username`, so it is not in `username-index`.
+  the sweep completes), and, once the market has been told of the deletion,
+  `market_signal` (`sent`|`abandoned`) and `market_signal_at` (Number),
+  written once on `attribute_exists(deleted_at) AND
+  attribute_not_exists(market_signal)`. No `username`, so it is not in `username-index`.
   `get_user_by_id` / `get_user_by_name` read a tombstone as absent. **Every
   write to this table is conditional on `LIVE_ROW`** (same expression), so
   nothing lands on a tombstone or recreates a deleted row.

@@ -72,6 +72,23 @@ paths:
   `[30, 60, 120]` s, then `failed`; `resume_unfinished` restarts
   pending/failed sweeps at boot.
   `device_attest_keys` is not touched (no account link).
+- **The market is told** (`schedule_market_signal`, owner decision
+  2026-12-24), when `MARKET_DELETION_TOKEN` is set: `DELETE
+  <MARKET_ISSUER>/subscriptions/<id>` (`market/deletion.rs`) so the market
+  removes its Game Pass record for the account. First try
+  `MARKET_DELETION_SIGNAL_DELAY_SECONDS` (20 min) after the deletion, so no
+  agent token the account held (900 s at most) can create the record again;
+  then a minute doubling to an hour; only `204` ends it. After
+  `MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS` (7 days) it stops with an error.
+  The outcome is the tombstone's `market_signal` (`sent`|`abandoned`) and
+  `market_signal_at`: no other store keeps the deleted account's id.
+  Scheduled with the sweep (and by a retried `DELETE /account`), one per
+  account per process (`SIGNALLING`); at startup `resume_market_signals`
+  schedules every tombstone without the mark that is under 7 days old, and
+  gives older ones (deleted before the signal existed) one call each, in
+  turn: a failure every call would meet (down, `401`) leaves the rest for
+  the next start, a `404` (that account's alone) is skipped and left too. Deletion
+  never waits for the market, and the sweep's state ignores it.
 - `GET /account/deletions/:id`: no token; the id is `<user_id>.<128-bit hex>`,
   compared constant-time. `pending | failed | completed`. Contract:
   [docs/account-deletion.md](docs/account-deletion.md).

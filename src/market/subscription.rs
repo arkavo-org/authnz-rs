@@ -60,18 +60,31 @@ impl LookupToken {
     /// but not at least 32 printable ASCII characters with no space. The
     /// error never carries the value.
     pub(crate) fn parse(raw: Option<&str>) -> Result<Option<Self>, &'static str> {
-        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        const UNUSABLE: &str =
-            "MARKET_LOOKUP_TOKEN must be at least 32 printable ASCII characters with no spaces";
-        if raw.len() < TOKEN_MIN_LEN || !raw.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(UNUSABLE);
-        }
-        let mut header = HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|_| UNUSABLE)?;
-        header.set_sensitive(true);
-        Ok(Some(Self(header)))
+        Ok(bearer_secret(
+            raw,
+            "MARKET_LOOKUP_TOKEN must be at least 32 printable ASCII characters with no spaces",
+        )?
+        .map(Self))
     }
+}
+
+/// `Authorization: Bearer <raw>` for a secret the market shares with
+/// identity, marked sensitive. `Ok(None)`: unset or empty. `Err(unusable)`:
+/// set but not at least 32 printable ASCII characters with no space. The
+/// error never carries the value.
+pub(super) fn bearer_secret(
+    raw: Option<&str>,
+    unusable: &'static str,
+) -> Result<Option<HeaderValue>, &'static str> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() < TOKEN_MIN_LEN || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(unusable);
+    }
+    let mut header = HeaderValue::from_str(&format!("Bearer {raw}")).map_err(|_| unusable)?;
+    header.set_sensitive(true);
+    Ok(Some(header))
 }
 
 /// What the market says about one account's subscription.

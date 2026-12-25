@@ -61,6 +61,34 @@ impl DeletionState {
     }
 }
 
+/// Whether the market has been told of a deletion (`market_signal` on the
+/// tombstone; absent while it is still to be told).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketSignal {
+    /// The market answered `204`.
+    Sent,
+    /// Identity stopped trying, `MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS`
+    /// after the deletion, and logged an error. A `404` never ends it early.
+    Abandoned,
+}
+
+impl MarketSignal {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Abandoned => "abandoned",
+        }
+    }
+
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "sent" => Some(Self::Sent),
+            "abandoned" => Some(Self::Abandoned),
+            _ => None,
+        }
+    }
+}
+
 /// A tombstone, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountDeletion {
@@ -73,6 +101,9 @@ pub struct AccountDeletion {
     /// The handle to retire (`<label>.arkavo.social`). Held only until
     /// the sweep completes, since it names the deleted username.
     pub handle: Option<String>,
+    /// Whether the market has been told; `None` while it is still to be.
+    /// An unreadable value reads as `None`: telling it again is harmless.
+    pub market_signal: Option<MarketSignal>,
 }
 
 /// What [`DynamoDBStore::clear_identity_links_of`] did.
@@ -116,8 +147,12 @@ fn parse_tombstone(item: &HashMap<String, AttributeValue>) -> Option<AccountDele
         completed_at: num("deletion_completed_at"),
         attempts: num("deletion_attempts").unwrap_or(0).max(0) as u32,
         handle: text("deletion_handle"),
+        market_signal: text(MARKET_SIGNAL).and_then(|v| MarketSignal::parse(&v)),
     })
 }
+
+/// The tombstone attribute recording [`MarketSignal`].
+const MARKET_SIGNAL: &str = "market_signal";
 
 /// Is this credentials item a tombstone?
 pub(crate) fn is_tombstone(item: &HashMap<String, AttributeValue>) -> bool {
@@ -175,6 +210,7 @@ impl DynamoDBStore {
                 completed_at: None,
                 attempts: 0,
                 handle: handle.map(str::to_string),
+                market_signal: None,
             })),
             Err(e) => match classify(e, &self.credentials_table) {
                 DynamoDBError::ConditionalConflict => {
@@ -246,6 +282,62 @@ impl DynamoDBStore {
             }
         }
         Ok(out)
+    }
+
+    /// Every deletion the market has not been told of yet, for resuming at
+    /// startup. A paginated scan of `credentials`, as
+    /// [`Self::list_unfinished_deletions`].
+    pub async fn list_unsignalled_deletions(&self) -> Result<Vec<AccountDeletion>, DynamoDBError> {
+        let mut out = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self
+                .client
+                .scan()
+                .table_name(&self.credentials_table)
+                .filter_expression("attribute_exists(#d) AND attribute_not_exists(#m)")
+                .expression_attribute_names("#d", DELETED_AT)
+                .expression_attribute_names("#m", MARKET_SIGNAL)
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|e| classify(e, &self.credentials_table))?;
+            out.extend(page.items().iter().filter_map(parse_tombstone));
+            match page.last_evaluated_key {
+                Some(k) => start = Some(k),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record that the market was told of the deletion (or that identity
+    /// gave up), with the time. The first record stays: a second one, from
+    /// another instance, is a success that changes nothing.
+    pub async fn record_market_signal(
+        &self,
+        user_id: &Uuid,
+        signal: MarketSignal,
+        now: i64,
+    ) -> Result<(), DynamoDBError> {
+        let result = self
+            .client
+            .update_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .condition_expression("attribute_exists(#d) AND attribute_not_exists(#m)")
+            .update_expression("SET #m = :signal, market_signal_at = :now")
+            .expression_attribute_names("#d", DELETED_AT)
+            .expression_attribute_names("#m", MARKET_SIGNAL)
+            .expression_attribute_values(":signal", s(signal.as_str()))
+            .expression_attribute_values(":now", n(now))
+            .send()
+            .await
+            .map_err(|e| classify(e, &self.credentials_table));
+        match result {
+            Ok(_) | Err(DynamoDBError::ConditionalConflict) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Record a sweep that finished: the deletion is complete and the

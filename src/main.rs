@@ -1009,6 +1009,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         patreon_state.clone(),
         apple_tokens.clone(),
     ));
+    // Deletions the market has not been told of yet (its Game Pass record).
+    tokio::spawn(account::resume_market_signals(
+        app_state.db_store.clone(),
+        app_state.market.clone(),
+        account::MARKET_SIGNAL_TIMING,
+    ));
 
     let session_store = ephemeral::BoundedSessionStore::default();
     let sweep_store = session_store.clone();

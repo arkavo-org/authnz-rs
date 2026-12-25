@@ -24,7 +24,7 @@ mod patreon_campaigns;
 mod patreon_links;
 mod publishing;
 mod session;
-pub use account::{AccountDeletion, DeletionState, Tombstoned};
+pub use account::{AccountDeletion, DeletionState, MarketSignal, Tombstoned};
 pub use activity::ActivitySecret;
 #[cfg(test)]
 pub(crate) use agent_state::tests as agent_state_test_support;

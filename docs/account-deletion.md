@@ -107,8 +107,14 @@ credential (128 random bits), so keep it private.
   removed without a revocation. The app should tell the person they can
   remove it in their Apple Account settings.
 
+**After 20 minutes**, where the operator runs a market (`MARKET_ISSUER`
+with `MARKET_DELETION_TOKEN`): the market is told the account is deleted and
+removes what it holds for it, such as an open Game Pass request and its
+payment link. Identity tries until the market confirms, for up to 7 days.
+The status endpoint does not wait for it.
+
 **Kept:** a tombstone holding the random account id, the deletion id, its
-status and timestamps. It holds no personal data; it is what makes the
+status and timestamps, and whether the market was told. It holds no personal data; it is what makes the
 account's old tokens fail and what the status endpoint reads. App Attest
 registration counters (keyed by device key, not by account) are kept for abuse
 prevention.
