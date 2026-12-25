@@ -33,7 +33,10 @@
 //!   a key only the canary's tokens carry would tie the pseudonym to the
 //!   canary list.
 //! - A key read late is published at once and signs only after
-//!   [`LATE_KEY_HOLD_SECONDS`], for the same reason as the runbook below. A
+//!   [`LATE_KEY_HOLD_SECONDS`], for the same reason as the runbook below.
+//!   Do not restart identity in those 11 minutes: the new process reads the
+//!   key at startup and signs at once, and a verifier that cached a key list
+//!   without it refuses those tokens for up to 10 minutes. A
 //!   key read but not publishable (a `kid` or key already in the set; it
 //!   cannot happen with today's key types) ends the retry with an error: the
 //!   canary then stays off until a restart.
@@ -58,6 +61,11 @@ pub const ENV_TOKEN_SIGNER: &str = "TOKEN_SIGNER";
 pub const ENV_KMS_KEY_ARN: &str = "TOKEN_SIGNER_KMS_KEY_ARN";
 pub const ENV_CANARY_ACCOUNTS: &str = "MLDSA_CANARY_ACCOUNTS";
 pub const ENV_CANARY_CLIENT_IDS: &str = "MLDSA_CANARY_CLIENT_IDS";
+
+/// The log target of every canary line: this module's signatures, and the
+/// startup choice, self-test and background retry in `main.rs`. Production
+/// shows them with `authnz_rs::token_signer=info` in `RUST_LOG`.
+pub const LOG_TARGET: &str = "authnz_rs::token_signer";
 
 /// How long a verifier may keep a `cose-keys` it fetched: identity's
 /// `max-age`, and the platform's refresh period.
@@ -425,6 +433,11 @@ impl TokenSigners {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canary_lines_log_under_this_module() {
+        assert_eq!(format!("{LOG_TARGET}::tests"), module_path!());
+    }
     use crate::kms_signer::LocalMu;
     use std::collections::HashMap;
 

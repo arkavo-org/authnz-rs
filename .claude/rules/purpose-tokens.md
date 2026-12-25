@@ -48,7 +48,13 @@ paths:
   installs in the signer only `LATE_KEY_HOLD_SECONDS` (660) later, once
   every verifier's `cose-keys` cache (600 s) can hold it. A key read but
   not publishable (its `kid` or key already in the set) ends the retry with
-  an error line: the canary stays off until a restart. A KMS failure logs
+  an error line: the canary stays off until a restart. Do not restart
+  identity in the 11 minutes after a late read: the new process reads the
+  key at startup and signs at once, and a verifier that cached a key list
+  without it refuses those tokens for up to 10 minutes.
+  Every canary line (startup choice, self-test, retry, each signature) logs
+  under `token_signer::LOG_TARGET` (`authnz_rs::token_signer`); production
+  shows them only with `authnz_rs::token_signer=info` in `RUST_LOG`. A KMS failure logs
   only the call, a short class and the AWS error code
   (`kms_signer::kms_failure`); the error's own text names the role, account
   and key ARN, so it is logged at debug only. No mint reaches the PEM token

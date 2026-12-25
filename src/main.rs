@@ -1866,8 +1866,12 @@ fn canary_key_backoff(n: u32) -> std::time::Duration {
 /// Log the KMS key's self-test signature.
 async fn self_test_canary_key(key: &dyn authnz_rs::token_signer::CanaryKey) {
     match key.self_test().await {
-        Ok(took) => log::info!("ML-DSA-87 KMS self-test passed in {} ms", took.as_millis()),
-        Err(e) => log::error!("ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail"),
+        Ok(took) => {
+            log::info!(target: authnz_rs::token_signer::LOG_TARGET, "ML-DSA-87 KMS self-test passed in {} ms", took.as_millis())
+        }
+        Err(e) => {
+            log::error!(target: authnz_rs::token_signer::LOG_TARGET, "ML-DSA-87 KMS self-test failed ({e}): the canary's mints will fail")
+        }
     }
 }
 
@@ -1898,7 +1902,7 @@ async fn retry_canary_key<C, F>(
         let key = match connect(arn.clone()).await {
             Ok(key) => key,
             Err(e) => {
-                log::warn!(
+                log::warn!(target: authnz_rs::token_signer::LOG_TARGET,
                     "ML-DSA-87 KMS key still unavailable on retry {attempt} ({e}); next in {} s",
                     backoff(attempt).as_secs()
                 );
@@ -1908,13 +1912,13 @@ async fn retry_canary_key<C, F>(
         let published = keys::VerifyKey::ml_dsa_87(key.public_key().to_vec())
             .and_then(|vk| late.publish(vk, key.kid().to_vec()));
         if let Err(e) = published {
-            log::error!(
+            log::error!(target: authnz_rs::token_signer::LOG_TARGET,
                 "ML-DSA-87 KMS key read on retry {attempt} but not published ({e}); \
                  retries stop and the canary stays off until a restart"
             );
             return;
         }
-        log::info!(
+        log::info!(target: authnz_rs::token_signer::LOG_TARGET,
             "ML-DSA-87 KMS key kid={} read on retry {attempt}, published verify-only; \
              the canary signs in {} s, once verifiers have it",
             b64.encode(key.kid()),
@@ -1923,7 +1927,7 @@ async fn retry_canary_key<C, F>(
         self_test_canary_key(key.as_ref()).await;
         tokio::time::sleep(hold).await;
         signers.install_canary_key(key);
-        log::info!("ML-DSA-87 canary signs again");
+        log::info!(target: authnz_rs::token_signer::LOG_TARGET, "ML-DSA-87 canary signs again");
         return;
     }
 }
@@ -1959,7 +1963,7 @@ where
         );
     }
     let Some(arn) = &config.kms_key_arn else {
-        log::info!("Token signer: pem, no ML-DSA-87 key");
+        log::info!(target: authnz_rs::token_signer::LOG_TARGET, "Token signer: pem, no ML-DSA-87 key");
         return Ok(Arc::new(TokenSigners::es256(es256.clone(), kid.to_vec())));
     };
     let mut late = None;
@@ -1969,7 +1973,7 @@ where
             cwt_keys
                 .add_verify_only_key(key, signer.kid().to_vec())
                 .map_err(|e| format!("{}: {e}", authnz_rs::token_signer::ENV_KMS_KEY_ARN))?;
-            log::info!(
+            log::info!(target: authnz_rs::token_signer::LOG_TARGET,
                 "Token signer: pem; ML-DSA-87 KMS key kid={} published verify-only",
                 b64.encode(signer.kid())
             );
@@ -1977,7 +1981,7 @@ where
             Some(signer)
         }
         Err(e) => {
-            log::error!(
+            log::error!(target: authnz_rs::token_signer::LOG_TARGET,
                 "ML-DSA-87 KMS key unavailable ({e}): not published, retrying in {} s{}",
                 backoff(0).as_secs(),
                 if config.has_canary() {
@@ -1991,7 +1995,7 @@ where
         }
     };
     if config.has_canary() {
-        log::info!(
+        log::info!(target: authnz_rs::token_signer::LOG_TARGET,
             "ML-DSA-87 canary: {} accounts, {} clients{}",
             config.canary_accounts.len(),
             config.canary_clients.len(),
