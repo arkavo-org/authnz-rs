@@ -385,6 +385,13 @@ impl Ceremony {
         Some(c)
     }
 
+    /// The same session and store, served from `state` from now on: a
+    /// test that needs a setting naming the new account sets it here.
+    pub(super) fn with_state(&mut self, state: crate::AppState) {
+        self.app = ceremony_router_with(state.clone(), self.sessions.clone());
+        self.state = state;
+    }
+
     pub(super) async fn send(
         &self,
         request: axum::http::request::Builder,

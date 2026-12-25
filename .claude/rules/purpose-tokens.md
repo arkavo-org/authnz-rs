@@ -34,6 +34,37 @@ paths:
 - **Every mint takes `&impl signer::CoseSigner`** (`signer.rs`), which names
   the header's `alg` and signs the `Sig_structure`: today's `p256`
   `SigningKey` (ES256) or `MlDsa87Key` (ML-DSA-87, COSE -50, AKP, RFC 9964;
-  pure, empty context). Production signs ES256 only; `MlDsa87Key` serves
-  `examples/mldsa87_vectors.rs` until the KMS signer (#208). A new mint takes
-  the trait too, never `SigningKey`.
+  pure, empty context), or its async form `AsyncCoseSigner` (`mint_with`),
+  which the KMS key (`kms_signer.rs`, #208) implements. A new mint takes a
+  signer trait, never `SigningKey`.
+- **A handler signs through `AppState::token_signers`** (`token_signer.rs`),
+  never `cwt_signing_key` directly: `mint_cwt`, `mint_purpose` (with the
+  account the token is for) or `mint_attestation`. It picks the KMS key for
+  the `MLDSA_CANARY_*` accounts and clients and the PEM key for everyone
+  else. A KMS failure fails only that mint, never falls back to ES256; nor
+  does a key that could not be read at startup, which `main.rs`
+  (`retry_canary_key`) reads again in the background (5 s, doubling to
+  300 s), publishes in the key set at once (`KeySet::expect_late_key`), and
+  installs in the signer only `LATE_KEY_HOLD_SECONDS` (660) later, once
+  every verifier's `cose-keys` cache (600 s) can hold it. A key read but
+  not publishable (its `kid` or key already in the set) ends the retry with
+  an error line: the canary stays off until a restart. A KMS failure logs
+  only the call, a short class and the AWS error code
+  (`kms_signer::kms_failure`); the error's own text names the role, account
+  and key ARN, so it is logged at debug only. No mint reaches the PEM token
+  key: `AppState::cwt_signing_key` exists only in tests.
+  `AppState::signing_key` stays, but it is the registration attestation
+  envelope's key (`SIGN_KEY_PATH`), never a token's.
+- **While that key is unread, an ML-DSA-87 token under a `kid` the set
+  does not hold may be its**: `verify_sign1` answers
+  `CwtError::SignerUnavailable`, not `UnknownKey`, and the edge
+  (`edge::late_key_tokens`) answers 503 for one in `X-Auth-Token` or
+  `Authorization: Bearer` before any route can answer 401. A token checked
+  from a body (the owner-KAS route's attestation) maps it to 503 itself.
+- **A pseudonymous profile is never canary-signed** (`Profile::pseudonymous`,
+  the activity token): a canary key's signature would tell which account a
+  pseudonym belongs to. Set it on any profile whose `sub` is not the account.
+- **A canary mint that cannot be signed is `CwtError::SignerUnavailable`**,
+  answered 503 with `Retry-After` (`edge::signer_unavailable`) on every
+  route, never 401 or 500: a client signs in again on a 401. Keep a new
+  route's error type mapping it the same way.

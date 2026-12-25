@@ -12,8 +12,10 @@
 //!
 //! Writes `mldsa87-vectors.json` and prints its SHA-256:
 //! - an ML-DSA-87 key (COSE `alg` -50, AKP, RFC 9964) and a withdrawn ES256
-//!   key, with the key sets in their Phase 1 form (ES256 first, then AKP) and
-//!   Phase 2 form (AKP only), as `cose-keys` CBOR and as `jwks.json`;
+//!   key, with the key sets in their Phase 1 form and Phase 2 form (AKP
+//!   only), as `cose-keys` CBOR and as `jwks.json`. In Phase 1 `cose-keys`
+//!   lists ES256 first, then AKP, and `jwks.json` lists ES256 alone, as
+//!   identity publishes them (`KeySet::jwks_keys`);
 //! - one token of every kind identity signs, built by identity's own
 //!   encoders and signed with the ML-DSA-87 key;
 //! - tokens a verifier must refuse, each with the reason.
@@ -37,7 +39,7 @@ use authnz_rs::cwt::{
     self, ArkavoClaims, ArkavoNpe, ArkavoUserClaims, Audience, CWT_TAG_PREFIX, Cnf,
 };
 use authnz_rs::game_token::{self, GameToken};
-use authnz_rs::keys::thumbprint_kid;
+use authnz_rs::keys::{KeySet, VerifyKey, thumbprint_kid};
 use authnz_rs::owner_kas_token::{self, OwnerKasToken};
 use authnz_rs::signer::{CoseSigner, ML_DSA_87_JOSE, MlDsa87Key, akp_cose_key, mldsa87_verifies};
 use base64::Engine;
@@ -136,6 +138,25 @@ fn reference_verify(token: &[u8], set: &Set) -> Result<(), String> {
     } else {
         Err("bad signature".into())
     }
+}
+
+/// Identity's own checks on the same token: an `alg` a key can have, an
+/// empty unprotected header, then [`KeySet::verify_sign1`] (the key the
+/// `kid` names, its algorithm, the signature). The vectors must get the same
+/// answer from it as from [`reference_verify`].
+fn identity_verify(token: &[u8], set: &KeySet) -> Result<(), String> {
+    let sign1 = match token.strip_prefix(&CWT_TAG_PREFIX[..]) {
+        Some(inner) => CoseSign1::from_slice(inner),
+        None => CoseSign1::from_tagged_slice(token),
+    }
+    .map_err(|e| format!("not a COSE_Sign1: {e:?}"))?;
+    if !authnz_rs::keys::is_supported_alg(&sign1.protected.header.alg) {
+        return Err("unsupported alg".into());
+    }
+    if !sign1.unprotected.is_empty() {
+        return Err("unprotected header not empty".into());
+    }
+    set.verify_sign1(&sign1).map_err(|e| format!("{e:?}"))
 }
 
 /// A JWS (the id_token) under the same rules.
@@ -390,14 +411,31 @@ fn main() {
         kid.clone(),
         SetKey::MlDsa87(mldsa.public_key().to_vec()),
     )]);
+    // The same two sets as identity holds them.
+    let ml_key = VerifyKey::ml_dsa_87(mldsa.public_key().to_vec()).expect("ml-dsa key");
+    let mut identity_phase1 = KeySet::new(*es256.verifying_key(), es_kid.clone());
+    identity_phase1
+        .add_verify_only_key(ml_key.clone(), kid.clone())
+        .expect("phase 1 set");
+    let identity_phase2 = KeySet::with_current(ml_key, kid.clone());
+    // `jwks.json` lists what identity's own set says it lists, so the two
+    // can't disagree.
+    let jwks_of = |set: &KeySet| {
+        set.jwks_keys()
+            .map(|(_, key)| match key.es256() {
+                Some(_) => es_jwk.clone(),
+                None => mldsa.jwk(),
+            })
+            .collect::<Vec<_>>()
+    };
     let key_sets = json!({
         "phase1": {
             "cose_keys": b64(&cose_key_set(vec![es_cose, akp_cose.clone()])),
-            "jwks": { "keys": [es_jwk, mldsa.jwk()] },
+            "jwks": { "keys": jwks_of(&identity_phase1) },
         },
         "phase2": {
             "cose_keys": b64(&cose_key_set(vec![akp_cose])),
-            "jwks": { "keys": [mldsa.jwk()] },
+            "jwks": { "keys": jwks_of(&identity_phase2) },
         },
     });
 
@@ -424,12 +462,22 @@ fn main() {
     let mut vectors: Vec<Value> = Vec::new();
     let mut add =
         |name: &str, kind: &str, bytes: &[u8], set: &str, expect: &str, reason: Option<&str>| {
-            let set_ref = if set == "phase1" { &phase1 } else { &phase2 };
+            let (set_ref, identity_set) = if set == "phase1" {
+                (&phase1, &identity_phase1)
+            } else {
+                (&phase2, &identity_phase2)
+            };
             let result = reference_verify(bytes, set_ref);
             match (expect, &result) {
                 ("accept", Ok(())) | ("refuse", Err(_)) => {}
                 _ => panic!("vector {name}: expected {expect}, reference verifier said {result:?}"),
             }
+            let identity = identity_verify(bytes, identity_set);
+            assert_eq!(
+                identity.is_ok(),
+                result.is_ok(),
+                "vector {name}: identity's verifier said {identity:?}"
+            );
             let token = cwt::encode_for_header(bytes);
             vectors.push(json!({
                 "name": name,

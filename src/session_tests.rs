@@ -466,6 +466,37 @@ async fn a_session_renews_rotates_and_ends_on_reuse() {
 }
 
 #[tokio::test]
+async fn a_canary_s_renewal_is_ml_dsa_87_and_a_failed_signature_keeps_the_credential() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let base = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let (down, _) = with_canary(base.clone(), &[r.user_id], &[], Canary::Down);
+    let (up, kid) = with_canary(base, &[r.user_id], &[], Canary::Up);
+    let h_down = harness_with(down);
+    let h = harness_with(up);
+    let device = Device::new();
+    let sign_in = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 10);
+    let (st, opened) = h.open(&sign_in, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let first = opened["credential"].as_str().unwrap().to_string();
+
+    // The signer down: 503, and the credential is not spent.
+    let (st, body) = h_down.refresh(&device, &id, &first).await;
+    assert_eq!(
+        (st, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signing_unavailable"))
+    );
+    let (st, renewed) = h.refresh(&device, &id, &first).await;
+    assert_eq!(st, StatusCode::OK, "{renewed}");
+    let token = renewed["token"].as_str().unwrap();
+    assert_eq!(alg_and_kid(token), (ML_DSA_87, kid));
+    crate::agent::verify_passkey_auth_token(&h.state, &token_headers(token)).unwrap();
+}
+
+#[tokio::test]
 async fn a_fresh_registration_opens_a_session_without_a_second_prompt() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;

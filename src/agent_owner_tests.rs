@@ -202,13 +202,15 @@ async fn an_authorize_with_the_keys_agreement_is_in_force_at_once() {
         // The CLI's own shape: an `agents:delegate` Bearer token, whose `sub`
         // is `arkavo:<uuid>`; the message names the bare UUID.
         let b = fresh_agent();
-        let bearer = p.delegate_token(
-            owner,
-            DELEGATE_CLIENT,
-            "openid agents:delegate",
-            "webauthn",
-            Some(Utc::now().timestamp()),
-        );
+        let bearer = p
+            .delegate_token(
+                owner,
+                DELEGATE_CLIENT,
+                "openid agents:delegate",
+                "webauthn",
+                Some(Utc::now().timestamp()),
+            )
+            .await;
         let (st, answer) = p
             .authorize(
                 ("Authorization", &format!("Bearer {bearer}")),

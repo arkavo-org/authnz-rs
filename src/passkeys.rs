@@ -44,6 +44,9 @@ pub enum PasskeyError {
     UnsupportedKeyType,
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for PasskeyError {
@@ -55,13 +58,17 @@ impl IntoResponse for PasskeyError {
             Self::CredentialConflict => (StatusCode::CONFLICT, "credential_conflict"),
             Self::UnsupportedKeyType => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_key_type"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
-        (
+        let response = (
             status,
             [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "error": code, "error_description": self.to_string() })),
-        )
-            .into_response()
+        );
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -176,12 +183,17 @@ pub async fn issue_credential_attestation(
     if attestation.handle.is_none() {
         warn!("passkey_attestation without a handle: user_id={user_id}");
     }
-    let bytes =
-        credential_attestation::mint(&attestation, &app_state.cwt_signing_key, &app_state.cwt_kid)
-            .map_err(|e| {
-                error!("Signing a passkey credential attestation failed: {e}");
-                PasskeyError::Internal
-            })?;
+    let bytes = app_state
+        .token_signers
+        .mint_attestation(&attestation, &user_id)
+        .await
+        .map_err(|e| {
+            error!("Signing a passkey credential attestation failed: {e}");
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => PasskeyError::SignerUnavailable,
+                _ => PasskeyError::Internal,
+            }
+        })?;
     info!("audit passkey_attestation outcome=issued user_id={user_id}");
     Ok((
         [(header::CACHE_CONTROL, "no-store")],

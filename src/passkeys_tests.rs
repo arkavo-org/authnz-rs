@@ -21,7 +21,12 @@ struct Harness {
 }
 
 fn harness(r: &Registered) -> Harness {
-    let state = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    harness_with(crate::test_helpers::build_test_app_state_with_store(
+        r.ceremony.store.clone(),
+    ))
+}
+
+fn harness_with(state: AppState) -> Harness {
     let app = Router::new()
         .route(
             "/passkeys/credential-attestation",
@@ -139,6 +144,37 @@ async fn an_account_gets_an_attestation_of_its_own_passkey() {
     // On demand, as often as asked.
     let (st, _) = h.attest(&h.auth_token(&r), &id).await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_canary_s_attestation_is_ml_dsa_87_and_a_failed_signature_is_503() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let base = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let (up, kid) = with_canary(base.clone(), &[r.user_id], &[], Canary::Up);
+    let h = harness_with(up);
+    let (st, body) = h.attest(&h.auth_token(&r), &cred_b64(&r)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let attestation = body["attestation"].as_str().unwrap();
+    assert_eq!(alg_and_kid(attestation), (ML_DSA_87, kid));
+    let bytes = URL_SAFE_NO_PAD.decode(attestation).unwrap();
+    let a = credential_attestation::verify(&bytes, &h.state.cwt_keys).unwrap();
+    assert_eq!(a.sub, r.user_id.to_string());
+
+    let (down, _) = with_canary(
+        crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone()),
+        &[r.user_id],
+        &[],
+        Canary::Down,
+    );
+    let h = harness_with(down);
+    let (st, body) = h.attest(&h.auth_token(&r), &cred_b64(&r)).await;
+    assert_eq!(
+        (st, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signing_unavailable"))
+    );
 }
 
 #[tokio::test]

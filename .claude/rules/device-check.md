@@ -78,7 +78,9 @@ The device binding can be used as the NPE (non-person entity) device/app proof k
     attest a new one. Answered for a key with no binding or another account's
     binding. Changed (to JSON, say), those builds keep a dead key and never
     recover until reinstalled. Change it only with the Creator team. A 409
-    `counter_stale` there is a plain failure to them (no rebind).
+    `counter_stale` there is a plain failure to them (no rebind), and so is
+    the 503 `signing_unavailable` with `Retry-After` that a canary account
+    gets when its ML-DSA-87 key cannot sign (#208).
   - Creator's `POST /device-check/attest` always attests a fresh key and
     treats any non-2xx as non-fatal. **Creator replaces an unusable key once
     per account and counts these answers as a rejected key** (wire

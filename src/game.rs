@@ -517,7 +517,7 @@ pub(crate) async fn token_handler(
         handle: user.handle.to_lowercase(),
         online_play,
     };
-    let text = match mint::sign(&app_state, &game_token::PROFILE, &token.claims()) {
+    let text = match mint::sign(&app_state, &game_token::PROFILE, &token.claims(), &user_id).await {
         Ok(text) => text,
         Err(response) => return response,
     };

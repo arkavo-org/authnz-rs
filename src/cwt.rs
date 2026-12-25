@@ -31,6 +31,19 @@ pub enum CwtError {
     /// The protected-header `kid` is absent or names no key in the set (#107).
     #[error("unknown signing key")]
     UnknownKey,
+    /// The signer could not sign (KMS unreachable or refusing), or returned
+    /// a signature that does not verify: nothing was minted. Or a token may
+    /// be the KMS key's while that key is still unread
+    /// ([`crate::keys::KeySet::expect_late_key`]). Answered 503 with
+    /// `Retry-After`, never 401.
+    #[error("signing key unavailable")]
+    SignerUnavailable,
+}
+
+impl From<crate::signer::SignError> for CwtError {
+    fn from(_: crate::signer::SignError) -> Self {
+        Self::SignerUnavailable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,7 +529,7 @@ impl ArkavoClaims {
 use base64::Engine;
 use ciborium::value::{Integer, Value};
 use coset::{AsCborValue, CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use p256::ecdsa::VerifyingKey;
 
 /// Convert a P-256 VerifyingKey into a COSE_Key (RFC 9052 §7).
 pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset::CoseKey {
@@ -640,19 +653,39 @@ pub fn mint(
     key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
-    let payload = claims_to_cbor(claims)?;
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
 
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    claims: &ArkavoClaims,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The COSE_Sign1 of `claims`, its signature still empty.
+fn unsigned(
+    claims: &ArkavoClaims,
+    alg: coset::iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
+    let payload = claims_to_cbor(claims)?;
     let protected = HeaderBuilder::new()
-        .algorithm(key.algorithm())
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .build();
-
-    let sign1 = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected)
         .payload(payload)
-        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
-        .build();
+        .build())
+}
 
+/// The signed message, in the CWT tag.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
     let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
     // Wrap in CBOR tag #6.61 (CWT) per RFC 8392 §6 so strict CWT verifiers
     // (HSM-backed validators, opentdf tdf-rs) can disambiguate the message
@@ -1464,10 +1497,10 @@ pub fn verify(
     let inner = strip_cwt_tag(bytes)?;
     let sign1 = coset::CoseSign1::from_slice(inner).map_err(|_| CwtError::Malformed)?;
 
-    // Strictness: alg MUST be ES256 in the PROTECTED header.
-    match sign1.protected.header.alg {
-        Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
+    // Strictness: alg MUST be ES256 or ML-DSA-87, in the PROTECTED header,
+    // and the one of the key the kid names (checked below).
+    if !crate::keys::is_supported_alg(&sign1.protected.header.alg) {
+        return Err(CwtError::UnsupportedAlg);
     }
     // No CWT minted here carries a content type, critical headers, or
     // unprotected header parameters (#104).
@@ -1479,18 +1512,8 @@ pub fn verify(
     }
 
     // The kid picks the key; one outside the set is refused before any
-    // signature check (#107).
-    let key = keys
-        .get(&sign1.protected.header.key_id)
-        .ok_or(CwtError::UnknownKey)?;
-
-    // Verify signature.
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
+    // signature check (#107), and the header's alg must be that key's.
+    keys.verify_sign1(&sign1)?;
 
     // Decode payload (borrowed from sign1, no clone).
     let payload = sign1.payload.as_ref().ok_or(CwtError::Malformed)?;

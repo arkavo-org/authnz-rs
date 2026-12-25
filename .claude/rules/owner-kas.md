@@ -46,7 +46,8 @@ paths:
   Contract: [docs/owner-kas-routes.md](docs/owner-kas-routes.md); format and
   assertion check in the lib module `owner_kas_route.rs`.
 - `PUT /owner-kas/routes/:route_id` (owner, passkey auth CWT, live account),
-  body ≤ 8 KiB `{record, assertion{credentialId, authenticatorData,
+  body ≤ 16 KiB (8 KiB before 0.64.3; an ML-DSA-87 `credential` is up
+  to 8,192 bytes) `{record, assertion{credentialId, authenticatorData,
   clientDataJSON, signature}, credential}`, all unpadded base64url, unknown
   members refused. `record` is deterministic CBOR with exactly `v` (1),
   `route_id` (= the path), `owner_sub` (= the session's bare UUID),

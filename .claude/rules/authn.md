@@ -124,7 +124,7 @@ paths:
     ML-DSA-87, FIPS 204) are asserted against the request body limit
     (`edge.rs`) and a large registration token (75 memberships of one tier
     each, a 25-tier ladder and the whole key in `cnf`: about 34 KiB of the
-    64 KiB header list, `a_patron_token_is_capped_at_75_active_memberships`).
+    128 KiB header list, `a_patron_token_is_capped_at_75_active_memberships`).
     Not a bound: the tiers within one membership are not capped. No such
     algorithm is accepted; the budgets only keep a limit from being set
     below one.
@@ -195,5 +195,6 @@ paths:
   - 403 `Passkey belongs to another account`: name-free only, the X-Auth-Token mismatch above; also decided before the signature check
   - 500 `Corrupt Session`: the session holds no open ceremony (no start, a lost cookie, or a finished ceremony such as a replayed POST)
   - 500 `User Not Found`: account-scoped only; the account was deleted between start and finish. ArkavoKit maps this text to `.alreadyDeleted`, so it must not change
+  - 503 `{"error":"signing_unavailable","message":…}` with `Retry-After` 5: the token could not be signed (an ML-DSA-87 canary account whose KMS key is down or unread, #208). The ceremony is spent: start a new one after `Retry-After`. Either start answers the same, before any ceremony, for an `X-Auth-Token` the unread key may have signed (`edge::late_key_tokens`). Registration's finish keeps its 500 `registered` for any mint failure
   - A DynamoDB error answers 500 `Database operation failed: …` and leaves the ceremony open (the record is read before `auth_state` is removed), so the client can retry the POST
 - The name-free start uses webauthn-rs's `allow_backup_eligible_upgrade = false`; the scoped start uses `true`. Neither finish saves the `AuthenticationResult` credential update (counter, backup state). So a passkey stored as not backup-eligible that now reports backup eligibility fails every name-free finish with 400 while the scoped one accepts it, and clone detection compares against the counter stored at registration

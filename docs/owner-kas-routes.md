@@ -41,7 +41,9 @@ account. Every refusal is JSON `{"error": <code>}` with
 
 Creates the route, or replaces its bundle with one of a higher `seq`.
 
-**Body.** At most 8 KiB. Every value is unpadded base64url, and unknown
+**Body.** At most 16 KiB (8 KiB before identity 0.64.3: a credential
+attestation signed with ML-DSA-87 is about 5 KB, and identity mints one
+of up to 8,192 bytes). Every value is unpadded base64url, and unknown
 members are refused:
 
 ```

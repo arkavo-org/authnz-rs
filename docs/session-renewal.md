@@ -72,6 +72,7 @@ token it returned.
 | 400 | `invalid_public_key` | Not a 65-byte uncompressed P-256 point on the curve. |
 | 400 | `invalid_proof` | Not 64 bytes, or not a valid signature by `publicKey` over the open message. |
 | 409 | `session_exists` | This token already opened a session (`sessionId` is derived from its `cti`). |
+| 503 | `signing_unavailable` | Identity could not yet check the token (#208). `Retry-After` is sent: open again with the same token, key and proof after it. |
 
 ## After registration (#183, 0.52.0)
 
@@ -108,7 +109,7 @@ carries on with the registration token.
 | open | `409 session_exists` | The session was opened and its reply lost. Its credential cannot be recovered: sign in with the passkey. |
 | open | `401 passkey_assertion_required` | The 300 s have passed, or the account is gone. Sign in with the passkey. |
 | open | `400` | A client fault (key or proof). Sign in with the passkey. |
-| first renewal | no reply, or `500` | Retry with the same credential. A `500` leaves the session unchanged. If the lost reply had rotated the credential, the retry answers `401` `reused` and ends the session: sign in with the passkey. |
+| first renewal | no reply, `500` or `503` | Retry with the same credential (after `Retry-After`, if sent). A `500` or `503` leaves the session unchanged. If the lost reply had rotated the credential, the retry answers `401` `reused` and ends the session: sign in with the passkey. |
 | first renewal | `401 session_ended` | Sign in with the passkey. |
 
 ## Renew: `POST /session/refresh`
@@ -163,7 +164,10 @@ and the client signs in with the passkey:
 | `account_deleted` | The account was deleted. Ended. |
 
 A malformed body is `400` or `422` (request parsing). A server failure is
-`500` with the session unchanged: retry with the same credential.
+`500` with the session unchanged: retry with the same credential. So is
+`503 {"error": "signing_unavailable"}` with `Retry-After`: the token could
+not be signed. Retry with the same credential once `Retry-After` has
+passed.
 
 **Serialize renewals.** Two renewals with the same credential end the
 session: the second one presents a spent credential. A response lost in

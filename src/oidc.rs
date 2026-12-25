@@ -716,9 +716,15 @@ impl OidcConfig {
         let issuer = env::var("OIDC_ISSUER")
             .unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
 
+        // ML-DSA-87 keys join the JWKS only once one signs (`jwks_keys`);
+        // id_tokens are ES256 until then, and JWKs of other kinds are built
+        // from the key once the KMS signer is in (#208).
         let jwks = keys
-            .iter()
-            .map(|(_, vk)| ec_public_key_to_jwk(&PublicKey::from(vk)))
+            .jwks_keys()
+            .map(|(_, key)| match key.es256() {
+                Some(vk) => ec_public_key_to_jwk(&PublicKey::from(vk)),
+                None => Err("an ML-DSA-87 key cannot be listed in jwks.json yet".to_string()),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let signing_kid = jwks[0].kid.clone();
 
@@ -938,8 +944,8 @@ pub async fn jwks(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl IntoRespo
 pub async fn cose_keys(Extension(app_state): Extension<AppState>) -> impl IntoResponse {
     use coset::AsCborValue;
     let mut key_values = Vec::new();
-    for (kid, vk) in app_state.cwt_keys.iter() {
-        match crate::cwt::cose_key_from_p256_verifying_key(vk, kid).to_cbor_value() {
+    for (kid, key) in app_state.cwt_keys.iter() {
+        match key.cose_key(kid).to_cbor_value() {
             Ok(v) => key_values.push(v),
             Err(e) => {
                 error!("cose_keys: CoseKey -> CBOR conversion failed: {:?}", e);
@@ -1627,8 +1633,18 @@ async fn handle_authorization_code_grant(
             // Deferred from JWT->CWT migration; access token is currently
             // unbound for WebAuthn flow, same security posture as today's JWT.
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("authorization_code grant: the access token could not be signed");
+                // The code goes back, with its own expiry, for a retry.
+                if let Err(e) = code_store.insert(code.to_string(), record.clone()).await {
+                    warn!("authorization_code grant: the code was not restored: {e}");
+                }
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -1817,8 +1833,14 @@ async fn handle_client_credentials_grant(
             &client.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -2115,8 +2137,14 @@ async fn handle_refresh_token_grant(
             &record.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -2965,6 +2993,17 @@ struct OidcErrorBody {
     error_description: String,
 }
 
+/// 503 for an access token the signer could not sign (#208): the grant
+/// itself is good, so never `invalid_grant`, on which a client throws its
+/// session away.
+pub(crate) fn access_token_signer_unavailable() -> Response {
+    crate::edge::signer_unavailable(oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the access token could not be signed; try again shortly",
+    ))
+}
+
 pub(crate) fn oidc_error_response(status: StatusCode, code: &str, description: &str) -> Response {
     (
         status,
@@ -3006,7 +3045,7 @@ impl AccessTokenExtras {
 ///
 /// Returns a base64url-encoded CWT suitable for use as a Bearer token in the
 /// `access_token` field of an OAuth2 token response.
-pub fn mint_access_token(
+pub async fn mint_access_token(
     app_state: &AppState,
     sub: &str,
     audience: &str,
@@ -3043,7 +3082,7 @@ pub fn mint_access_token(
     if let Some(c) = cnf {
         claims = claims.with_cnf(c);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -3059,7 +3098,7 @@ pub(crate) mod tests {
 
     /// #128: a patron's token carries at most 75 active memberships, each
     /// with a 64-byte name and a creator, and the campaign values derived
-    /// from the same 75; it stays well under the 64 KiB HTTP/2 header limit.
+    /// from the same 75; it stays well under the 128 KiB HTTP/2 header limit.
     #[tokio::test]
     async fn a_patron_token_is_capped_at_75_active_memberships() {
         use crate::cwt::{ArkavoPatreon, ArkavoPatreonMembership};
@@ -3130,12 +3169,13 @@ pub(crate) mod tests {
             Some(&claims),
             Some(cnf.clone()),
         )
+        .await
         .unwrap();
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
 
         // The worst creator: the same memberships and a 40-tier campaign with
         // 64-byte titles. The ladder lists 25; all 40 tiers keep their
-        // entitlement values; the token stays under the 64 KiB header limit
+        // entitlement values; the token stays under the 128 KiB header limit
         // with room for the other headers.
         let mut creator = snap_for_size;
         creator.role = "creator".into();
@@ -3166,6 +3206,7 @@ pub(crate) mod tests {
         assert_eq!(owned_tier_values, 80);
         let token =
             crate::authn::mint_auth_token(&app_state, &uid, false, Some(&claims), Some(cnf))
+                .await
                 .unwrap();
         assert!(token.len() < 60 * 1024, "{} bytes", token.len());
 
@@ -3198,8 +3239,9 @@ pub(crate) mod tests {
             Some(true),
             budget_cnf,
         )
+        .await
         .unwrap();
-        // About 34 KiB of the 64 KiB header list. A size for this fixture, not
+        // About 34 KiB of the 128 KiB header list. A size for this fixture, not
         // a bound: it holds one tier per membership, as a patron normally
         // does, and the tiers within one membership are not capped.
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
@@ -3876,6 +3918,10 @@ pub(crate) mod tests {
             signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -4257,6 +4303,158 @@ pub(crate) mod tests {
         assert_eq!(roles_of(&refresh().await), vec!["user"]);
     }
 
+    /// A token the ML-DSA-87 canary key cannot sign (#208) is 503
+    /// `temporarily_unavailable` with `Retry-After` at every grant, and
+    /// spends nothing: the same code and refresh token work once it signs.
+    #[tokio::test]
+    async fn a_signer_failure_at_the_token_endpoint_is_503_and_spends_nothing() {
+        use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let uid = store
+            .create_user(
+                &format!("cn-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkcanarytokenendpoint",
+            )
+            .await
+            .unwrap()
+            .user_id;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "test-client".to_string(),
+            OidcClient {
+                client_id: "test-client".to_string(),
+                client_secret: Some("test-secret".to_string()),
+                redirect_uris: vec!["https://rp.example/cb".to_string()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let (down, _) = with_canary(state.clone(), &[uid], &["test-client"], Canary::Down);
+        let (up, kid) = with_canary(state, &[uid], &["test-client"], Canary::Up);
+        let form = |grant: &str, code: Option<String>, refresh: Option<String>| TokenForm {
+            grant_type: grant.to_string(),
+            code,
+            redirect_uri: Some("https://rp.example/cb".to_string()),
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: refresh,
+            scope: None,
+            resource: None,
+        };
+        let unavailable = |resp: Response, what: &str| {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            assert_eq!(
+                resp.headers()[http::header::RETRY_AFTER],
+                crate::edge::SIGNER_RETRY_AFTER_SECONDS.to_string(),
+                "{what}"
+            );
+            resp
+        };
+        let granted = |resp: Response, what: &'static str| {
+            let kid = kid.clone();
+            async move {
+                assert_eq!(resp.status(), StatusCode::OK, "{what}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    alg_and_kid(json["access_token"].as_str().unwrap()),
+                    (ML_DSA_87, kid),
+                    "{what}"
+                );
+            }
+        };
+        let error_of = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"].clone()
+        };
+
+        // The code exchange: the code goes back, and redeems once it signs.
+        let code_store = AuthorizationCodeStore::new(test_redis());
+        let refresh_store = RefreshTokenStore::new(test_redis());
+        let code = format!("code-{}", Uuid::new_v4().simple());
+        code_store
+            .insert(
+                code.clone(),
+                AuthorizationCodeRecord {
+                    client_id: "test-client".to_string(),
+                    redirect_uri: "https://rp.example/cb".to_string(),
+                    scope: "openid".to_string(),
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    user: AuthenticatedUser::webauthn(uid, vec![]),
+                    expires_at: Utc::now().timestamp() + 300,
+                },
+            )
+            .await
+            .unwrap();
+        let exchange = |state: AppState| {
+            handle_authorization_code_grant(
+                state,
+                oidc.clone(),
+                code_store.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("authorization_code", Some(code.clone()), None),
+            )
+        };
+        let resp = unavailable(exchange(down.clone()).await, "code exchange");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(exchange(up.clone()).await, "code exchange").await;
+
+        // The refresh: the token is kept.
+        let now = Utc::now().timestamp();
+        let token = format!("rt-{}", Uuid::new_v4().simple());
+        let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+            "subject": format!("arkavo:{uid}"),
+            "arkavo_account_id": uid.to_string(),
+            "client_id": "test-client",
+            "scopes": "openid offline_access",
+            "idp": "webauthn",
+            "expires_at": now + 3600,
+            "created_at": now,
+            "session_created_at": now,
+            "auth_time": now,
+        }))
+        .unwrap();
+        refresh_store.insert(&token, record).await.unwrap();
+        let refresh = |state: AppState| {
+            handle_refresh_token_grant(
+                state,
+                oidc.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("refresh_token", None, Some(token.clone())),
+            )
+        };
+        let resp = unavailable(refresh(down.clone()).await, "refresh");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(refresh(up.clone()).await, "refresh").await;
+
+        // A service token for a canary client.
+        let service = |state: AppState| {
+            handle_client_credentials_grant(
+                state,
+                oidc.clone(),
+                HeaderMap::new(),
+                form("client_credentials", None, None),
+            )
+        };
+        let resp = unavailable(service(down).await, "client_credentials");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(service(up).await, "client_credentials").await;
+    }
+
     #[tokio::test]
     async fn test_refresh_token_grant() {
         use p256::pkcs8::EncodePrivateKey;
@@ -4323,6 +4521,10 @@ pub(crate) mod tests {
             signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -5381,6 +5583,7 @@ pub(crate) mod tests {
             Some(extras),
             None,
         )
+        .await
         .expect("mint");
 
         // CWT bytes start as base64url-encoded CBOR-tag-61(COSE_Sign1).
@@ -5407,6 +5610,7 @@ pub(crate) mod tests {
 
         let token =
             crate::oidc::mint_access_token(&app_state, "arkavo:test", "opentdf", None, None)
+                .await
                 .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5428,6 +5632,7 @@ pub(crate) mod tests {
             None,
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5460,6 +5665,7 @@ pub(crate) mod tests {
             Some(crate::oidc::AccessTokenExtras::default().with_idp("apple")),
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -5525,6 +5731,7 @@ pub(crate) mod tests {
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
         let token = crate::authn::mint_auth_token(&app_state, &user_id, false, None, None)
+            .await
             .expect("mint cwt");
 
         let oidc = OidcConfig {
@@ -5600,6 +5807,7 @@ pub(crate) mod tests {
             }),
             None,
         )
+        .await
         .unwrap();
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let sign1 = coset::CoseSign1::from_slice(crate::cwt::strip_cwt_tag(&raw).unwrap()).unwrap();
@@ -5691,6 +5899,7 @@ pub(crate) mod tests {
             let name = format!("rs-{}", &Uuid::new_v4().simple().to_string()[..12]);
             let user = store.create_user(&name, "did:key:z6Mkrs").await.unwrap();
             let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+                .await
                 .unwrap();
             let mut headers = HeaderMap::new();
             headers.insert("X-Auth-Token", auth.parse().unwrap());
@@ -5743,8 +5952,9 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         let mut unlisted = public_client_query();
         unlisted.scope = Some("openid agents:delegate".into());
         unlisted.idp = None;
@@ -5814,6 +6024,7 @@ pub(crate) mod tests {
         let cnf = crate::cwt::cnf_from_ed25519(&[7u8; 32], b"kid");
         let registration =
             crate::authn::mint_registration_token(&app_state, &user.user_id, None, None, cnf)
+                .await
                 .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", registration.parse().unwrap());
@@ -5828,8 +6039,9 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // The 1-hour auth CWT from POST /authenticate is.
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", auth.parse().unwrap());
         let resp = call_authorize(&app_state, headers, edge_delegate_query(), &codes).await;

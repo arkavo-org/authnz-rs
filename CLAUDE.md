@@ -7,11 +7,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 WebAuthn-based authentication and authorization service built with Rust, Axum, and DynamoDB. The system provides passwordless authentication using FIDO2/WebAuthn passkeys, **CWT (COSE_Sign1, ES256) tokens for Arkavo-issued credentials, JWT for OIDC `id_token`**, and decentralized identity (DID) support.
 
 **Protocol Support**: HTTP/1.1, HTTP/2 with TLS 1.3, and HTTP/3 (QUIC) when built with `--features http3`.
-HTTP/2 accepts request header lists up to 64 KiB (`MAX_REQUEST_HEADER_LIST_BYTES`,
+HTTP/2 and HTTP/3 accept request header lists up to 128 KiB (`MAX_REQUEST_HEADER_LIST_BYTES`,
 `main.rs` `connection_builder`, both TCP listeners); hyper's 16 KiB default
 refused a patron's passkey CWT past about 37 active Patreon memberships
-(about 400 bytes each); a larger list gets 431. Keep it at or above the
-largest token identity mints.
+(about 400 bytes each); a larger list gets 431. 128 KiB holds the largest
+ML-DSA-87 person token (65,536 characters) with a DeviceCheck token and a
+post-quantum DPoP proof (#208). Keep it at or above the largest token
+identity mints.
 
 ## Development Commands
 
@@ -41,6 +43,7 @@ when unset.
 |---|---|
 | `SIGN_KEY_PATH`, `ENCODING_KEY_PATH`, `DECODING_KEY_PATH` | EC P-256 keys (attestation envelope; CWT/JWT sign + verify). Encode/decode must be the same key pair or boot fails. |
 | `VERIFY_ONLY_KEY_PATHS` | Comma-separated SPKI PEM paths of extra P-256 public keys that verify but never sign: the next key, published before a rotation, or a retired one, kept while its tokens and attestations must verify (#107). Published in `cose-keys` and `jwks.json` after the current key. A key equal to the current one, a duplicate, or a file that does not parse fails startup. Runbook: [docs/key-rotation.md](docs/key-rotation.md). |
+| `TOKEN_SIGNER`, `TOKEN_SIGNER_KMS_KEY_ARN`, `MLDSA_CANARY_ACCOUNTS`, `MLDSA_CANARY_CLIENT_IDS` | The ML-DSA-87 KMS token key (#208, `token_signer.rs`). `TOKEN_SIGNER` is `pem` (default) or `kms`; this build refuses `kms` at startup (the switch also needs ML-DSA-87 id_tokens). With the key's ARN set in `pem` mode, identity publishes the key verify-only in `cose-keys` (never `jwks.json`), runs a self-test signature at startup and signs only the canary's tokens with it: the listed account UUIDs (every token of that account, id_tokens and pseudonymous activity tokens excepted) and OIDC client ids (their service tokens). **A canary's token is never ES256**: a key that cannot be read at startup logs an error and is read again in the background (5 s, doubling to 5 min) until it answers, then published at once and signing 11 minutes later, once verifiers have fetched it. Until then every canary mint fails, as a failed KMS signature fails its own, and so does every request carrying an ML-DSA-87 token identity holds no key for, all with 503 and `Retry-After`, never 401. Publish the key one deploy before listing any canary, so verifiers have cached it first. A malformed entry, a list without the ARN, or a client id that is no registered client fails startup. Empty lists ⇒ no canary. |
 | `AGENT_TOKEN_AUDIENCES` | **Required.** Comma-separated `aud` for agent CWTs from `POST /agents/token`. Use the audience your verifier checks (normally `OIDC_PLATFORM_AUDIENCE`). **Every agent token carries the whole list**: there is no per-request audience, so adding a verifier (the market's request API wants `https://market.arkavo.com`) makes every agent token valid there too. Each verifier must therefore require its own entitlement and proof of possession. |
 | `AGENT_AUTHORIZED_ACTORS`, `AGENT_TOKEN_MINUTES` | Optional `act` claim and agent CWT lifetime (clamped to 15). |
 | `ADMIN_CLIENT_IDS` | OIDC client_ids (service CWT `sub` = `client:<id>`) allowed on `PUT /admin/users/:id/entitlements` and `GET /entities/:id`. Empty ⇒ 403. |

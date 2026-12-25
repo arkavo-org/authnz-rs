@@ -91,6 +91,9 @@ pub enum SessionError {
     Ended(Ended),
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for SessionError {
@@ -104,12 +107,17 @@ impl IntoResponse for SessionError {
             Self::SessionExists => (StatusCode::CONFLICT, "session_exists"),
             Self::Ended(_) => (StatusCode::UNAUTHORIZED, "session_ended"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
         let mut body = serde_json::json!({ "error": code, "error_description": self.to_string() });
         if let Self::Ended(why) = &self {
             body["reason"] = why.reason().into();
         }
-        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        let response = (status, [(header::CACHE_CONTROL, "no-store")], Json(body));
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -479,10 +487,16 @@ pub(crate) async fn mint_and_rotate(
                 .with_arkavo_facts_id(&id)
                 .with_arkavo_age_shared(session.age_range_tdf.is_some());
         }
-        let token = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+        let token = app_state
+            .token_signers
+            .mint_cwt(&claims)
+            .await
             .map_err(|e| {
                 error!("Session {} renewal mint failed: {e}", session.session_id);
-                SessionError::Internal
+                match e {
+                    authnz_rs::cwt::CwtError::SignerUnavailable => SessionError::SignerUnavailable,
+                    _ => SessionError::Internal,
+                }
             })?;
 
         let (credential, hash) = new_credential(generation + 1)?;

@@ -1037,7 +1037,8 @@ pub async fn finish_assertion(
         &binding,
         Some(&arkavo_user),
         Utc::now().timestamp(),
-    )?;
+    )
+    .await?;
 
     info!("Assertion successful for key_id: {}", request.key_id);
 
@@ -1525,7 +1526,7 @@ pub fn device_app_claims(
 /// `oidc::arkavo_user_claims`) so this token matches the WebAuthn auth token
 /// and the OIDC access token at the platform's verifier. `POST
 /// /device-check/assert` always passes them; `None` (tests) mints without.
-pub fn mint_assertion_token(
+pub async fn mint_assertion_token(
     app_state: &AppState,
     binding: &DeviceBinding,
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
@@ -1556,7 +1557,7 @@ pub fn mint_assertion_token(
     if let Some(u) = arkavo_user {
         claims = claims.with_arkavo_user(u);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -1712,6 +1713,15 @@ pub enum DeviceCheckError {
 
 impl IntoResponse for DeviceCheckError {
     fn into_response(self) -> axum::response::Response {
+        if matches!(
+            self,
+            DeviceCheckError::Cwt(crate::cwt::CwtError::SignerUnavailable)
+        ) {
+            return crate::edge::signer_unavailable(axum::Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be signed; try again shortly",
+            })));
+        }
         // CWT verification failures map to 401 Unauthorized; everything else is 400.
         let (status, body) = match self {
             DeviceCheckError::Cwt(err) => {
@@ -2709,6 +2719,7 @@ mod tests {
         };
 
         let token = crate::device_check::mint_assertion_token(&app_state, &binding, None, now)
+            .await
             .expect("mint");
 
         let raw = crate::cwt::decode_from_header(&token).unwrap();
@@ -2767,6 +2778,7 @@ mod tests {
             updated_at: now,
         };
         let token = mint_assertion_token(&app_state, &binding, None, now)
+            .await
             .expect("a stored attested key must mint");
 
         let (_, cert) = X509Certificate::from_der(cred_cert).unwrap();
@@ -2815,7 +2827,9 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let token = mint_assertion_token(&app_state, &binding, None, now).expect("mint");
+        let token = mint_assertion_token(&app_state, &binding, None, now)
+            .await
+            .expect("mint");
         assert_eq!(
             minted_cnf(&token).cose_key,
             crate::cwt::cose_key_from_p256_verifying_key(key.verifying_key(), b"device-2")
@@ -3040,7 +3054,9 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let token = mint_assertion_token(&app_state, &binding, None, now).expect("mint");
+        let token = mint_assertion_token(&app_state, &binding, None, now)
+            .await
+            .expect("mint");
         let vk = P256VerifyingKey::from_public_key_der(&key.public_key).unwrap();
         assert_eq!(
             minted_cnf(&token).cose_key,
@@ -3098,7 +3114,11 @@ mod tests {
             "00".repeat(32),
             key.rp_id_hash_str.to_ascii_uppercase(),
         ]);
-        let npe = minted_npe(&mint_assertion_token(&accepted, &binding, None, now).unwrap());
+        let npe = minted_npe(
+            &mint_assertion_token(&accepted, &binding, None, now)
+                .await
+                .unwrap(),
+        );
         assert_eq!(
             npe.app_id_hash.as_deref(),
             Some(key.rp_id_hash_str.as_str())
@@ -3112,14 +3132,22 @@ mod tests {
         // Not in the set, or no set at all: nobody checked the app, so no
         // hash. The environment still comes from the verified aaguid.
         for state in [with_ids(vec!["00".repeat(32)]), with_ids(Vec::new())] {
-            let npe = minted_npe(&mint_assertion_token(&state, &binding, None, now).unwrap());
+            let npe = minted_npe(
+                &mint_assertion_token(&state, &binding, None, now)
+                    .await
+                    .unwrap(),
+            );
             assert_eq!(npe.app_id_hash, None);
             assert_eq!(npe.app_env.as_deref(), Some("production"));
         }
 
         // A binding from before #114 kept no environment, so mints none.
         binding.app_env = None;
-        let npe = minted_npe(&mint_assertion_token(&accepted, &binding, None, now).unwrap());
+        let npe = minted_npe(
+            &mint_assertion_token(&accepted, &binding, None, now)
+                .await
+                .unwrap(),
+        );
         assert_eq!(npe.app_env, None);
         assert_eq!(
             npe.app_id_hash.as_deref(),
@@ -3130,7 +3158,9 @@ mod tests {
         // never `false`.
         assert_eq!(npe.key_policy_verified, None);
         binding.key_policy_verified = true;
-        let token = mint_assertion_token(&accepted, &binding, None, now).unwrap();
+        let token = mint_assertion_token(&accepted, &binding, None, now)
+            .await
+            .unwrap();
         assert_eq!(minted_npe(&token).key_policy_verified, Some(true));
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let needle = [b"\x73key_policy_verified".as_slice(), &[0xf5]].concat();

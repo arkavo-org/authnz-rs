@@ -1082,6 +1082,7 @@ pub async fn finish_register(
                 apple_linked,
                 cnf,
             )
+            .await
             .map_err(|e| {
                 error!(
                     "Registration token for {} not minted after the account write: {}",
@@ -1587,7 +1588,7 @@ async fn signed_in(
     // Generate CWT auth token (1-hour, no cnf binding at this point;
     // cnf binding is added in Task 15 once the passkey is retrieved from DB).
     // Age-range facts are per device session and are attached via POST /age-range.
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     let token = crate::cwt::encode_for_header(&bytes);
     info!("Authentication successful for user: {}", record.user_id);
 
@@ -1668,20 +1669,20 @@ impl AttestationEnvelope {
 /// them; `None` (tests, callers with no record) mints a token with only the
 /// registered claims, which the OpenTDF platform will refuse at KAS rewrap.
 #[cfg(test)]
-pub fn mint_auth_token(
+pub async fn mint_auth_token(
     app_state: &AppState,
     user_id: &Uuid,
     apple_linked: bool,
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
     cnf: Option<crate::cwt::Cnf>,
 ) -> Result<String, WebauthnError> {
-    mint_auth_token_with_facts_id(app_state, user_id, apple_linked, arkavo_user, cnf, None)
+    mint_auth_token_with_facts_id(app_state, user_id, apple_linked, arkavo_user, cnf, None).await
 }
 
 /// Like [`mint_auth_token`], attaching an optional opaque `arkavo_facts_id`
 /// referencing an ML-KEM-1024 TDF-CBOR facts bundle. Passkey auth CWTs only.
 #[cfg(test)]
-pub fn mint_auth_token_with_facts_id(
+pub async fn mint_auth_token_with_facts_id(
     app_state: &AppState,
     user_id: &Uuid,
     apple_linked: bool,
@@ -1699,7 +1700,7 @@ pub fn mint_auth_token_with_facts_id(
     if let Some(id) = facts_id {
         claims = claims.with_arkavo_facts_id(id);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -1749,7 +1750,7 @@ pub(crate) fn passkey_auth_claims(
 /// passkey added on another Mac yields this token. It holds at mint; a
 /// client takes the current value from its latest auth token. `None` only
 /// where `arkavo_user` is `None` too (the row could not be read).
-pub fn mint_registration_token(
+pub async fn mint_registration_token(
     app_state: &AppState,
     user_id: &Uuid,
     arkavo_user: Option<&crate::cwt::ArkavoUserClaims>,
@@ -1769,7 +1770,7 @@ pub fn mint_registration_token(
     if let Some(linked) = apple_linked {
         claims = claims.with_arkavo_apple_linked(linked);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -2017,6 +2018,15 @@ fn attestation_required_response(refusal: TicketRefusal) -> Response {
 
 impl IntoResponse for WebauthnError {
     fn into_response(self) -> Response {
+        if matches!(
+            self,
+            WebauthnError::Cwt(crate::cwt::CwtError::SignerUnavailable)
+        ) {
+            return crate::edge::signer_unavailable(Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be signed; try again shortly",
+            })));
+        }
         let (status, body) = match self {
             CorruptSession => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2412,7 +2422,9 @@ mod tests {
         }
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
-        let token = mint_auth_token(&app_state, &user_id, false, None, None).expect("mint");
+        let token = mint_auth_token(&app_state, &user_id, false, None, None)
+            .await
+            .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).expect("decode header");
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
         let sign1 = coset::CoseSign1::from_slice(inner).expect("parse COSE_Sign1");
@@ -2473,7 +2485,9 @@ mod tests {
             kid: b"cred-1".to_vec(),
         };
 
-        let token = mint_registration_token(&app_state, &user_id, None, None, cnf).expect("mint");
+        let token = mint_registration_token(&app_state, &user_id, None, None, cnf)
+            .await
+            .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
         let sign1 = coset::CoseSign1::from_slice(inner).unwrap();
@@ -2529,7 +2543,9 @@ mod tests {
 
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
-        let token = mint_auth_token(&app_state, &user_id, false, None, None).expect("mint");
+        let token = mint_auth_token(&app_state, &user_id, false, None, None)
+            .await
+            .expect("mint");
         let claims = verify_inbound_account_token(&app_state, &token).expect("verify");
         assert_eq!(claims.sub, user_id.to_string());
     }
@@ -2591,7 +2607,9 @@ mod tests {
         };
 
         let auth = decode_claims(
-            &mint_auth_token(&app_state, &user_id, false, Some(&user), None).expect("mint auth"),
+            &mint_auth_token(&app_state, &user_id, false, Some(&user), None)
+                .await
+                .expect("mint auth"),
         );
         let access = decode_claims(
             &crate::oidc::mint_access_token(
@@ -2605,6 +2623,7 @@ mod tests {
                 }),
                 None,
             )
+            .await
             .expect("mint access"),
         );
 
@@ -2684,7 +2703,9 @@ mod tests {
         };
 
         let claims = decode_claims(
-            &mint_registration_token(&app_state, &user_id, Some(&user), None, cnf).expect("mint"),
+            &mint_registration_token(&app_state, &user_id, Some(&user), None, cnf)
+                .await
+                .expect("mint"),
         );
         assert_eq!(
             claims.custom.arkavo_account_id.as_deref(),
@@ -2716,8 +2737,11 @@ mod tests {
         }
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
-        let claims =
-            decode_claims(&mint_auth_token(&app_state, &user_id, false, None, None).expect("mint"));
+        let claims = decode_claims(
+            &mint_auth_token(&app_state, &user_id, false, None, None)
+                .await
+                .expect("mint"),
+        );
         assert!(claims.custom.arkavo_account_id.is_none());
         assert!(claims.custom.arkavo_roles.is_none());
         assert!(claims.custom.arkavo_entitlements.is_none());
@@ -2738,7 +2762,9 @@ mod tests {
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
         for linked in [true, false] {
-            let token = mint_auth_token(&app_state, &user_id, linked, None, None).unwrap();
+            let token = mint_auth_token(&app_state, &user_id, linked, None, None)
+                .await
+                .unwrap();
             assert_eq!(
                 crate::test_helpers::raw_claim(&token, "arkavo_apple_linked"),
                 Some(Value::Bool(linked))
@@ -2750,14 +2776,17 @@ mod tests {
         }
 
         let cnf = || crate::cwt::cnf_from_ed25519(&[9u8; 32], b"kid");
-        let registration =
-            mint_registration_token(&app_state, &user_id, None, Some(true), cnf()).unwrap();
+        let registration = mint_registration_token(&app_state, &user_id, None, Some(true), cnf())
+            .await
+            .unwrap();
         assert_eq!(
             crate::test_helpers::raw_claim(&registration, "arkavo_apple_linked"),
             Some(Value::Bool(true))
         );
         // Unread row: no Arkavo claims at all, this one included.
-        let bare = mint_registration_token(&app_state, &user_id, None, None, cnf()).unwrap();
+        let bare = mint_registration_token(&app_state, &user_id, None, None, cnf())
+            .await
+            .unwrap();
         assert_eq!(
             crate::test_helpers::raw_claim(&bare, "arkavo_apple_linked"),
             None

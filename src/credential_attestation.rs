@@ -33,7 +33,7 @@ use crate::cwt::CwtError;
 pub use crate::purpose_token::HANDLE_CLAIM;
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, TaggedCborSerializable, iana};
-use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use p256::ecdsa::VerifyingKey;
 
 /// The payload's `typ`. Every CWT verifier refuses a payload carrying it.
 pub const TYP: &str = "arkavo-passkey-credential";
@@ -54,6 +54,12 @@ pub const MAX_ATTESTATION_BYTES: usize = 4096;
 /// before the cutover. Released readers refuse anything over
 /// [`MAX_ATTESTATION_BYTES`], so no production signer uses it yet.
 pub const MAX_ATTESTATION_BYTES_ML_DSA_87: usize = 8192;
+
+/// The most a reader accepts for an ML-DSA-87 attestation (the ML-DSA-87
+/// wire contract: every reader's cap is 16,384). Above what identity mints
+/// ([`MAX_ATTESTATION_BYTES_ML_DSA_87`]), which is the guarantee bundles are
+/// sized on; this is decode headroom, never a reason to mint bigger.
+pub const MAX_ATTESTATION_READ_BYTES: usize = 16_384;
 
 /// The payload's keys, in the order they are written.
 const KEYS: [&str; 7] = [
@@ -127,8 +133,28 @@ pub fn mint(
     key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(a, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
+
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    a: &CredentialAttestation,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(a, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The attestation's COSE_Sign1, its signature still empty.
+fn unsigned(
+    a: &CredentialAttestation,
+    alg: iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
     let mut protected = HeaderBuilder::new()
-        .algorithm(key.algorithm())
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .content_type(CONTENT_TYPE.to_string());
     if let Some(handle) = &a.handle {
@@ -143,14 +169,18 @@ pub fn mint(
             )]),
         );
     }
-    let bytes = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected.build())
         .payload(payload_bytes(a)?)
-        .create_signature(b"", |to_sign| key.cose_sign(to_sign))
-        .build()
-        .to_tagged_vec()
-        .map_err(|_| CwtError::Malformed)?;
-    let cap = if key.algorithm() == iana::Algorithm::ML_DSA_87 {
+        .build())
+}
+
+/// The signed attestation (tag 18), refused above what readers take.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
+    let ml_dsa =
+        sign1.protected.header.alg == Some(coset::Algorithm::Assigned(iana::Algorithm::ML_DSA_87));
+    let bytes = sign1.to_tagged_vec().map_err(|_| CwtError::Malformed)?;
+    let cap = if ml_dsa {
         MAX_ATTESTATION_BYTES_ML_DSA_87
     } else {
         MAX_ATTESTATION_BYTES
@@ -190,16 +220,20 @@ fn payload_bytes(a: &CredentialAttestation) -> Result<Vec<u8>, CwtError> {
 /// malformed label 15 is no handle, never a refusal. A label that appears
 /// twice in the protected header is refused (coset's parse), as readers do.
 pub fn verify(bytes: &[u8], keys: &crate::keys::KeySet) -> Result<CredentialAttestation, CwtError> {
-    if bytes.len() > MAX_ATTESTATION_BYTES || bytes.starts_with(&crate::cwt::CWT_TAG_PREFIX) {
+    if bytes.len() > MAX_ATTESTATION_READ_BYTES || bytes.starts_with(&crate::cwt::CWT_TAG_PREFIX) {
         return Err(CwtError::Malformed);
     }
     let sign1 = coset::CoseSign1::from_tagged_slice(bytes)
         .or_else(|_| coset::CoseSign1::from_slice(bytes))
         .map_err(|_| CwtError::Malformed)?;
     let header = &sign1.protected.header;
-    match header.alg {
-        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => {}
+    let cap = match header.alg {
+        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => MAX_ATTESTATION_BYTES,
+        Some(coset::Algorithm::Assigned(iana::Algorithm::ML_DSA_87)) => MAX_ATTESTATION_READ_BYTES,
         _ => return Err(CwtError::UnsupportedAlg),
+    };
+    if bytes.len() > cap {
+        return Err(CwtError::Malformed);
     }
     if header.content_type != Some(coset::ContentType::Text(CONTENT_TYPE.into()))
         || !header.crit.is_empty()
@@ -207,13 +241,7 @@ pub fn verify(bytes: &[u8], keys: &crate::keys::KeySet) -> Result<CredentialAtte
     {
         return Err(CwtError::Malformed);
     }
-    let key = keys.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
+    keys.verify_sign1(&sign1)?;
     let payload = sign1.payload.as_ref().ok_or(CwtError::Malformed)?;
     let mut attestation = parse_payload(payload)?;
     attestation.handle = handle_of(header);
@@ -676,7 +704,7 @@ mod tests {
         ]);
         let mut to_sign = Vec::new();
         ciborium::ser::into_writer(&tbs, &mut to_sign).unwrap();
-        let sig: Signature = sk.sign(&to_sign);
+        let sig: p256::ecdsa::Signature = sk.sign(&to_sign);
         let message = Value::Array(vec![
             Value::Bytes(protected.to_vec()),
             Value::Map(vec![]),
@@ -783,6 +811,24 @@ mod tests {
         let header = header_with(b"kid", vec![claims.clone(), claims]);
         let bytes = sign_raw(&header, &payload_bytes(&a).unwrap(), &sk);
         assert!(verify(&bytes, &set(&vk, b"kid")).is_err());
+    }
+
+    #[test]
+    fn an_ml_dsa_87_attestation_verifies_and_stays_under_the_guarantee() {
+        let (_, _, a) = keys();
+        let ml = crate::signer::MlDsa87Key::generate().unwrap();
+        let key = crate::keys::VerifyKey::ml_dsa_87(ml.public_key().to_vec()).unwrap();
+        let set = crate::keys::KeySet::with_current(key, ml.kid());
+        let bytes = mint(&a, &ml, &ml.kid()).unwrap();
+        assert!(bytes.len() > MAX_ATTESTATION_BYTES, "{}", bytes.len());
+        assert!(
+            bytes.len() <= MAX_ATTESTATION_BYTES_ML_DSA_87,
+            "{}",
+            bytes.len()
+        );
+        let opened = verify(&bytes, &set).unwrap();
+        assert_eq!(opened.sub, a.sub);
+        assert_eq!(opened.credential_id, a.credential_id);
     }
 
     #[test]

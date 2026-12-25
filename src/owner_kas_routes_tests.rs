@@ -157,8 +157,18 @@ struct Owner {
 
 impl Owner {
     async fn new() -> Option<Self> {
+        Self::new_with(false).await
+    }
+
+    /// An owner, on the ML-DSA-87 canary when `canary` (#208): its
+    /// attestation is then signed by the canary key.
+    async fn new_with(canary: bool) -> Option<Self> {
+        use crate::test_helpers::{Canary, with_canary};
         let r = registered_account(&unique_name()).await?;
-        let state = build_test_app_state_with_store(r.ceremony.store.clone());
+        let mut state = build_test_app_state_with_store(r.ceremony.store.clone());
+        if canary {
+            state = with_canary(state, &[r.user_id], &[], Canary::Up).0;
+        }
         let token = auth_cwt_aged(&state, r.user_id, 0);
         let user = state
             .db_store
@@ -174,21 +184,23 @@ impl Owner {
             .link_passkey(&r.user_id, &canonical, Utc::now().timestamp())
             .await
             .unwrap();
-        let attestation = authnz_rs::credential_attestation::mint(
-            &authnz_rs::credential_attestation::CredentialAttestation {
-                iss: state.issuer.to_string(),
-                sub: r.user_id.to_string(),
-                credential_id: passkey.cred_id().as_ref().to_vec(),
-                x,
-                y,
-                rp_id: WEBAUTHN_RP_ID.into(),
-                iat: Utc::now().timestamp(),
-                handle: None,
-            },
-            &state.cwt_signing_key,
-            &state.cwt_kid,
-        )
-        .unwrap();
+        let attestation = state
+            .token_signers
+            .mint_attestation(
+                &authnz_rs::credential_attestation::CredentialAttestation {
+                    iss: state.issuer.to_string(),
+                    sub: r.user_id.to_string(),
+                    credential_id: passkey.cred_id().as_ref().to_vec(),
+                    x,
+                    y,
+                    rp_id: WEBAUTHN_RP_ID.into(),
+                    iat: Utc::now().timestamp(),
+                    handle: None,
+                },
+                &r.user_id,
+            )
+            .await
+            .unwrap();
         Some(Owner {
             r,
             state,
@@ -289,6 +301,50 @@ fn cnf_key() -> String {
             .to_sec1_point(false)
             .as_bytes(),
     )
+}
+
+#[tokio::test]
+async fn an_owner_with_an_ml_dsa_87_attestation_puts_a_route_a_receiver_mints_for() {
+    use crate::test_helpers::{ML_DSA_87, alg_and_kid};
+    let Some(mut o) = Owner::new_with(true).await else {
+        return;
+    };
+    assert_eq!(alg_and_kid(&o.attestation).0, ML_DSA_87);
+    let route = route_id();
+    let bundle = o.bundle(&route, 1);
+    let (st, body) = o.put(&route, &bundle).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let receiver = auth_cwt_aged(&o.state, o.r.user_id, 0);
+    let (st, body) = send(
+        &o.state,
+        Method::POST,
+        "/owner-kas/token",
+        Some(&receiver),
+        Some(json!({ "route_id": route, "cnf_key": cnf_key() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["route"], bundle);
+}
+
+#[tokio::test]
+async fn a_route_whose_attestation_the_unread_kms_key_signed_is_try_again() {
+    let Some(mut o) = Owner::new_with(true).await else {
+        return;
+    };
+    // The same server, restarted while KMS is unreachable (#208).
+    let mut keys = (*build_test_app_state_with_store(o.r.ceremony.store.clone()).cwt_keys).clone();
+    let _late = keys.expect_late_key();
+    o.state.cwt_keys = std::sync::Arc::new(keys);
+    let route = route_id();
+    let bundle = o.bundle(&route, 1);
+    assert_eq!(
+        o.put(&route, &bundle).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": "signing_unavailable" })
+        )
+    );
 }
 
 #[tokio::test]
@@ -491,7 +547,9 @@ async fn bundles_that_do_not_bind_the_owner_and_route_are_refused() {
     extra["note"] = "x".into();
     assert_eq!(o.put(&route, &extra).await, invalid("invalid_request"));
     let mut big = o.bundle(&route, 1);
-    big["record"] = "A".repeat(9000).into();
+    big["record"] = "A"
+        .repeat(authnz_rs::owner_kas_route::MAX_BUNDLE_BYTES + 1)
+        .into();
     assert_eq!(o.put(&route, &big).await, invalid("invalid_request"));
 
     // Another account cannot take over a route.

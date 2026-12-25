@@ -634,6 +634,59 @@ pub async fn accept_failed(err: &std::io::Error) {
     tokio::time::sleep(ACCEPT_BACKOFF).await;
 }
 
+/// How long a client waits before it asks again for a token the signer
+/// could not sign (#208).
+pub(crate) const SIGNER_RETRY_AFTER_SECONDS: u32 = 5;
+
+/// The answer to a mint whose signer failed (the canary's KMS key down or
+/// refusing, `CwtError::SignerUnavailable`): `body` as 503 with
+/// `Retry-After`. Never 401 or 400: the caller's credentials were good, and
+/// a client that reads 401 as a refused session signs the person out.
+pub(crate) fn signer_unavailable(body: impl IntoResponse) -> Response {
+    let mut response = body.into_response();
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(SIGNER_RETRY_AFTER_SECONDS),
+    );
+    response
+}
+
+/// While the ML-DSA-87 KMS key is unread (#208,
+/// [`authnz_rs::keys::KeySet::expect_late_key`]), a request whose
+/// `X-Auth-Token` or `Authorization: Bearer` token may be that key's gets 503
+/// `signing_unavailable` with `Retry-After`, before any route reads it: a
+/// route's own answer for a key it does not know is 401, on which a client
+/// signs the person out. Every other request, and every request once the key
+/// is read, passes untouched.
+pub(crate) async fn late_key_tokens(
+    State(keys): State<Arc<authnz_rs::keys::KeySet>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if keys.awaits_late_key() {
+        let headers = request.headers();
+        let tokens = [
+            headers.get("X-Auth-Token").and_then(|v| v.to_str().ok()),
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ")),
+        ];
+        let late = tokens.into_iter().flatten().any(|token| {
+            authnz_rs::cwt::decode_from_header(token)
+                .is_ok_and(|bytes| keys.token_may_be_late_keys(&bytes))
+        });
+        if late {
+            return signer_unavailable(axum::Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be checked; try again shortly",
+            })));
+        }
+    }
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

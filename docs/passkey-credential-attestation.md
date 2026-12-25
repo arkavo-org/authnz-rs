@@ -33,6 +33,7 @@ Every error body is `{"error": "<token>", "error_description": "…"}`:
 | 409 | `credential_conflict` | The credential is already indexed to another account |
 | 422 | `unsupported_key_type` | Not a P-256 (ES256) key, e.g. an RS256 passkey, which registration also admits. Catalog v2 verifies ES256 only |
 | 500 | `server_error` | Storage failure; retry |
+| 503 | `signing_unavailable` | The attestation key could not sign, or identity could not yet check the token sent (#208); retry after `Retry-After` |
 
 An account with several passkeys asks once per credential, whenever it
 likes. Each call signs a fresh attestation with a new `iat`; any of them is

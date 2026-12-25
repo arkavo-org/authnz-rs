@@ -311,7 +311,7 @@ pub(crate) async fn tokens_handler(
             exp,
             cti: *Uuid::new_v4().as_bytes(),
         };
-        match mint::sign(&app_state, profile, &token.claims()) {
+        match mint::sign(&app_state, profile, &token.claims(), &user_id).await {
             Ok(text) => tokens.push(serde_json::json!({
                 "month": month,
                 "owner": activity_token::entitlement(&token.owner),

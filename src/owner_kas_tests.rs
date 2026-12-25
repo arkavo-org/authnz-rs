@@ -62,8 +62,9 @@ async fn only_a_passkey_auth_cwt_may_mint() {
     assert_eq!(h["cache-control"], "no-store");
 
     // An OIDC access token, even for the platform audience, is not one.
-    let access =
-        crate::oidc::mint_access_token(&state, &uid.to_string(), "rp", None, None).unwrap();
+    let access = crate::oidc::mint_access_token(&state, &uid.to_string(), "rp", None, None)
+        .await
+        .unwrap();
     let (st, _, _) = post_token(&state, Some(&access), good_body()).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
@@ -255,10 +256,14 @@ async fn userinfo_takes_only_access_tokens() {
         }
     };
     let sub = format!("arkavo:{}", Uuid::new_v4());
-    let access = crate::oidc::mint_access_token(&state, &sub, "rp", None, None).unwrap();
+    let access = crate::oidc::mint_access_token(&state, &sub, "rp", None, None)
+        .await
+        .unwrap();
     assert_eq!(call(access).await, StatusCode::OK);
 
-    let unregistered = crate::oidc::mint_access_token(&state, &sub, "gone", None, None).unwrap();
+    let unregistered = crate::oidc::mint_access_token(&state, &sub, "gone", None, None)
+        .await
+        .unwrap();
     assert_eq!(call(unregistered).await, StatusCode::UNAUTHORIZED);
 
     let passkey = auth_cwt_aged(&state, Uuid::new_v4(), 0);

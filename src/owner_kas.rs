@@ -155,7 +155,14 @@ pub(crate) async fn token_handler(
         y,
         handle: user.handle.to_lowercase(),
     };
-    let text = match mint::sign(&app_state, &owner_kas_token::PROFILE, &token.claims()) {
+    let text = match mint::sign(
+        &app_state,
+        &owner_kas_token::PROFILE,
+        &token.claims(),
+        &user_id,
+    )
+    .await
+    {
         Ok(text) => text,
         Err(response) => return response,
     };
