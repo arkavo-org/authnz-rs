@@ -67,9 +67,8 @@ impl DeletionState {
 pub enum MarketSignal {
     /// The market answered `204`.
     Sent,
-    /// Identity stopped trying (`MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS`
-    /// after the deletion, or the market said the id is no account's) and
-    /// logged an error.
+    /// Identity stopped trying, `MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS`
+    /// after the deletion, and logged an error. A `404` never ends it early.
     Abandoned,
 }
 
