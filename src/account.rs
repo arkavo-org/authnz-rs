@@ -724,8 +724,7 @@ pub(crate) fn schedule_market_signal(
 /// At startup: tell the market of every deletion it has not been told of.
 /// One deleted within `timing.give_up` is scheduled as at its deletion. An
 /// older one (deleted before the signal existed) gets one call, one at a
-/// time; the first that fails stops the rest until the next startup, so a
-/// market outage at go-live abandons none.
+/// time ([`signal_earlier`]), so a market outage at go-live abandons none.
 pub(crate) async fn resume_market_signals(
     db: Arc<DynamoDBStore>,
     market: Arc<Option<MarketSource>>,
@@ -765,8 +764,10 @@ fn split_due(
         .partition(|d| now < d.deleted_at + timing.give_up)
 }
 
-/// One call each, one at a time; the first that fails stops the rest until
-/// the next startup.
+/// One call each, one at a time. A failure every call would meet (the
+/// market down, or refusing identity's token) stops the rest until the
+/// next startup; a `404`, this account's alone, is skipped and left for the
+/// next startup, so one never holds back the others.
 pub(crate) async fn signal_earlier(
     db: &DynamoDBStore,
     source: &MarketSource,
@@ -776,12 +777,16 @@ pub(crate) async fn signal_earlier(
         let Some(_claimed) = InFlight::claim(&SIGNALLING, d.user_id) else {
             continue;
         };
-        if source.signal_deletion(&d.user_id).await != Signalled::Done {
-            error!(
-                "market deletion signal: {} earlier deletion(s) left for the next start",
-                earlier.len() - i
-            );
-            return;
+        match source.signal_deletion(&d.user_id).await {
+            Signalled::Done => {}
+            Signalled::NotAnAccount => continue,
+            Signalled::NotYet => {
+                error!(
+                    "market deletion signal: {} earlier deletion(s) left for the next start",
+                    earlier.len() - i
+                );
+                return;
+            }
         }
         record_market_signal(db, &d.user_id, MarketSignal::Sent).await;
         info!(

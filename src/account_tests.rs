@@ -912,4 +912,20 @@ async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
     assert_eq!(market.calls_for(&b.user_id), 1);
     assert_eq!(signal_of(&p, &a.user_id).await, Some(MarketSignal::Sent));
     assert_eq!(signal_of(&p, &b.user_id).await, Some(MarketSignal::Sent));
+
+    // A 404 is that account's alone: skipped, unmarked, and the next goes on.
+    let (c, e) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[404]);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [c.clone(), e.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&c.user_id), 1);
+    assert_eq!(market.calls_for(&e.user_id), 1);
+    assert_eq!(signal_of(&p, &c.user_id).await, None);
+    assert_eq!(signal_of(&p, &e.user_id).await, Some(MarketSignal::Sent));
 }

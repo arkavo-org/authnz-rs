@@ -65,7 +65,11 @@ impl DeletionToken {
 pub(crate) enum Signalled {
     /// `204`: the market holds nothing for the account any more.
     Done,
-    /// Any other answer, or none. Try again later.
+    /// `404`: the market says the id is no account's. A fault of this
+    /// account's call alone; tried again like [`Signalled::NotYet`].
+    NotAnAccount,
+    /// Any other answer, or none: the market is down, or refuses every
+    /// call (`401`). Try again later.
     NotYet,
 }
 
@@ -116,7 +120,7 @@ impl MarketSource {
                 error!(
                     "market deletion signal for {account}: the market says 404, not an account id"
                 );
-                Signalled::NotYet
+                Signalled::NotAnAccount
             }
             other => {
                 warn!("market deletion signal for {account} answered {other}");
@@ -248,7 +252,7 @@ mod tests {
         assert!(source.signals_deletions());
         let account = Uuid::new_v4();
         assert_eq!(source.signal_deletion(&account).await, Signalled::Done);
-        for status in [401, 404, 500, 503, 200, 302] {
+        for status in [401, 500, 503, 200, 302] {
             market.then_answer(&[status]);
             assert_eq!(
                 source.signal_deletion(&account).await,
@@ -256,6 +260,11 @@ mod tests {
                 "{status}"
             );
         }
+        market.then_answer(&[404]);
+        assert_eq!(
+            source.signal_deletion(&account).await,
+            Signalled::NotAnAccount
+        );
         let calls = market.calls();
         assert_eq!(calls.len(), 7);
         assert!(calls.iter().all(|(id, auth)| {

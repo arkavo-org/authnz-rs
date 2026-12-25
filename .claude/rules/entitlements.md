@@ -303,7 +303,8 @@ arks (the read and prune) and the Arkavo app (register, sign out).
   its own bearer secret (never the lookup token; equal values leave it
   off), 30 s timeout. `204` is the only final answer; `401` (wrong token)
   and `404` (not an account id) are logged as errors and tried again like
-  any failure. When and how often: `account.rs` (see
+  any failure (`Signalled::NotAnAccount` lets the startup backlog skip a
+  `404` instead of stopping at it). When and how often: `account.rs` (see
   `account-deletion.md`). Contract: arkavo-com/market
   `docs/market-identity-interface.md`.
 

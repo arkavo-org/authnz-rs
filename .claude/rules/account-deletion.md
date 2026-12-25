@@ -86,7 +86,8 @@ paths:
   account per process (`SIGNALLING`); at startup `resume_market_signals`
   schedules every tombstone without the mark that is under 7 days old, and
   gives older ones (deleted before the signal existed) one call each, in
-  turn, the first failure leaving the rest for the next start. Deletion
+  turn: a failure every call would meet (down, `401`) leaves the rest for
+  the next start, a `404` (that account's alone) is skipped and left too. Deletion
   never waits for the market, and the sweep's state ignores it.
 - `GET /account/deletions/:id`: no token; the id is `<user_id>.<128-bit hex>`,
   compared constant-time. `pending | failed | completed`. Contract:
