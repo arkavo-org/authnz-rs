@@ -13,6 +13,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Router};
 use ecdsa::SigningKey;
 use http::Uri;
+#[cfg(test)]
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use log::{debug, error, warn};
 use p256::{NistP256, SecretKey};
@@ -93,6 +94,8 @@ mod game;
 mod geo;
 mod guardian;
 mod identity;
+#[cfg(test)]
+mod kms_mode_tests;
 mod listeners;
 mod market;
 mod mint;
@@ -427,8 +430,14 @@ async fn handle_h3_request(
 pub struct AppState {
     pub webauthn: Arc<Webauthn>,
     pub db_store: Arc<DynamoDBStore>,
-    pub signing_key: Arc<SigningKey<NistP256>>,
+    /// The registration envelope's key (`SIGN_KEY_PATH`); `None` under
+    /// `TOKEN_SIGNER=kms`, where the KMS key signs the envelope.
+    pub signing_key: Option<Arc<SigningKey<NistP256>>>,
+    /// The ES256 key as a JWT key, for tests that build JWTs by hand. Test
+    /// builds only: every id_token goes through [`AppState::token_signers`].
+    #[cfg(test)]
     pub encoding_key: Arc<EncodingKey>,
+    #[cfg(test)]
     pub decoding_key: Arc<DecodingKey>,
     /// The ES256 token key, for tests that build tokens by hand. Only test
     /// builds have it, so a handler that signs without
@@ -585,14 +594,9 @@ impl AppState {
 
 /// The key material loaded at boot: attestation-envelope signing key, the
 /// JWT encode/decode pair, the CWT sign/verify pair, and the `kid` bytes.
-type LoadedKeys = (
-    SigningKey<NistP256>,
-    EncodingKey,
-    DecodingKey,
-    p256::ecdsa::SigningKey,
-    keys::KeySet,
-    Vec<u8>,
-);
+/// The PEM token keys: the ES256 signing key, the key set it heads, and its
+/// `kid`.
+type LoadedKeys = (p256::ecdsa::SigningKey, keys::KeySet, Vec<u8>);
 
 /// Parse `APP_ATTEST_APP_ID` into the set of accepted app-id hashes.
 ///
@@ -646,17 +650,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load configuration
     let settings = load_config()?;
 
-    // Load and validate EC keys
-    let (signing_key, encoding_key, decoding_key, cwt_signing_key, mut cwt_keys, cwt_kid) =
-        load_ec_keys(
-            &settings.sign_key_path,
-            &settings.encoding_key_path,
-            &settings.decoding_key_path,
-            env::var("VERIFY_ONLY_KEY_PATHS").ok().as_deref(),
-        )?;
-    let cwt_signing_key = Arc::new(cwt_signing_key);
-    let (token_signers, signer_config) =
-        token_signers(&cwt_signing_key, &cwt_kid, &mut cwt_keys).await?;
+    // The registration envelope's key, then the token keys: the PEM pair, or
+    // under TOKEN_SIGNER=kms the KMS key alone (#208).
+    let signer_config = authnz_rs::token_signer::SignerConfig::parse(|k| env::var(k).ok())
+        .map_err(|e| format!("Token signer config: {e}"))?;
+    let signing_key = match (signer_config.mode, &settings.sign_key_path) {
+        (authnz_rs::token_signer::Mode::Pem, Some(path)) => {
+            debug!("Loading EC signing key from: {}", path);
+            Some(Arc::new(load_single_ec_key(path)?))
+        }
+        (authnz_rs::token_signer::Mode::Pem, None) => {
+            return Err("SIGN_KEY_PATH is required unless TOKEN_SIGNER=kms".into());
+        }
+        (authnz_rs::token_signer::Mode::Kms, path) => {
+            if path.is_some() {
+                log::info!(target: authnz_rs::token_signer::LOG_TARGET,
+                    "SIGN_KEY_PATH is not read under TOKEN_SIGNER=kms: the KMS key signs \
+                     the registration envelope"
+                );
+            }
+            None
+        }
+    };
+    let (token_signers, cwt_keys) = token_signers(&settings, &signer_config).await?;
+    #[cfg(test)]
+    let (encoding_key, decoding_key, cwt_signing_key, cwt_kid) = test_only_token_keys();
 
     // Load and cache the apple-app-site-association.json file
     let apple_app_site_association = load_apple_app_site_association().await?;
@@ -899,8 +917,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app_state = AppState {
         webauthn,
         db_store: Arc::new(db_store),
-        signing_key: Arc::new(signing_key),
+        signing_key,
+        #[cfg(test)]
         encoding_key: Arc::new(encoding_key),
+        #[cfg(test)]
         decoding_key: Arc::new(decoding_key),
         #[cfg(test)]
         cwt_signing_key,
@@ -1656,38 +1676,15 @@ struct ServerSettings {
     tls_enabled: bool,
     tls_cert_path: String,
     tls_key_path: String,
-    sign_key_path: String,
-    encoding_key_path: String,
-    decoding_key_path: String,
+    /// The envelope key and the PEM token key pair; required unless
+    /// `TOKEN_SIGNER=kms`.
+    sign_key_path: Option<String>,
+    encoding_key_path: Option<String>,
+    decoding_key_path: Option<String>,
     _enable_timing_logs: bool,
 }
 
-// Validate required environment variables on startup
-fn validate_env_vars() -> Result<(), Box<dyn std::error::Error>> {
-    let required_vars = ["SIGN_KEY_PATH", "ENCODING_KEY_PATH", "DECODING_KEY_PATH"];
-    let mut missing_vars = Vec::new();
-
-    for var in &required_vars {
-        if env::var(var).is_err() {
-            missing_vars.push(*var);
-        }
-    }
-
-    if !missing_vars.is_empty() {
-        return Err(format!(
-            "Missing required environment variables: {}",
-            missing_vars.join(", ")
-        )
-        .into());
-    }
-
-    Ok(())
-}
-
 fn load_config() -> Result<ServerSettings, Box<dyn std::error::Error>> {
-    // Validate required environment variables first
-    validate_env_vars()?;
-
     let current_dir = env::current_dir()?;
 
     Ok(ServerSettings {
@@ -1710,9 +1707,15 @@ fn load_config() -> Result<ServerSettings, Box<dyn std::error::Error>> {
                 .unwrap()
                 .to_string()
         }),
-        sign_key_path: env::var("SIGN_KEY_PATH").unwrap(),
-        encoding_key_path: env::var("ENCODING_KEY_PATH").unwrap(),
-        decoding_key_path: env::var("DECODING_KEY_PATH").unwrap(),
+        sign_key_path: env::var("SIGN_KEY_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        encoding_key_path: env::var("ENCODING_KEY_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        decoding_key_path: env::var("DECODING_KEY_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
         _enable_timing_logs: env::var("ENABLE_TIMING_LOGS")
             .unwrap_or_else(|_| "false".to_string())
             .parse()
@@ -1720,55 +1723,51 @@ fn load_config() -> Result<ServerSettings, Box<dyn std::error::Error>> {
     })
 }
 
-fn load_ec_keys(
-    sign_key_path: &str,
+/// The PEM token keys (`TOKEN_SIGNER=pem`): the ES256 pair and the key set
+/// it heads, with the `VERIFY_ONLY_KEY_PATHS` keys.
+fn load_pem_token_keys(
     encoding_key_path: &str,
     decoding_key_path: &str,
     verify_only_key_paths: Option<&str>,
 ) -> Result<LoadedKeys, Box<dyn std::error::Error>> {
-    debug!("Loading EC signing key from: {}", sign_key_path);
-    let signing_key = load_single_ec_key(sign_key_path)?;
-
     debug!("Loading EC encoding key from: {}", encoding_key_path);
-    let encoding_pem = std::fs::read(encoding_key_path)?;
-    let encoding_pem_str = std::str::from_utf8(&encoding_pem)
-        .map_err(|e| format!("Encoding key PEM is not valid UTF-8: {e}"))?;
-
-    let encoding_key = EncodingKey::from_ec_pem(&encoding_pem).map_err(|e| {
-        error!("Failed to create EncodingKey: {:?}", e);
-        LoadKeysError::InvalidKeyFormat
-    })?;
-
-    debug!("Attempting to create DecodingKey from PEM contents");
-    let decoding_pem = std::fs::read(decoding_key_path)?;
-    let decoding_pem_str = std::str::from_utf8(&decoding_pem)
-        .map_err(|e| format!("Decoding key PEM is not valid UTF-8: {e}"))?;
-
-    let decoding_key = DecodingKey::from_ec_pem(&decoding_pem).map_err(|e| {
-        error!("Failed to create DecodingKey: {:?}", e);
-        LoadKeysError::InvalidKeyFormat
-    })?;
-
-    // Load the same EC key material as p256 type for CWT signing/verification,
-    // plus the RFC 7638 thumbprint kid. Shared with `src/bin/seed-test-user.rs`
-    // via `authnz_rs::keys::load_cwt_keys` so both binaries derive identical
-    // CWT keys/kid from the same encoding/decoding key PEMs. The verifying
-    // key comes from `decoding_pem_str` (not derived from the signing key)
-    // and is checked against it — a mismatched pair errors out here rather
+    let encoding_pem = std::fs::read_to_string(encoding_key_path)
+        .map_err(|e| format!("ENCODING_KEY_PATH: cannot read {encoding_key_path}: {e}"))?;
+    debug!("Loading EC decoding key from: {}", decoding_key_path);
+    let decoding_pem = std::fs::read_to_string(decoding_key_path)
+        .map_err(|e| format!("DECODING_KEY_PATH: cannot read {decoding_key_path}: {e}"))?;
+    // Shared with `src/bin/seed-test-user.rs` via `authnz_rs::keys::load_cwt_keys`
+    // so both binaries derive identical CWT keys/kid from the same PEMs. The
+    // verifying key comes from the decoding PEM (not derived from the signing
+    // key) and is checked against it: a mismatched pair errors out here rather
     // than silently minting tokens nothing can verify.
     let (cwt_signing_key, cwt_verifying_key, cwt_kid) =
-        keys::load_cwt_keys(encoding_pem_str, decoding_pem_str)?;
+        keys::load_cwt_keys(&encoding_pem, &decoding_pem)?;
     let cwt_keys = load_key_set(cwt_verifying_key, cwt_kid.clone(), verify_only_key_paths)?;
-
     debug!("Successfully loaded EC keys");
-    Ok((
-        signing_key,
-        encoding_key,
-        decoding_key,
-        cwt_signing_key,
-        cwt_keys,
-        cwt_kid,
-    ))
+    Ok((cwt_signing_key, cwt_keys, cwt_kid))
+}
+
+/// The key fields only test builds carry (`AppState::encoding_key` and
+/// the rest): a fresh key, since a test build's `main` never runs.
+#[cfg(test)]
+fn test_only_token_keys() -> (
+    EncodingKey,
+    DecodingKey,
+    Arc<p256::ecdsa::SigningKey>,
+    Vec<u8>,
+) {
+    use p256::elliptic_curve::Generate;
+    use p256::pkcs8::EncodePrivateKey;
+    let key = p256::ecdsa::SigningKey::generate();
+    let der = key.to_pkcs8_der().expect("a fresh key encodes");
+    let kid = keys::thumbprint_kid(key.verifying_key()).expect("a fresh key has a kid");
+    (
+        EncodingKey::from_ec_der(der.as_bytes()),
+        DecodingKey::from_secret(&[]),
+        Arc::new(key),
+        kid,
+    )
 }
 
 /// The CWT key set (#107): the current key, plus one verify-only key per
@@ -1805,42 +1804,115 @@ fn load_key_set(
 }
 
 /// The token signers (#208) from `TOKEN_SIGNER`, `TOKEN_SIGNER_KMS_KEY_ARN`
-/// and the canary lists. With a KMS key, its public half joins `cwt_keys` as
-/// verify-only (Phase 1) and a self-test signature is made. Neither a key that
-/// cannot be read nor a failed self-test stops startup in `pem` mode: the
-/// first publishes nothing and turns the canary off, the second leaves the
-/// key published and fails only the canary's mints. Both log an error.
+/// and the canary lists, and the key set they publish. `pem`: the ES256 pair
+/// signs and heads the set; with a KMS key, its public half joins the set
+/// verify-only (Phase 1) and a self-test signature is made. Neither a key
+/// that cannot be read nor a failed self-test stops startup in `pem` mode:
+/// the first publishes nothing and turns the canary off, the second leaves
+/// the key published and fails only the canary's mints. Both log an error.
+/// `kms`: [`build_kms_signers`].
 async fn token_signers(
-    es256: &Arc<p256::ecdsa::SigningKey>,
-    kid: &[u8],
-    cwt_keys: &mut keys::KeySet,
-) -> Result<
-    (
-        Arc<authnz_rs::token_signer::TokenSigners>,
-        authnz_rs::token_signer::SignerConfig,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let config = authnz_rs::token_signer::SignerConfig::parse(|k| env::var(k).ok())
-        .map_err(|e| format!("Token signer config: {e}"))?;
+    settings: &ServerSettings,
+    config: &authnz_rs::token_signer::SignerConfig,
+) -> Result<(Arc<authnz_rs::token_signer::TokenSigners>, keys::KeySet), Box<dyn std::error::Error>>
+{
+    use authnz_rs::token_signer::{LOG_TARGET, Mode};
     let connect = |arn: String| async move {
         let client = aws_sdk_kms::Client::new(&db::aws_config().await);
         authnz_rs::kms_signer::MlDsa87KmsSigner::connect(client, &arn)
             .await
             .map(|signer| Arc::new(signer) as Arc<dyn authnz_rs::token_signer::CanaryKey>)
     };
-    let hold = late_key_hold();
-    let signers = build_token_signers(
-        &config,
-        es256,
-        kid,
-        cwt_keys,
-        connect,
-        canary_key_backoff,
-        hold,
-    )
-    .await?;
-    Ok((signers, config))
+    let verify_only = env::var("VERIFY_ONLY_KEY_PATHS").ok();
+    match config.mode {
+        Mode::Pem => {
+            let (Some(encoding), Some(decoding)) =
+                (&settings.encoding_key_path, &settings.decoding_key_path)
+            else {
+                return Err("ENCODING_KEY_PATH and DECODING_KEY_PATH are required \
+                            unless TOKEN_SIGNER=kms"
+                    .into());
+            };
+            let (es256, mut cwt_keys, kid) =
+                load_pem_token_keys(encoding, decoding, verify_only.as_deref())?;
+            let signers = build_token_signers(
+                config,
+                &Arc::new(es256),
+                &kid,
+                &mut cwt_keys,
+                connect,
+                canary_key_backoff,
+                late_key_hold(),
+            )
+            .await?;
+            Ok((signers, cwt_keys))
+        }
+        Mode::Kms => {
+            if settings.encoding_key_path.is_some() || settings.decoding_key_path.is_some() {
+                log::info!(target: LOG_TARGET,
+                    "ENCODING_KEY_PATH / DECODING_KEY_PATH are not read under TOKEN_SIGNER=kms"
+                );
+            }
+            build_kms_signers(config, verify_only.as_deref(), connect).await
+        }
+    }
+}
+
+/// `TOKEN_SIGNER=kms` (the switch, Phase 2): the KMS key signs every token
+/// and is the only key in the set, so no ES256 token verifies (the hard
+/// cutover). Startup fails when `VERIFY_ONLY_KEY_PATHS` is set (each is an
+/// ES256 key), when the key cannot be read, and when its self-test
+/// signature fails: there is no other key to sign with.
+async fn build_kms_signers<C, F>(
+    config: &authnz_rs::token_signer::SignerConfig,
+    verify_only_key_paths: Option<&str>,
+    connect: C,
+) -> Result<(Arc<authnz_rs::token_signer::TokenSigners>, keys::KeySet), Box<dyn std::error::Error>>
+where
+    C: Fn(String) -> F,
+    F: std::future::Future<Output = Result<Arc<dyn authnz_rs::token_signer::CanaryKey>, String>>,
+{
+    use authnz_rs::token_signer::{LOG_TARGET, TokenSigners};
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    if verify_only_key_paths.is_some_and(|v| !v.trim().is_empty()) {
+        return Err(
+            "VERIFY_ONLY_KEY_PATHS: no ES256 key verifies under TOKEN_SIGNER=kms \
+                    (the hard cutover); unset it"
+                .into(),
+        );
+    }
+    let arn = config
+        .kms_key_arn
+        .clone()
+        .ok_or("TOKEN_SIGNER=kms needs TOKEN_SIGNER_KMS_KEY_ARN")?;
+    let key = connect(arn).await.map_err(|e| {
+        log::error!(target: LOG_TARGET,
+            "ML-DSA-87 KMS key unavailable ({e}): TOKEN_SIGNER=kms does not start without it"
+        );
+        format!("TOKEN_SIGNER=kms: the KMS key could not be read ({e})")
+    })?;
+    match key.self_test().await {
+        Ok(took) => log::info!(target: LOG_TARGET,
+            "ML-DSA-87 KMS self-test passed in {} ms",
+            took.as_millis()
+        ),
+        Err(e) => {
+            log::error!(target: LOG_TARGET,
+                "ML-DSA-87 KMS self-test failed ({e}): TOKEN_SIGNER=kms does not start"
+            );
+            return Err(format!("TOKEN_SIGNER=kms: the KMS key's self-test failed ({e})").into());
+        }
+    }
+    let set = keys::KeySet::with_current(
+        keys::VerifyKey::ml_dsa_87(key.public_key().to_vec())?,
+        key.kid().to_vec(),
+    );
+    log::info!(target: LOG_TARGET,
+        "Token signer: kms; ML-DSA-87 KMS key kid={} signs every token",
+        b64.encode(key.kid())
+    );
+    Ok((Arc::new(TokenSigners::kms(key)), set))
 }
 
 /// The edge (edge.rs) around `app`. Outermost last: response headers go on
@@ -1962,11 +2034,7 @@ where
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     if config.mode == Mode::Kms {
-        return Err(
-            "TOKEN_SIGNER=kms: this build signs with the PEM key only (the switch \
-                    also needs ML-DSA-87 id_tokens, not built yet)"
-                .into(),
-        );
+        return Err("TOKEN_SIGNER=kms: the key set and signers are build_kms_signers'".into());
     }
     let Some(arn) = &config.kms_key_arn else {
         log::info!(target: authnz_rs::token_signer::LOG_TARGET, "Token signer: pem, no ML-DSA-87 key");
@@ -2326,7 +2394,8 @@ mod tests {
         ));
         let es256 = Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256));
 
-        // `kms` mode is refused by this build, before any connection.
+        // This is the `pem` builder: `kms` mode is refused, before any
+        // connection (build_kms_signers builds it).
         let mut set = fresh_set();
         let kms_mode = config(&[(ENV_TOKEN_SIGNER, "kms"), (ENV_KMS_KEY_ARN, ARN)]);
         assert!(
@@ -3583,7 +3652,7 @@ pub(crate) mod test_helpers {
         AppState {
             webauthn,
             db_store,
-            signing_key: Arc::new(signing_key),
+            signing_key: Some(Arc::new(signing_key)),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(decoding_key),
             token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(

@@ -1019,7 +1019,13 @@ pub async fn finish_register(
                 user_unique_id: user_id,
                 credential_id,
             };
-            let envelope = AttestationEnvelope::new(envelope_payload, &app_state);
+            let envelope = match AttestationEnvelope::new(envelope_payload, &app_state).await {
+                Ok(envelope) => envelope,
+                Err(e) => {
+                    error!("Registration envelope could not be signed: {e}");
+                    return Err(WebauthnError::Registered);
+                }
+            };
 
             // The account token carries the same Arkavo custom claims as the
             // auth token: a just-registered client holds only this token and
@@ -1641,19 +1647,37 @@ struct AttestationEnvelope {
 }
 
 impl AttestationEnvelope {
-    fn new(entity: EnvelopePayload, app_state: &AppState) -> Self {
+    /// `pem` mode: an ECDSA P-256 signature (DER) over the SHA-256 of the
+    /// payload's JSON, by `SIGN_KEY_PATH`'s key. `TOKEN_SIGNER=kms`: the KMS
+    /// key's ML-DSA-87 signature (4,627 bytes) over
+    /// [`authnz_rs::token_signer::ENVELOPE_CONTEXT`] then that JSON. No key
+    /// is published for either, and no client verifies it.
+    async fn new(
+        entity: EnvelopePayload,
+        app_state: &AppState,
+    ) -> Result<Self, crate::cwt::CwtError> {
         // EnvelopePayload is `{ user_id: Uuid, public_key: Base64UrlSafeData }`,
         // both of which serialize to JSON unconditionally — this only fails on
         // OOM, which is unrecoverable anyway.
         let payload_bytes =
             serde_json::to_vec(&entity).expect("EnvelopePayload always serializes to JSON");
-        let message = Sha256::digest(&payload_bytes);
-        let signature: Signature<NistP256> = app_state.signing_key.sign(&message);
-
-        Self {
+        let signature = match &app_state.signing_key {
+            Some(key) => {
+                let message = Sha256::digest(&payload_bytes);
+                let signature: Signature<NistP256> = key.sign(&message);
+                signature.to_der().as_bytes().to_vec()
+            }
+            None => {
+                app_state
+                    .token_signers
+                    .sign_envelope(&payload_bytes)
+                    .await?
+            }
+        };
+        Ok(Self {
             payload: entity,
-            signature: Base64UrlSafeData::from(signature.to_der().as_bytes().to_vec()),
-        }
+            signature: Base64UrlSafeData::from(signature),
+        })
     }
 }
 
