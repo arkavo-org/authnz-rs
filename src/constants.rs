@@ -254,6 +254,11 @@ pub const MARKET_DELETION_PACE_MILLIS: u64 = 250;
 /// is missing or not a number of seconds.
 pub const MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS: u64 = 5;
 
+/// How many `429`s in a row the startup backlog takes for one account
+/// before it stops, as for any failure every call would meet (a limit that
+/// never lifts, such as a block in front of the market).
+pub const MARKET_DELETION_MAX_CONSECUTIVE_429: u32 = 10;
+
 /// The longest `Retry-After` the deletion signal honours.
 pub const MARKET_DELETION_RETRY_AFTER_MAX_SECONDS: u64 = 300;
 

@@ -947,4 +947,19 @@ async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
     assert_eq!(market.calls_for(&g.user_id), 1);
     assert_eq!(signal_of(&p, &f.user_id).await, Some(MarketSignal::Sent));
     assert_eq!(signal_of(&p, &g.user_id).await, Some(MarketSignal::Sent));
+    // A limit that never lifts stops the pass like an outage: ten 429s in a
+    // row, then the rest waits for the next start.
+    let (h, j) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[429; 10]);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [h.clone(), j.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&h.user_id), 10);
+    assert_eq!(market.calls_for(&j.user_id), 0);
+    assert_eq!(signal_of(&p, &h.user_id).await, None);
 }

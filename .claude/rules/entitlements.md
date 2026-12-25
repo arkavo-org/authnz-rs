@@ -306,12 +306,15 @@ arks (the read and prune) and the Arkavo app (register, sign out).
   `204` when it holds nothing) are logged as errors and tried again like
   any failure (`Signalled::NotAnAccount` lets the startup backlog skip a
   `404` instead of stopping at it).
-- **Paced** (`deletion::Pace`, one per `MarketSource`): calls go one at a
-  time, at least `MARKET_DELETION_PACE_MILLIS` (250) apart, because the
+- **Paced** (`deletion::Pace`, one per `MarketSource`): calls start at
+  least `MARKET_DELETION_PACE_MILLIS` (250) apart, at most four a second
+  (they may overlap while waiting for answers), because the
   market limits each client network (20 a second, bursts of 60) and the
   subscription lookups share that allowance. A `429` holds every later
   call for its `Retry-After` (seconds; default 5, at most 300) and is
-  `Signalled::TooMany`, never a skip or the end of the backlog.
+  `Signalled::TooMany`, never a skip or the end of the backlog, unless
+  `MARKET_DELETION_MAX_CONSECUTIVE_429` (10) come in a row for one account:
+  then the backlog stops, left for the next start.
 - **Order**: set `MARKET_DELETION_TOKEN` only once the market's `DELETE`
   route is live. Before, it answers 405, retried until abandoned. When and how often: `account.rs` (see
   `account-deletion.md`). Contract: arkavo-com/market

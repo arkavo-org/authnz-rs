@@ -55,8 +55,8 @@ use crate::apple_tokens::{AppleTokenError, AppleTokens};
 use crate::constants::{
     ACCOUNT_DELETION_COMPLETES_WITHIN_SECONDS, ACCOUNT_DELETION_GRACE_SECONDS,
     ACCOUNT_DELETION_RETRY_SECONDS, ACCOUNT_DELETION_TOKEN_MAX_AGE_SECONDS,
-    MARKET_DELETION_SIGNAL_DELAY_SECONDS, MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS,
-    MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS,
+    MARKET_DELETION_MAX_CONSECUTIVE_429, MARKET_DELETION_SIGNAL_DELAY_SECONDS,
+    MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS, MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS,
 };
 use crate::db::{
     AccountDeletion, DeletionState, DynamoDBError, DynamoDBStore, MarketSignal, Tombstoned,
@@ -764,11 +764,12 @@ fn split_due(
         .partition(|d| now < d.deleted_at + timing.give_up)
 }
 
-/// One call each, one at a time, paced (`market::deletion::Pace`). A
+/// One call each, in turn, paced (`market::deletion::Pace`). A
 /// failure every call would meet (the market down, or refusing identity's
 /// token) stops the rest until the next startup; a `404`, this account's
 /// alone, is skipped and left for the next startup, so one never holds back
-/// the others; a `429` waits out its `Retry-After` and calls again.
+/// the others; a `429` waits out its `Retry-After` and calls again, at
+/// most [`MARKET_DELETION_MAX_CONSECUTIVE_429`] times in a row.
 pub(crate) async fn signal_earlier(
     db: &DynamoDBStore,
     source: &MarketSource,
@@ -780,13 +781,15 @@ pub(crate) async fn signal_earlier(
         };
         // A `429` is the market's limit, not a failure: the pace already
         // holds every call for its `Retry-After`, then the same account goes
-        // again. The pass neither skips it nor ends.
-        let answer = loop {
-            match source.signal_deletion(&d.user_id).await {
-                Signalled::TooMany => continue,
-                other => break other,
+        // again, neither skipped nor ending the pass, unless the limit never
+        // lifts (`MARKET_DELETION_MAX_CONSECUTIVE_429` in a row).
+        let mut answer = Signalled::TooMany;
+        for _ in 0..MARKET_DELETION_MAX_CONSECUTIVE_429 {
+            answer = source.signal_deletion(&d.user_id).await;
+            if answer != Signalled::TooMany {
+                break;
             }
-        };
+        }
         match answer {
             Signalled::Done => {}
             Signalled::NotAnAccount => continue,

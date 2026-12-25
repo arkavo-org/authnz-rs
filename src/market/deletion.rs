@@ -12,9 +12,10 @@
 //!   repeated.
 //! - `401` is a wrong token (identity's fault and every account's), `404` an
 //!   id that is not an account id, `503` not finished; each is tried again.
-//! - **Paced** ([`Pace`]): one call at a time per process, at least
-//!   [`MARKET_DELETION_PACE_MILLIS`] apart, and a `429` holds every later
-//!   call for its `Retry-After`. The market limits each client network, and
+//! - **Paced** ([`Pace`]): calls start at least
+//!   [`MARKET_DELETION_PACE_MILLIS`] apart per process (at most four a
+//!   second; they may overlap while one waits for its answer), and a `429`
+//!   holds every later call for its `Retry-After`. The market limits each client network, and
 //!   identity's subscription lookups share that allowance.
 //!
 //! When the call is made, and how often, is `account.rs`'s
@@ -68,8 +69,9 @@ impl DeletionToken {
 }
 
 /// When the next deletion signal may be sent. Shared by every call of one
-/// [`MarketSource`]; the lock is held while waiting, so calls go one at a
-/// time, in turn.
+/// [`MarketSource`]; the lock is held while waiting for the turn (not
+/// for the answer), so calls start in turn, a gap apart: the market's
+/// limit counts starts.
 #[derive(Debug)]
 pub(crate) struct Pace {
     next: tokio::sync::Mutex<tokio::time::Instant>,
