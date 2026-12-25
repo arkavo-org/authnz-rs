@@ -104,7 +104,11 @@ impl MuSigner for KmsMu {
                 .send()
                 .await
                 .map_err(|e| {
-                    error!("ML-DSA-87 KMS sign failed: {}", kms_failure("Sign", &e));
+                    error!(
+                        target: crate::token_signer::LOG_TARGET,
+                        "ML-DSA-87 KMS sign failed: {}",
+                        kms_failure("Sign", &e)
+                    );
                     log::debug!(
                         "ML-DSA-87 KMS sign failed: {}",
                         aws_sdk_kms::error::DisplayErrorContext(&e)
@@ -147,13 +151,22 @@ where
         _ => "failed",
     };
     // An error code is an identifier; anything else is left out.
-    let code = e
-        .code()
-        .filter(|c| c.len() <= 64 && c.chars().all(|ch| ch.is_ascii_alphanumeric()));
+    let code = e.code().filter(|c| is_identifier(c));
     match code {
         Some(code) => format!("{call}: {class} ({code})"),
         None => format!("{call}: {class}"),
     }
+}
+
+/// Whether KMS's text `s` is a bare identifier (an error code, a key spec):
+/// 1 to 64 ASCII letters, digits and `_`. Only such text goes in a log line.
+fn is_identifier(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// KMS's name for a key's spec or usage, if it is an identifier.
+fn named(s: Option<&str>) -> &str {
+    s.filter(|s| is_identifier(s)).unwrap_or("another type")
 }
 
 /// The token signer whose private key is in KMS.
@@ -201,14 +214,14 @@ impl MlDsa87KmsSigner {
         use aws_sdk_kms::types::{KeySpec, KeyUsageType, SigningAlgorithmSpec};
         if out.key_spec() != Some(&KeySpec::MlDsa87) {
             return Err(format!(
-                "the KMS key is {:?}, not ML_DSA_87",
-                out.key_spec()
+                "the KMS key is {}, not ML_DSA_87",
+                named(out.key_spec().map(|k| k.as_str()))
             ));
         }
         if out.key_usage() != Some(&KeyUsageType::SignVerify) {
             return Err(format!(
-                "the KMS key's usage is {:?}, not SIGN_VERIFY",
-                out.key_usage()
+                "the KMS key's usage is {}, not SIGN_VERIFY",
+                named(out.key_usage().map(|k| k.as_str()))
             ));
         }
         if !out
@@ -263,7 +276,10 @@ impl MlDsa87KmsSigner {
         if signature.len() != ML_DSA_87_SIGNATURE_BYTES
             || !mldsa87_verifies(&self.public_key, message, &signature)
         {
-            error!("ML-DSA-87 KMS signature does not verify under the key's public half");
+            error!(
+                target: crate::token_signer::LOG_TARGET,
+                "ML-DSA-87 KMS signature does not verify under the key's public half"
+            );
             return Err(SignError::BadSignature);
         }
         Ok(signature)
@@ -412,6 +428,8 @@ mod tests {
             ),
             ("SomethingNew", "GetPublicKey: refused (SomethingNew)"),
             ("not a code: arn:aws:iam::1", "GetPublicKey: refused"),
+            ("", "GetPublicKey: refused"),
+            (&"A".repeat(65), "GetPublicKey: refused"),
         ] {
             let line = kms_failure("GetPublicKey", &refusal(code));
             assert_eq!(line, want);
@@ -420,6 +438,14 @@ mod tests {
                 "{line}"
             );
         }
+        let long = "A".repeat(64);
+        assert_eq!(
+            kms_failure("GetPublicKey", &refusal(&long)),
+            format!("GetPublicKey: refused ({long})")
+        );
+        assert_eq!(named(Some("ML_DSA_65")), "ML_DSA_65");
+        assert_eq!(named(Some("ML-DSA 65; arn:aws")), "another type");
+        assert_eq!(named(None), "another type");
         let slow = SdkError::<GetPublicKeyError, ()>::timeout_error("deadline");
         assert_eq!(kms_failure("Sign", &slow), "Sign: timeout");
     }
