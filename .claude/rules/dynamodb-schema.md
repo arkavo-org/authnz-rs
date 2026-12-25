@@ -83,7 +83,12 @@ paths:
   attribute_not_exists(market_signal)`. No `username`, so it is not in `username-index`.
   `get_user_by_id` / `get_user_by_name` read a tombstone as absent. **Every
   write to this table is conditional on `LIVE_ROW`** (same expression), so
-  nothing lands on a tombstone or recreates a deleted row.
+  nothing lands on a tombstone or recreates a deleted row. **`user_id` and
+  `deleted_at` are read outside identity** (the catalog node's deletion
+  job, `GetItem` projected to those two;
+  [docs/account-deletion-lookup.md](docs/account-deletion-lookup.md)): never
+  rename or retype them, never delete a row of this table, never give it a
+  TTL.
 - **activity_secret** (Map, optional; 0.45.0, #172): the account's sealed
   activity-log secret: `wrapped_dek`, `nonce`, `ciphertext` (all Binary).
   Written once, on first use, under `LIVE_ROW AND

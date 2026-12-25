@@ -963,3 +963,57 @@ async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
     assert_eq!(market.calls_for(&j.user_id), 0);
     assert_eq!(signal_of(&p, &h.user_id).await, None);
 }
+
+/// The catalog node's deletion job (docs/account-deletion-lookup.md) reads
+/// `user_id` (S) and `deleted_at` (N) by `GetItem`. A contract: renaming
+/// either, retyping it, or leaving `deleted_at` off a deleted account fails
+/// here.
+#[tokio::test]
+async fn the_deletion_jobs_lookup_reads_two_attributes() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[]).await;
+    let names =
+        |item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>| {
+            let mut n: Vec<_> = item.keys().cloned().collect();
+            n.sort();
+            n
+        };
+
+    // Live: the row is found, without `deleted_at`.
+    let live = p.store.deletion_job_lookup(&uid).await.expect("a live row");
+    assert_eq!(names(&live), ["user_id"]);
+    assert_eq!(
+        live["user_id"].as_s().unwrap(),
+        &uid.hyphenated().to_string()
+    );
+
+    let before = chrono::Utc::now().timestamp();
+    let (st, body) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let after = chrono::Utc::now().timestamp();
+
+    // Deleted: `deleted_at` is there, a number, at once and after the sweep.
+    for step in ["accepted", "completed"] {
+        if step == "completed" {
+            p.store
+                .complete_account_deletion(&uid, after)
+                .await
+                .unwrap();
+        }
+        let gone = p
+            .store
+            .deletion_job_lookup(&uid)
+            .await
+            .expect("the tombstone");
+        assert_eq!(names(&gone), ["deleted_at", "user_id"], "{step}");
+        let id = gone["user_id"].as_s().unwrap();
+        assert_eq!(id, &uid.to_string(), "{step}");
+        assert_eq!(id, &id.to_lowercase(), "{step}: lowercase");
+        let at: i64 = gone["deleted_at"].as_n().unwrap().parse().unwrap();
+        assert!((before..=after).contains(&at), "{step}: {at}");
+    }
+
+    // Never an account: no item.
+    assert!(p.store.deletion_job_lookup(&Uuid::new_v4()).await.is_none());
+}

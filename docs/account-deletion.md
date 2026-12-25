@@ -113,9 +113,15 @@ removes what it holds for it, such as an open Game Pass request and its
 payment link. Identity tries until the market confirms, for up to 7 days.
 The status endpoint does not wait for it.
 
-**Kept:** a tombstone holding the random account id, the deletion id, its
+**At the catalog node's next daily run**: the node's deletion job finds
+the account deleted and erases its published catalog and recordings. It
+looks up the account's tombstone ([account-deletion-lookup.md](account-deletion-lookup.md));
+identity sends nothing. The status endpoint does not report it.
+
+**Kept, forever:** a tombstone holding the random account id, the deletion id, its
 status and timestamps, and whether the market was told. It holds no personal data; it is what makes the
-account's old tokens fail and what the status endpoint reads. App Attest
+account's old tokens fail, what the status endpoint reads and what the
+catalog node's deletion job looks up. App Attest
 registration counters (keyed by device key, not by account) are kept for abuse
 prevention.
 
