@@ -90,9 +90,10 @@ credential (128 random bits), so keep it private.
 - No new token is issued for another service to check on its own: game,
   owner-KAS, activity-log and DeviceCheck tokens. A token the account held
   before the deletion may still work at a service that accepts identity's
-  tokens without asking identity, until it expires, within an hour. Such a
-  service can check the account itself: `GET /entities/:id` answers 404
-  once it is deleted.
+  tokens without asking identity, until it expires, within an hour. What
+  such a service already issued on it, such as a key to play media, lasts
+  as long as that service's own lease for it. Such a service can check the
+  account itself: `GET /entities/:id` answers 404 once it is deleted.
 - The age range and location the platform reads by reference
   (`GET /facts/:facts_id`) are no longer served. Their encrypted copies
   expire with the sign-in token that named them, within an hour.
@@ -188,9 +189,11 @@ it expires.
 the moderation service (arks): each keeps the reporter's account id, their
 optional note and identity's signed statement of their account and handle,
 until 365 days after the report is resolved (an open report does not
-expire). A report is a safety record about someone else's content, and a
-moderator may still need it after the reporter leaves, so deletion does not
-remove it (owner decision 2026-12-26).
+expire). Reports about the person's own content are kept the same way. A
+report is a safety record about someone's content, and a moderator may
+still need it after either person leaves, so deletion does not remove it
+(owner decision 2026-12-26). The moderation service's suspension and
+takedown records are separate and are never deleted.
 
 **Not changed.** Deleting the account cancels no subscription and refunds
 no purchase. An App Store subscription keeps billing through Apple until
