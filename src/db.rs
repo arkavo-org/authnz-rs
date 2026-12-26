@@ -23,6 +23,7 @@ mod passkeys;
 mod patreon_campaigns;
 mod patreon_links;
 mod publishing;
+mod publishing_approval;
 mod session;
 pub use account::{AccountDeletion, DeletionState, MarketSignal, Tombstoned};
 pub use activity::ActivitySecret;
@@ -45,6 +46,7 @@ pub use passkeys::PasskeyLinked;
 pub(crate) use patreon_links::PATREON_PROVIDER;
 pub use patreon_links::PatreonLinkWrite;
 pub use publishing::{PublishingSuspension, SuspensionLift, SuspensionSet};
+pub use publishing_approval::{ApprovalGrant, ApprovalRecord, ApprovalRevocation, ApprovalState};
 pub use session::{Session, SessionOpened};
 
 /// The handle a new account with `username` is issued:
@@ -855,6 +857,50 @@ impl DynamoDBStore {
             Some(item) if item.contains_key("retired_at") => HandleRowState::Retired,
             Some(_) => HandleRowState::Issued,
         })
+    }
+
+    /// The kind of row `handle` has and the owner it records, if any. A
+    /// row written before handles recorded their owner (0.27.1) has none.
+    /// Unlike [`Self::get_handle_owner`], an owner without a `did` counts.
+    /// Strongly consistent.
+    pub async fn handle_row_owner(
+        &self,
+        handle: &str,
+    ) -> Result<(HandleRowState, Option<Uuid>), DynamoDBError> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.handles_table)
+            .key("handle", AttributeValue::S(handle.to_lowercase()))
+            .projection_expression("handle, retired_at, user_id")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
+        Ok(match result.item {
+            None => (HandleRowState::Absent, None),
+            Some(item) if item.contains_key("retired_at") => (HandleRowState::Retired, None),
+            Some(item) => (
+                HandleRowState::Issued,
+                item.get("user_id")
+                    .and_then(|v| v.as_s().ok())
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+            ),
+        })
+    }
+
+    /// A handles row as written before handles recorded their owner: the
+    /// handle and a DID, no `user_id`.
+    #[cfg(test)]
+    pub(crate) async fn put_legacy_handle_row(&self, handle: &str, did: &str) {
+        self.client
+            .put_item()
+            .table_name(&self.handles_table)
+            .item("handle", AttributeValue::S(handle.to_lowercase()))
+            .item("did", AttributeValue::S(did.to_string()))
+            .send()
+            .await
+            .unwrap();
     }
 
     /// Point identity links at another table, to make their writes fail.

@@ -1,0 +1,846 @@
+//! The operator's publishing approval through its routes and the real mint
+//! paths, against DynamoDB Local. Every database test returns early unless
+//! `AUTHNZ_TEST_DYNAMODB_ENDPOINT` is set.
+
+use crate::AppState;
+use crate::app_store::{AppStoreConfig, Environment};
+use crate::constants::ENTITLEMENT_CREATOR_PUBLISH;
+use crate::cwt::ArkavoClaims;
+use crate::db::{AppStoreRecord, DynamoDBStore, GraceUpdate, PublishingSuspension, StateOutcome};
+use crate::oidc::AuthenticatedUser;
+use crate::patreon::PatreonState;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::routing::get;
+use axum::{Extension, Router};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// Allowlisted on `PUBLISHING_APPROVAL_CLIENT_IDS` by `test_helpers`.
+const APPROVER: &str = "publishing-approver";
+/// Allowlisted on `MODERATION_CLIENT_IDS` by `test_helpers`.
+const MODERATION: &str = "moderation";
+const PRODUCT: &str = "com.arkavo.ArkavoCreator.membership.monthly";
+
+#[test]
+fn a_moderation_client_may_not_approve() {
+    let moderation = vec![MODERATION.to_string()];
+    let err = super::approval_client_ids(Some("ops, moderation".into()), &moderation).unwrap_err();
+    assert!(err.contains("moderation"), "{err}");
+    assert_eq!(
+        super::approval_client_ids(Some(" ops ,".into()), &moderation).unwrap(),
+        vec!["ops".to_string()]
+    );
+    assert!(
+        super::approval_client_ids(None, &moderation)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_reason_is_a_ticket_reference_and_nothing_else() {
+    for ok in ["T-1", "SUP#1234", "zendesk:9876", "2026/12/26-a", "a.b_c"] {
+        assert_eq!(super::ticket_reference(Some(ok.into())).unwrap(), ok);
+    }
+    assert_eq!(
+        super::ticket_reference(Some("  T-2 ".into())).unwrap(),
+        "T-2"
+    );
+    for bad in [
+        None,
+        Some(String::new()),
+        Some("   ".into()),
+        Some("person@example.com".into()),
+        Some("approved after a call".into()),
+        Some("é".into()),
+        Some("x".repeat(crate::constants::APPROVAL_REASON_MAX_LEN + 1)),
+    ] {
+        assert!(super::ticket_reference(bad.clone()).is_err(), "{bad:?}");
+    }
+    assert!(
+        super::ticket_reference(Some("x".repeat(crate::constants::APPROVAL_REASON_MAX_LEN)))
+            .is_ok()
+    );
+}
+
+struct Fixture {
+    state: AppState,
+    store: Arc<DynamoDBStore>,
+    patreon: PatreonState,
+    user_id: Uuid,
+    handle: String,
+}
+
+impl Fixture {
+    async fn new() -> Option<Self> {
+        let store = Arc::new(crate::db::tests::local_store()?);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let (user_id, handle) = account(&store).await;
+        Some(Self {
+            state,
+            store,
+            patreon: crate::account_tests::patreon_off(),
+            user_id,
+            handle,
+        })
+    }
+
+    fn router(&self) -> Router {
+        Router::new()
+            .route(
+                "/admin/users/:id/publishing-approval",
+                get(super::get_publishing_approval)
+                    .put(super::put_publishing_approval)
+                    .delete(super::delete_publishing_approval),
+            )
+            .route("/admin/handles/:handle", get(super::get_handle_owner))
+            .route("/entities/:id", get(crate::entities::get_entity))
+            .layer(Extension(self.patreon.clone()))
+            .layer(Extension(self.state.clone()))
+    }
+
+    fn service_token(&self, client: &str) -> String {
+        let claims = ArkavoClaims::auth(&self.state.issuer, &format!("client:{client}"), 1, None)
+            .with_arkavo_roles(vec!["service-account".into()]);
+        crate::cwt::encode_for_header(
+            &crate::cwt::mint(&claims, &self.state.cwt_signing_key, &self.state.cwt_kid).unwrap(),
+        )
+    }
+
+    fn passkey_token(&self) -> String {
+        let claims = ArkavoClaims::auth(&self.state.issuer, &self.user_id.to_string(), 1, None);
+        crate::cwt::encode_for_header(
+            &crate::cwt::mint(&claims, &self.state.cwt_signing_key, &self.state.cwt_kid).unwrap(),
+        )
+    }
+
+    fn uri(&self) -> String {
+        format!("/admin/users/{}/publishing-approval", self.user_id)
+    }
+
+    fn approve_body(&self) -> Value {
+        json!({"handle": self.handle, "reason": "SUP-1", "adult_confirmed": true})
+    }
+
+    async fn approve(&self) {
+        let (s, v) = send(
+            &self.router(),
+            req(
+                "PUT",
+                self.uri(),
+                Some(&self.service_token(APPROVER)),
+                Some(self.approve_body()),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+
+    async fn revoke(&self) {
+        let (s, v) = send(
+            &self.router(),
+            req(
+                "DELETE",
+                self.uri(),
+                Some(&self.service_token(APPROVER)),
+                Some(json!({"reason": "SUP-2"})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    /// The claims a mint builds now: the row read once, as a sign-in does.
+    async fn minted(&self) -> crate::cwt::ArkavoUserClaims {
+        let row = self
+            .state
+            .db_store
+            .get_user_for_mint(&self.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::oidc::arkavo_user_claims(
+            &self.state,
+            &self.patreon,
+            &AuthenticatedUser::person(&row),
+        )
+        .await
+    }
+
+    async fn publishes(&self) -> bool {
+        has(&self.minted().await.derived_entitlements)
+    }
+
+    async fn suspend(&self) {
+        self.store
+            .set_publishing_suspension(
+                &self.user_id,
+                &PublishingSuspension {
+                    reason: "report upheld".into(),
+                    report_id: None,
+                    suspended_by: format!("client:{MODERATION}"),
+                    suspended_at: Utc::now().timestamp(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// An App Store Creator Membership on the account, active until
+    /// `expires_at`, under one transaction id per fixture.
+    async fn membership(&self, expires_at: i64) {
+        let otid = (self.user_id.as_u128() % 1_000_000_000_000).to_string();
+        let out = self
+            .store
+            .put_app_store_state(
+                &self.user_id,
+                &AppStoreRecord {
+                    original_transaction_id: otid,
+                    transaction_id: None,
+                    product_id: PRODUCT.into(),
+                    environment: Environment::Production,
+                    purchase_at: None,
+                    expires_at,
+                    grace_expires_at: None,
+                    revoked_at: None,
+                    last_signed_at: Utc::now().timestamp(),
+                    will_renew: None,
+                },
+                GraceUpdate::Keep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, StateOutcome::Applied);
+    }
+}
+
+/// A fresh account with its handle row, as registration leaves it.
+async fn account(store: &DynamoDBStore) -> (Uuid, String) {
+    let u = store
+        .create_user(
+            &format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            "did:key:z6Mkpublishingapproval",
+        )
+        .await
+        .unwrap();
+    store
+        .put_handle(&u.handle, &u.did, &u.user_id)
+        .await
+        .unwrap();
+    (u.user_id, u.handle)
+}
+
+fn has(entitlements: &[String]) -> bool {
+    entitlements
+        .iter()
+        .any(|e| e == ENTITLEMENT_CREATOR_PUBLISH)
+}
+
+fn token_has(token: &str) -> bool {
+    crate::publishing_tests::decode(token)
+        .custom
+        .arkavo_entitlements
+        .is_some_and(|e| has(&e))
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+fn req(method: &str, uri: String, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("X-Auth-Token", t);
+    }
+    match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    }
+}
+
+/// Every person token minted after the approval carries the publish value,
+/// and none minted after the revocation does. The registration token never
+/// does.
+#[tokio::test]
+async fn an_approval_shows_in_the_next_mint_of_each_token_and_a_revocation_stops_it() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    assert!(!f.publishes().await);
+    f.approve().await;
+
+    let user = f.minted().await;
+    assert!(has(&user.derived_entitlements));
+    // Never stored: the stored list is the one registration wrote.
+    assert!(!has(&user.entitlements));
+    assert!(!has(&f
+        .store
+        .get_user_entitlements(&f.user_id)
+        .await
+        .unwrap()));
+
+    // Passkey sign-in token.
+    let auth = crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+        .await
+        .unwrap();
+    assert!(token_has(&auth), "sign-in token");
+    // Session renewal, a passkey sign-in and the OIDC refresh grant build
+    // their claims with the rechecking builder from a fresh row read.
+    let row = f
+        .store
+        .get_user_for_mint(&f.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let renewed = crate::oidc::arkavo_user_claims_rechecking(
+        &f.state,
+        &f.patreon,
+        &AuthenticatedUser::person(&row),
+    )
+    .await;
+    assert!(has(&renewed.derived_entitlements), "renewal");
+    // OIDC access token.
+    let access = crate::oidc::mint_access_token(
+        &f.state,
+        &format!("arkavo:{}", f.user_id),
+        "opentdf",
+        Some(crate::oidc::AccessTokenExtras {
+            idp: "webauthn".into(),
+            arkavo_user: Some(user.clone()),
+            ..Default::default()
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(token_has(&access), "access token");
+    // DeviceCheck token.
+    let now = Utc::now().timestamp();
+    let vk = *p256::ecdsa::SigningKey::from(
+        &p256::SecretKey::from_bytes(&p256::FieldBytes::from([0x55u8; 32])).unwrap(),
+    )
+    .verifying_key();
+    let binding = crate::device_check::DeviceBinding {
+        device_id: "device-approval".into(),
+        user_id: f.user_id,
+        public_key: {
+            use p256::pkcs8::EncodePublicKey;
+            vk.to_public_key_der().unwrap().as_bytes().to_vec()
+        },
+        counter: 1,
+        app_id: "app".into(),
+        app_env: Some(crate::device_check::AppEnv::Production),
+        key_policy_verified: false,
+        validation_category: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let dc = crate::device_check::mint_assertion_token(&f.state, &binding, Some(&user), now)
+        .await
+        .unwrap();
+    assert!(token_has(&dc), "DeviceCheck token");
+    // The ~99-year registration token: never.
+    let cnf = crate::cwt::cnf_from_ed25519(&[6u8; 32], b"kid");
+    let reg = crate::authn::mint_registration_token(&f.state, &f.user_id, Some(&user), None, cnf)
+        .await
+        .unwrap();
+    assert!(!token_has(&reg), "registration token");
+    // The entity view derives it live.
+    let entity = format!("/entities/arkavo:{}", f.user_id);
+    let reader = f.service_token("entity-reader");
+    let (s, v) = send(&f.router(), req("GET", entity.clone(), Some(&reader), None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(
+        v["claims"]["arkavo_entitlements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == ENTITLEMENT_CREATOR_PUBLISH),
+        "{v}"
+    );
+
+    f.revoke().await;
+    assert!(!f.publishes().await);
+    let user = f.minted().await;
+    let auth = crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+        .await
+        .unwrap();
+    assert!(!token_has(&auth));
+    let (s, v) = send(&f.router(), req("GET", entity, Some(&reader), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        !v["claims"]["arkavo_entitlements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == ENTITLEMENT_CREATOR_PUBLISH),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn only_the_operator_client_approves_and_every_change_is_kept() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let app = f.router();
+    let uri = f.uri();
+    let body = f.approve_body();
+    let approver = f.service_token(APPROVER);
+
+    // No token ⇒ 401. The moderation client, the entitlements admin, the
+    // moderator admin and the person's own token ⇒ 403.
+    let (s, _) = send(&app, req("PUT", uri.clone(), None, Some(body.clone()))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    for token in [
+        f.service_token(MODERATION),
+        f.service_token("it"),
+        f.service_token("moderator-admin"),
+        f.passkey_token(),
+    ] {
+        let (s, _) = send(
+            &app,
+            req("PUT", uri.clone(), Some(&token), Some(body.clone())),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(&app, req("GET", uri.clone(), Some(&token), None)).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(
+            &app,
+            req(
+                "GET",
+                format!("/admin/handles/{}", f.handle),
+                Some(&token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    assert!(!f.publishes().await);
+
+    // The handle resolves to the account.
+    let (s, v) = send(
+        &app,
+        req(
+            "GET",
+            format!("/admin/handles/{}", f.handle.to_uppercase()),
+            Some(&approver),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"handle": f.handle, "user_id": f.user_id}));
+    let (s, _) = send(
+        &app,
+        req(
+            "GET",
+            "/admin/handles/nobody.example".into(),
+            Some(&approver),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Before any approval the view shows every source off.
+    let (s, v) = send(&app, req("GET", uri.clone(), Some(&approver), None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["approved"], false);
+    assert_eq!(v["handle"], f.handle);
+    assert_eq!(
+        v["sources"],
+        json!({"approval": false, "patreon": false, "app_store": false, "market": false})
+    );
+    assert_eq!(v["suspended"], false);
+    assert_eq!(v["publishing"], false);
+
+    // Each required field, and a reason that is not a ticket reference.
+    for bad in [
+        json!({"handle": f.handle, "reason": "SUP-1"}),
+        json!({"handle": f.handle, "reason": "SUP-1", "adult_confirmed": false}),
+        json!({"handle": f.handle, "adult_confirmed": true}),
+        json!({"handle": f.handle, "reason": "person@example.com", "adult_confirmed": true}),
+        json!({"handle": f.handle, "reason": "x".repeat(65), "adult_confirmed": true}),
+        json!({"reason": "SUP-1", "adult_confirmed": true}),
+        json!({"handle": "", "reason": "SUP-1", "adult_confirmed": true}),
+    ] {
+        let (s, v) = send(
+            &app,
+            req("PUT", uri.clone(), Some(&approver), Some(bad.clone())),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} {v}");
+    }
+    assert!(!f.publishes().await);
+
+    // Approve: 201, then a repeat keeps the first record (200).
+    let (s, v) = send(
+        &app,
+        req("PUT", uri.clone(), Some(&approver), Some(body.clone())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approved"], true);
+    assert_eq!(v["record"]["handle"], f.handle);
+    assert_eq!(v["record"]["reason"], "SUP-1");
+    assert_eq!(v["record"]["adult_confirmed"], true);
+    assert_eq!(v["record"]["granted_by"], format!("client:{APPROVER}"));
+    assert_eq!(v["sources"]["approval"], true);
+    assert_eq!(v["publishing"], true);
+    let first_at = v["record"]["granted_at"].clone();
+    let (s, v) = send(
+        &app,
+        req(
+            "PUT",
+            uri.clone(),
+            Some(&approver),
+            Some(json!({"handle": f.handle, "reason": "SUP-9", "adult_confirmed": true})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["record"]["reason"], "SUP-1");
+    assert_eq!(v["record"]["granted_at"], first_at);
+
+    // Revocation needs a ticket reference too, and keeps the record.
+    let (s, _) = send(
+        &app,
+        req("DELETE", uri.clone(), Some(&approver), Some(json!({}))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = send(
+        &app,
+        req(
+            "DELETE",
+            uri.clone(),
+            Some(&approver),
+            Some(json!({"reason": "SUP-2"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["approved"], false);
+    assert_eq!(v["record"]["removed_by"], format!("client:{APPROVER}"));
+    assert_eq!(v["record"]["removal_reason"], "SUP-2");
+    assert_eq!(v["sources"]["approval"], false);
+    assert_eq!(v["publishing"], false);
+
+    // A new approval keeps the revoked record in the history.
+    let (s, v) = send(&app, req("PUT", uri.clone(), Some(&approver), Some(body))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, v2) = send(&app, req("GET", uri, Some(&approver), None)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v2, v);
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+    assert_eq!(v["history"][0]["removal_reason"], "SUP-2");
+
+    // An unknown account is 404.
+    let (s, _) = send(
+        &app,
+        req(
+            "GET",
+            format!("/admin/users/{}/publishing-approval", Uuid::new_v4()),
+            Some(&approver),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// The handle must be the account's: another account's handle, a handle
+/// nobody holds and a retired one are refused, and nothing is written.
+#[tokio::test]
+async fn a_handle_that_is_not_the_accounts_is_refused() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let app = f.router();
+    let approver = f.service_token(APPROVER);
+    let (_, other_handle) = account(&f.store).await;
+    for handle in [other_handle.clone(), "nobody.example".into()] {
+        let (s, v) = send(
+            &app,
+            req(
+                "PUT",
+                f.uri(),
+                Some(&approver),
+                Some(json!({"handle": handle, "reason": "SUP-1", "adult_confirmed": true})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    assert!(!f.publishes().await);
+    assert_eq!(
+        f.store
+            .get_publishing_approval(&f.user_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        crate::db::ApprovalState::default()
+    );
+    // A retired handle names nobody.
+    assert!(
+        f.store
+            .retire_handle_if_owned(&f.handle, &f.user_id, Utc::now().timestamp())
+            .await
+            .is_ok()
+    );
+    let (s, _) = send(
+        &app,
+        req("PUT", f.uri(), Some(&approver), Some(f.approve_body())),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_suspension_wins_over_an_approval() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    f.approve().await;
+    assert!(f.publishes().await);
+    f.suspend().await;
+    assert!(!f.publishes().await);
+    let (s, v) = send(
+        &f.router(),
+        req("GET", f.uri(), Some(&f.service_token(APPROVER)), None),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["sources"]["approval"], true);
+    assert_eq!(v["suspended"], true);
+    assert_eq!(v["publishing"], false);
+    f.store
+        .lift_publishing_suspension(&f.user_id)
+        .await
+        .unwrap();
+    assert!(f.publishes().await);
+}
+
+/// A membership bought later and an approval each grant on their own; the
+/// token carries the value once.
+#[tokio::test]
+async fn a_paid_source_and_an_approval_are_independent() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    f.state.app_store = Arc::new(Some(AppStoreConfig::for_tests(Vec::new())));
+    let now = Utc::now().timestamp();
+    f.approve().await;
+    f.membership(now + 3600).await;
+    let user = f.minted().await;
+    assert_eq!(
+        user.derived_entitlements
+            .iter()
+            .filter(|e| *e == ENTITLEMENT_CREATOR_PUBLISH)
+            .count(),
+        1
+    );
+    // Revoking the approval leaves the membership granting.
+    f.revoke().await;
+    assert!(f.publishes().await);
+    let (_, v) = send(
+        &f.router(),
+        req("GET", f.uri(), Some(&f.service_token(APPROVER)), None),
+    )
+    .await;
+    assert_eq!(v["sources"]["approval"], false);
+    assert_eq!(v["sources"]["app_store"], true);
+    assert_eq!(v["publishing"], true);
+    // The membership lapsing leaves an approval granting.
+    f.approve().await;
+    f.membership(now - 60).await;
+    assert!(f.publishes().await);
+    f.revoke().await;
+    assert!(!f.publishes().await);
+}
+
+/// With the operator list empty the feature is off: the routes refuse, and
+/// an approval already recorded grants nothing until the list is set again.
+#[tokio::test]
+async fn an_empty_operator_list_turns_approvals_off() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    f.approve().await;
+    assert!(f.publishes().await);
+    f.state.publishing_approval_client_ids = Arc::new(vec![]);
+    assert!(!f.publishes().await);
+    let (s, _) = send(
+        &f.router(),
+        req("GET", f.uri(), Some(&f.service_token(APPROVER)), None),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    f.state.publishing_approval_client_ids = Arc::new(vec![APPROVER.into()]);
+    assert!(f.publishes().await);
+}
+
+#[tokio::test]
+async fn deletion_removes_the_approval() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    f.approve().await;
+    f.revoke().await;
+    f.approve().await;
+    f.store
+        .tombstone_account(
+            &f.user_id,
+            &format!("{}.test", f.user_id),
+            Some(&f.handle),
+            Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.get_publishing_approval(&f.user_id).await.unwrap(),
+        None
+    );
+    let approver = f.service_token(APPROVER);
+    for method in ["GET", "PUT"] {
+        let body = (method == "PUT").then(|| f.approve_body());
+        let (s, _) = send(&f.router(), req(method, f.uri(), Some(&approver), body)).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{method}");
+    }
+}
+
+/// An approved owner's agents never get the value: authorize delegates
+/// from the stored list, which never holds it.
+#[tokio::test]
+async fn an_approval_is_never_delegable_to_an_agent() {
+    use crate::agent_plane_tests::{authorize_body, did_key, fresh_agent};
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    f.approve().await;
+    let user = f.minted().await;
+    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+        .await
+        .unwrap();
+    assert!(token_has(&cwt));
+    let app = crate::agent_plane_tests::router(f.state.clone());
+    let a = fresh_agent();
+    let mut body = authorize_body(&a, "", false);
+    body["entitlements"] = json!([ENTITLEMENT_CREATOR_PUBLISH]);
+    let (st, _) = send(
+        &app,
+        Request::post("/agents/authorize")
+            .header("X-Auth-Token", &cwt)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(
+        f.store
+            .get_agent_delegation(&did_key(&a))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An account from before handles recorded their owner: its handles row has
+/// no `user_id`, or it has no row. Its handle still resolves to it, through
+/// its own handle, and it can be approved; another account's name cannot.
+#[tokio::test]
+async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let app = f.router();
+    let approver = f.service_token(APPROVER);
+    let legacy = |store: Arc<DynamoDBStore>| async move {
+        let u = store
+            .create_user(
+                &format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkpublishingapprovallegacy",
+            )
+            .await
+            .unwrap();
+        (u.user_id, u.handle, u.did)
+    };
+    // A row without an owner, and no row at all.
+    let (with_row, row_handle, did) = legacy(f.store.clone()).await;
+    f.store.put_legacy_handle_row(&row_handle, &did).await;
+    let (no_row, bare_handle, _) = legacy(f.store.clone()).await;
+    for (id, handle) in [(with_row, &row_handle), (no_row, &bare_handle)] {
+        let (s, v) = send(
+            &app,
+            req(
+                "GET",
+                format!("/admin/handles/{handle}"),
+                Some(&approver),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["user_id"], json!(id));
+        let (s, v) = send(
+            &app,
+            req(
+                "PUT",
+                format!("/admin/users/{id}/publishing-approval"),
+                Some(&approver),
+                Some(json!({"handle": handle, "reason": "SUP-7", "adult_confirmed": true})),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["handle"], json!(handle));
+    }
+    // A legacy handle is not another account's to claim.
+    let (s, _) = send(
+        &app,
+        req(
+            "PUT",
+            f.uri(),
+            Some(&approver),
+            Some(json!({"handle": row_handle, "reason": "SUP-8", "adult_confirmed": true})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // A row that records an owner names only that owner, whatever the
+    // username lookup would say.
+    let (other, other_handle, other_did) = legacy(f.store.clone()).await;
+    f.store
+        .put_handle(&other_handle, &other_did, &f.user_id)
+        .await
+        .unwrap();
+    let (s, _) = send(
+        &app,
+        req(
+            "PUT",
+            format!("/admin/users/{other}/publishing-approval"),
+            Some(&approver),
+            Some(json!({"handle": other_handle, "reason": "SUP-9", "adult_confirmed": true})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}

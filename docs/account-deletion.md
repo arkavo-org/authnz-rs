@@ -71,7 +71,8 @@ credential (128 random bits), so keep it private.
 
 - The account record is deleted: passkeys, username, DID and DID log
   (`/dids/<username>/did.json` and `did.jsonl` return 404), entitlements,
-  any publishing suspension, the moderator role and its history, App Store
+  any publishing suspension, the moderator role and its history, any
+  publishing approval and its history (with the ticket references), App Store
   subscription state, the list of market.arkavo.com purchases, and the
   secret behind the account's activity-log pseudonyms. Without that secret,
   the person's activity-log entries can no longer be tied to the account.

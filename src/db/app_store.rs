@@ -114,6 +114,9 @@ pub struct PublishingState {
     /// The account's market.arkavo.com purchases (checkout session ids,
     /// sorted), from `market_links` (#141).
     pub market_links: Vec<String>,
+    /// An operator's publishing approval holds (`publishing_approval`, read
+    /// fail closed: absent, malformed or revoked is `false`).
+    pub approved: bool,
 }
 
 fn environment_str(e: Environment) -> &'static str {
@@ -911,7 +914,8 @@ impl DynamoDBStore {
         }
     }
 
-    /// The suspension and the App Store records of an account, from one
+    /// The suspension, the App Store records, the market links and the
+    /// publishing approval of an account, from one
     /// consistent read of its `credentials` row. `Ok(None)` when there is no
     /// live row. A record that cannot be read is left out (it grants nothing)
     /// and logged by transaction id; the others and the suspension still
@@ -926,10 +930,11 @@ impl DynamoDBStore {
             .get_item()
             .table_name(&self.credentials_table)
             .key("user_id", s(&user_id.to_string()))
-            .projection_expression("user_id, #ps, #as, #ml, deleted_at")
+            .projection_expression("user_id, #ps, #as, #ml, #pa, deleted_at")
             .expression_attribute_names("#ps", publishing::ATTR)
             .expression_attribute_names("#as", ATTR)
             .expression_attribute_names("#ml", super::market::ATTR)
+            .expression_attribute_names("#pa", super::publishing_approval::ATTR)
             .consistent_read(true)
             .send()
             .await
@@ -967,6 +972,7 @@ impl PublishingState {
             suspension,
             app_store,
             market_links: super::market::links_from_item(item)?,
+            approved: super::publishing_approval::is_approved_item(item),
         })
     }
 }
@@ -1535,6 +1541,7 @@ mod tests {
                 suspension: None,
                 app_store: vec![],
                 market_links: vec![],
+                approved: false,
             })
         );
 
@@ -1554,6 +1561,7 @@ mod tests {
                 suspension: Some(sus),
                 app_store: vec![r],
                 market_links: vec![],
+                approved: false,
             })
         );
         assert_eq!(

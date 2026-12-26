@@ -109,6 +109,7 @@ mod passkeys_tests;
 mod patreon;
 mod pq_tls;
 mod publishing;
+mod publishing_approval;
 #[cfg(test)]
 mod publishing_tests;
 #[cfg(test)]
@@ -501,6 +502,12 @@ pub struct AppState {
     /// (`MODERATOR_ADMIN_CLIENT_IDS`, #182). Never one of
     /// `moderation_client_ids` (startup fails). Empty ⇒ 403.
     pub moderator_admin_client_ids: Arc<Vec<String>>,
+    /// client_ids whose service CWTs may approve, revoke and read publishing
+    /// approvals at `/admin/users/:id/publishing-approval` and resolve
+    /// `/admin/handles/:handle` (`PUBLISHING_APPROVAL_CLIENT_IDS`). Never one
+    /// of `moderation_client_ids` (startup fails). Empty ⇒ 403, and recorded
+    /// approvals grant nothing.
+    pub publishing_approval_client_ids: Arc<Vec<String>>,
     /// Arkavo's Patreon campaign + qualifying tier IDs for the derived
     /// creator-publishing entitlement (`PATREON_PUBLISHER_CAMPAIGN_ID`,
     /// `PATREON_PUBLISHER_TIER_IDS`). `None` ⇒ never granted.
@@ -847,6 +854,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("MODERATOR_ADMIN_CLIENT_IDS").ok(),
         &moderation_client_ids,
     )?;
+    let publishing_approval_client_ids = publishing_approval::approval_client_ids(
+        env::var("PUBLISHING_APPROVAL_CLIENT_IDS").ok(),
+        &moderation_client_ids,
+    )?;
     let publisher = publishing::PublisherConfig::from_env();
     let app_store = app_store::AppStoreConfig::from_env();
     // The claims' audience is this identity's issuer.
@@ -938,6 +949,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_status_client_ids: Arc::new(agent_status_client_ids),
         moderation_client_ids: Arc::new(moderation_client_ids),
         moderator_admin_client_ids: Arc::new(moderator_admin_client_ids),
+        publishing_approval_client_ids: Arc::new(publishing_approval_client_ids),
         publisher: Arc::new(publisher),
         app_store: Arc::new(app_store),
         market: Arc::new(market),
@@ -1158,6 +1170,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(moderator::get_moderator)
                 .put(moderator::put_moderator)
                 .delete(moderator::delete_moderator),
+        )
+        // Admin: an operator's publishing approval, a source of the derived
+        // creator-publishing entitlement. Service CWT on
+        // PUBLISHING_APPROVAL_CLIENT_IDS, an operator's client only.
+        .route(
+            "/admin/users/:id/publishing-approval",
+            get(publishing_approval::get_publishing_approval)
+                .put(publishing_approval::put_publishing_approval)
+                .delete(publishing_approval::delete_publishing_approval),
+        )
+        .route(
+            "/admin/handles/:handle",
+            get(publishing_approval::get_handle_owner),
         )
         // App Store Creator Membership: bind a purchased subscription to the
         // caller and report its state. Auth CWT required.
@@ -3676,6 +3701,7 @@ pub(crate) mod test_helpers {
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
             moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
+            publishing_approval_client_ids: Arc::new(vec!["publishing-approver".into()]),
             publisher: Arc::new(None),
             app_store: Arc::new(None),
             market: Arc::new(None),

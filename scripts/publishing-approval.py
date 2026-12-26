@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Approve, revoke or show an account's publishing approval, by handle.
+
+Run on the identity host, where the server's env file is readable:
+
+    python3 scripts/publishing-approval.py show    <handle>
+    python3 scripts/publishing-approval.py approve <handle> --ticket SUP-123
+    python3 scripts/publishing-approval.py revoke  <handle> --ticket SUP-124
+
+`<handle>` is the account's full, permanent handle, never its username.
+`--ticket` is the support ticket reference stored as the reason: 1 to 64
+letters, digits or `. _ : # / -`. Never an email address or a sentence.
+
+Each command signs in as the operator's OIDC client (client_credentials),
+resolves the handle through `GET /admin/handles/:handle`, and shows what it
+found: handle, account id, the approval and its history, every source of
+the publishing entitlement, the suspension and what a token minted now
+carries. `approve` and `revoke` then ask for confirmation in the terminal
+(type the handle; for an approval, also confirm the person is 18 or older)
+before they change anything.
+
+The client is the first id on PUBLISHING_APPROVAL_CLIENT_IDS in the env
+file, or `--client`. Its secret is read from that file's
+OIDC_CLIENT_<TAG>_SECRET and sent in a request body, never on argv. Neither
+the secret nor the token is ever printed. The server is OIDC_ISSUER from the
+env file, or `--base-url`.
+
+With no --env-file and no AUTHNZ_ENV_FILE, the first readable candidate wins:
+
+    /etc/authnz-rs/production.env
+    <repo>/production/start.sh
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ENV_FILE_CANDIDATES = (
+    "/etc/authnz-rs/production.env",
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "production", "start.sh"
+    ),
+)
+TICKET = re.compile(r"^[A-Za-z0-9._:#/-]{1,64}$")
+HANDLE = re.compile(r"^[a-z0-9.-]{1,253}$")
+
+
+def default_env_file() -> str:
+    override = os.environ.get("AUTHNZ_ENV_FILE")
+    if override:
+        return override
+    for candidate in ENV_FILE_CANDIDATES:
+        if os.path.isfile(candidate):
+            return candidate
+    return ENV_FILE_CANDIDATES[0]
+
+
+def load_env_file(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :]
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            val = val.strip()
+            # A trailing comment on an unquoted value.
+            if val and val[0] not in ("'", '"') and " #" in val:
+                val = val.split(" #", 1)[0].rstrip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            out[key.strip()] = val
+    return out
+
+
+def secret_for_client(env: dict[str, str], client_id: str) -> str:
+    for key, val in env.items():
+        if key.startswith("OIDC_CLIENT_") and key.endswith("_ID") and val == client_id:
+            tag = key[len("OIDC_CLIENT_") : -len("_ID")]
+            secret = env.get(f"OIDC_CLIENT_{tag}_SECRET", "")
+            if not secret:
+                raise SystemExit(f"OIDC_CLIENT_{tag}_ID={client_id} but its _SECRET is empty")
+            return secret
+    raise SystemExit(f"no OIDC_CLIENT_<TAG>_ID={client_id} in the env file")
+
+
+def request(method: str, url: str, headers: dict[str, str], body: bytes | None):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def service_token(base: str, client_id: str, secret: str) -> str:
+    body = urllib.parse.urlencode(
+        {"grant_type": "client_credentials", "client_id": client_id, "client_secret": secret}
+    ).encode()
+    status, raw = request(
+        "POST",
+        f"{base}/oauth/token",
+        {"content-type": "application/x-www-form-urlencoded"},
+        body,
+    )
+    try:
+        data = json.loads(raw.decode() or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        data = {}
+    token = data.get("access_token") if isinstance(data, dict) else None
+    if status != 200 or not isinstance(token, str) or not token:
+        err = data.get("error") if isinstance(data, dict) else None
+        raise SystemExit(f"could not sign in as {client_id}: HTTP {status} {err or ''}".rstrip())
+    return token
+
+
+class Api:
+    def __init__(self, base: str, token: str):
+        self.base = base
+        self.token = token
+
+    def call(self, method: str, path: str, payload: dict | None = None):
+        headers = {"X-Auth-Token": self.token, "accept": "application/json"}
+        body = None
+        if payload is not None:
+            headers["content-type"] = "application/json"
+            body = json.dumps(payload).encode()
+        status, raw = request(method, self.base + path, headers, body)
+        text = raw.decode("utf-8", "replace")
+        try:
+            return status, json.loads(text)
+        except json.JSONDecodeError:
+            return status, text
+
+
+def fail(what: str, status: int, body) -> None:
+    raise SystemExit(f"{what}: HTTP {status} {body if isinstance(body, str) else json.dumps(body)}")
+
+
+def show(view: dict) -> None:
+    def when(t):
+        if not isinstance(t, int):
+            return "?"
+        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+    print(f"handle:      {view.get('handle')}")
+    print(f"account id:  {view.get('user_id')}")
+    rec = view.get("record")
+    if rec:
+        line = (
+            f"approval:    {'APPROVED' if view.get('approved') else 'revoked'}"
+            f" (ticket {rec.get('reason')}, by {rec.get('granted_by')} at {when(rec.get('granted_at'))}"
+            f", 18+ confirmed: {'yes' if rec.get('adult_confirmed') is True else 'no'})"
+        )
+        print(line)
+        if rec.get("removed_at") is not None:
+            print(
+                f"             revoked by {rec.get('removed_by')} at {when(rec.get('removed_at'))}"
+                f" (ticket {rec.get('removal_reason')})"
+            )
+    else:
+        print("approval:    none")
+    history = view.get("history") or []
+    if history:
+        print(f"history:     {len(history)} earlier record(s)")
+    sources = view.get("sources") or {}
+    shown = ", ".join(
+        f"{k}={'unknown' if v is None else ('yes' if v else 'no')}" for k, v in sources.items()
+    )
+    print(f"sources:     {shown}")
+    print(f"suspended:   {'yes' if view.get('suspended') else 'no'}")
+    publishing = view.get("publishing")
+    print(f"publishing:  {'unknown' if publishing is None else ('yes' if publishing else 'no')}")
+
+
+def confirm(prompt: str, expected: str) -> bool:
+    try:
+        answer = input(prompt)
+    except EOFError:
+        return False
+    return answer.strip() == expected
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=("show", "approve", "revoke"))
+    p.add_argument("handle")
+    p.add_argument("--ticket", help="the support ticket reference (approve, revoke)")
+    p.add_argument("--client", help="the operator's OIDC client id")
+    p.add_argument("--env-file", default=None)
+    p.add_argument("--base-url", help="the identity server (default: OIDC_ISSUER)")
+    args = p.parse_args()
+
+    handle = args.handle.strip().lower()
+    if not HANDLE.match(handle) or "." not in handle:
+        raise SystemExit("give the account's full handle (name.domain), not a username")
+    if args.command != "show":
+        if not args.ticket or not TICKET.match(args.ticket):
+            raise SystemExit(
+                "--ticket must be a ticket reference: 1 to 64 letters, digits or . _ : # / -"
+            )
+        if not sys.stdin.isatty():
+            raise SystemExit(f"{args.command} asks for confirmation: run it in a terminal")
+
+    env_file = args.env_file or default_env_file()
+    if not os.path.isfile(env_file):
+        raise SystemExit(f"env file not found: {env_file} (override with --env-file)")
+    env = load_env_file(env_file)
+    client_id = args.client or next(
+        (c.strip() for c in env.get("PUBLISHING_APPROVAL_CLIENT_IDS", "").split(",") if c.strip()),
+        None,
+    )
+    if not client_id:
+        raise SystemExit("no PUBLISHING_APPROVAL_CLIENT_IDS in the env file and no --client")
+    base = (args.base_url or env.get("OIDC_ISSUER", "")).rstrip("/")
+    if not base.startswith("https://") and not base.startswith("http://127.0.0.1"):
+        raise SystemExit("no https OIDC_ISSUER in the env file and no --base-url")
+
+    secret = secret_for_client(env, client_id)
+    token = service_token(base, client_id, secret)
+    del secret
+    api = Api(base, token)
+
+    status, owner = api.call("GET", f"/admin/handles/{urllib.parse.quote(handle, safe='')}")
+    if status == 404:
+        raise SystemExit(f"no account holds the handle {handle}")
+    if status != 200 or not isinstance(owner, dict):
+        fail("handle lookup", status, owner)
+    user_id = owner["user_id"]
+    path = f"/admin/users/{user_id}/publishing-approval"
+    status, view = api.call("GET", path)
+    if status != 200 or not isinstance(view, dict):
+        fail("approval lookup", status, view)
+    show(view)
+    if str(view.get("handle", "")).lower() != handle:
+        raise SystemExit(f"the account's handle is {view.get('handle')}, not {handle}: stopping")
+    if args.command == "show":
+        return 0
+
+    print()
+    if args.command == "approve":
+        if view.get("approved"):
+            print("already approved: nothing to do")
+            return 0
+        if not confirm(f"Approve {handle} to publish? Type the handle to confirm: ", handle):
+            print("not confirmed: nothing changed")
+            return 1
+        if not confirm("Has the person confirmed they are 18 or older? Type yes: ", "yes"):
+            print("not confirmed: nothing changed")
+            return 1
+        status, view = api.call(
+            "PUT", path, {"handle": handle, "reason": args.ticket, "adult_confirmed": True}
+        )
+        if status not in (200, 201) or not isinstance(view, dict):
+            fail("approval", status, view)
+    else:
+        if not view.get("approved"):
+            print("not approved: nothing to revoke")
+            return 0
+        if not confirm(f"Revoke {handle}'s approval? Type the handle to confirm: ", handle):
+            print("not confirmed: nothing changed")
+            return 1
+        status, view = api.call("DELETE", path, {"reason": args.ticket})
+        if status != 200 or not isinstance(view, dict):
+            fail("revocation", status, view)
+    print()
+    show(view)
+    print()
+    print("Tokens already issued keep their entitlement until they expire (at most about an hour).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
