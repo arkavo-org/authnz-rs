@@ -147,8 +147,9 @@ looks up the account's tombstone ([account-deletion-lookup.md](account-deletion-
 identity sends nothing. The status endpoint does not report it.
 
 **Kept, forever.** Apart from the retired handle's name, none of these
-holds the username, an email address or other contact detail, and the
-labels given to agents and Guardians are erased. Where one names the
+holds the username, an email address or other contact detail. The
+labels given to agents and Guardians are erased, but the free-text notes
+on a revoked agent's trust state (below) are kept. Where one names the
 account, it is by its random account id.
 
 - A tombstone holding the account id, the deletion id, its status and
@@ -165,8 +166,9 @@ account, it is by its random account id.
   id never passes to another account.
 - Revoked agent delegations and Guardians: the public key, the account id,
   the entitlements the agent held, its delegation chain and swarm id if it
-  had them, its trust state, and the times. A revoked key must never come
-  back as a fresh identity.
+  had them, its trust state (including any incident, evidence and
+  appraisal notes its owner or a Guardian wrote), and the times. A revoked
+  key must never come back as a fresh identity.
 - App Attest registration counters (keyed by device key, not by account),
   for abuse prevention.
 
