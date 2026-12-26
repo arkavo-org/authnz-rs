@@ -24,8 +24,18 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Largest `PUT` body.
-pub const MAX_BUNDLE_BYTES: usize = 8 * 1024;
+/// Largest `PUT` body: 16 KiB (8 KiB before 0.64.3, #208). The bundle
+/// carries a credential attestation, which an ML-DSA-87 key makes up to
+/// `MAX_ATTESTATION_BYTES_ML_DSA_87` (8,192 bytes, 10,923 in base64url);
+/// the record, the assertion and the JSON around them fit in the 4 KiB the
+/// assertion below leaves.
+pub const MAX_BUNDLE_BYTES: usize = 16 * 1024;
+
+const _: () = assert!(
+    MAX_BUNDLE_BYTES
+        >= crate::credential_attestation::MAX_ATTESTATION_BYTES_ML_DSA_87.div_ceil(3) * 4
+            + 4 * 1024
+);
 
 /// Largest `seq`: 2^53 − 1, so a JavaScript or JSON reader holds it exactly.
 pub const MAX_SEQ: u64 = (1 << 53) - 1;

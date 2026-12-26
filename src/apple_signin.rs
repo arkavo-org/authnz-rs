@@ -31,10 +31,8 @@
 //!   the `nonce` field in `ASAuthorizationAppleIDRequest`, then POSTs the
 //!   resulting id_token to `/oauth/apple/idtoken`. Server validates as above
 //!   and returns the persisted Arkavo identity record.
-//! - **OIDC authorize-with-Apple** (`GET /oauth/authorize?idp=apple&...`): the
-//!   relying party's OIDC `nonce` parameter is reused as the Apple nonce. The
-//!   id_token's `nonce` claim must match (raw or sha256_hex). This binds the
-//!   downstream OIDC nonce to the upstream Apple ceremony.
+//! - `GET /oauth/authorize` no longer accepts an Apple id_token (0.48.0): it
+//!   signs users in with a passkey only.
 //! - **Web callback** (`POST /oauth/apple/callback`): intentionally rejected
 //!   until full code-exchange + state-bound-nonce wiring is implemented. The
 //!   endpoint returns HTTP 501 with a clear error so misconfigured Apple
@@ -54,7 +52,6 @@ use crate::AppState;
 use crate::apple_tokens::{AppleTokens, apple_link_key};
 use crate::constants::{
     APPLE_ISSUER, APPLE_JWKS_CACHE_TTL_SECONDS, APPLE_JWKS_HTTP_TIMEOUT_SECS, APPLE_JWKS_URL,
-    APPLE_UNLINKS_PER_MINUTE,
 };
 use crate::oidc::AuthenticatedUser;
 use axum::Json;
@@ -217,7 +214,15 @@ impl AppleSigninError {
 
 impl IntoResponse for AppleSigninError {
     fn into_response(self) -> Response {
-        let mut response = (self.status(), self.to_string()).into_response();
+        // The details are for the log, never for the caller.
+        let body = match &self {
+            AppleSigninError::SessionError(e) => {
+                error!("Apple sign-in session error: {e}");
+                "session error".to_string()
+            }
+            other => other.to_string(),
+        };
+        let mut response = (self.status(), body).into_response();
         if let AppleSigninError::RateLimited(after) = self {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -225,29 +230,6 @@ impl IntoResponse for AppleSigninError {
             );
         }
         response
-    }
-}
-
-/// Unlinks per account in the current minute, in process
-/// ([`APPLE_UNLINKS_PER_MINUTE`]): each one scans `identity_links`.
-#[derive(Default)]
-pub struct UnlinkLimiter {
-    windows: std::sync::Mutex<std::collections::HashMap<Uuid, (i64, u32)>>,
-}
-
-impl UnlinkLimiter {
-    /// Count an unlink for `user_id` at `now`, or the seconds until it may
-    /// unlink again.
-    pub(crate) fn admit(&self, user_id: &Uuid, now: i64) -> Result<(), u64> {
-        const WINDOW: i64 = 60;
-        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (start, _)| now - *start < WINDOW);
-        let (start, count) = map.entry(*user_id).or_insert((now, 0));
-        if *count >= APPLE_UNLINKS_PER_MINUTE {
-            return Err((*start + WINDOW - now).max(1) as u64);
-        }
-        *count += 1;
-        Ok(())
     }
 }
 
@@ -265,7 +247,7 @@ pub struct AppleJwksCache {
     client_ids: Vec<String>,
     /// Reused HTTP client with a bounded total timeout. Built once so the
     /// connection pool survives cache refreshes, and so a stalled
-    /// `appleid.apple.com` can't hang the `/oauth/apple/*` / `idp=apple` paths.
+    /// `appleid.apple.com` can't hang the `/oauth/apple/*` paths.
     client: reqwest::Client,
     /// Apple's JWKS. [`APPLE_JWKS_URL`] except in tests ([`Self::for_tests`]).
     jwks_url: String,
@@ -622,8 +604,8 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// by an authenticated `POST /oauth/apple/link`. An unlinked `sub` is
 /// refused, never provisioned — see [`crate::identity`].
 ///
-/// Minimum-PII is unchanged: `email` is echoed into the token claims from the
-/// id_token in hand and is never persisted or used to locate the account.
+/// Minimum-PII: the account is located by `sub` alone; `email` is never
+/// persisted or used to locate it.
 pub async fn resolve_apple_user(
     db: &crate::db::DynamoDBStore,
     claims: &AppleIdTokenClaims,
@@ -631,19 +613,14 @@ pub async fn resolve_apple_user(
     let account = crate::identity::resolve_linked_account(db, "apple", &claims.sub).await?;
 
     Ok(AuthenticatedUser {
-        // See `google_signin::resolve_google_user` — one account, one subject.
+        // One account, one subject, however it was reached.
         subject: format!("arkavo:{}", account.user_id),
         arkavo_account_id: account.user_id.to_string(),
-        email: claims.email.clone(),
-        email_verified: claims.email_verified.as_ref().map(|v| v.as_bool()),
-        // Apple only surfaces the name in the first-auth `user` form post,
-        // never in the id_token, so there is nothing to carry here.
-        name: None,
         idp: "apple".to_string(),
         roles: vec!["user".to_string()],
         entitlements: account.entitlements.clone(),
         auth_time: None,
-        upstream_subject: Some(claims.sub.clone()),
+        publishing: None,
     })
 }
 
@@ -808,8 +785,9 @@ pub async fn apple_idtoken_handler(
         arkavo_account_id: user.arkavo_account_id,
         subject: user.subject,
         idp: user.idp,
-        email: user.email,
-        email_verified: user.email_verified,
+        // Echoed from the id_token in hand, never stored.
+        email: claims.email.clone(),
+        email_verified: claims.email_verified.as_ref().map(|v| v.as_bool()),
     })
     .into_response()
 }
@@ -887,8 +865,6 @@ pub async fn apple_link_handler(
     headers: HeaderMap,
     Json(req): Json<AppleIdTokenRequest>,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
-
     // 1. Caller must be authenticated. The CWT's `sub` is the arkavo user_id
     //    we'll bind the Apple identity to.
     let user_id = match extract_passkey_auth_user_id(&app_state, &headers) {
@@ -944,7 +920,6 @@ pub async fn apple_link_handler(
         user_id,
         claims: &claims,
         raw_nonce: &raw_nonce,
-        client_ip: &client_ip,
     };
     if !apple_tokens.is_enabled() {
         // Revocation is not configured: link only, as before. A code is ignored.
@@ -965,7 +940,6 @@ struct VerifiedLink<'a> {
     user_id: Uuid,
     claims: &'a AppleIdTokenClaims,
     raw_nonce: &'a str,
-    client_ip: &'a str,
 }
 
 /// Persist the link and nothing else. The conditional put gives per-subject
@@ -973,7 +947,7 @@ struct VerifiedLink<'a> {
 /// typically an account-hijack attempt or a user who has already registered
 /// with us via the Apple-bootstrap path.
 async fn link_only(db: &crate::db::DynamoDBStore, link: &VerifiedLink<'_>) -> Response {
-    let (user_id, client_ip) = (link.user_id, link.client_ip);
+    let user_id = link.user_id;
     let sub_prefix = subject_prefix(&link.claims.sub);
     match db.link_identity(user_id, "apple", &link.claims.sub).await {
         Ok(()) => {
@@ -1000,15 +974,15 @@ async fn link_only(db: &crate::db::DynamoDBStore, link: &VerifiedLink<'_>) -> Re
             // with the DDB row during incident response without leaking the
             // pseudonymous identifier into logs.
             info!(
-                "audit identity_link outcome=linked user_id={} provider=apple subject_prefix={} client_ip={}",
-                user_id, sub_prefix, client_ip
+                "audit identity_link outcome=linked user_id={} provider=apple subject_prefix={}",
+                user_id, sub_prefix
             );
             StatusCode::OK.into_response()
         }
         Err(crate::db::DynamoDBError::LinkConflict) => {
             warn!(
-                "audit identity_link outcome=conflict user_id={} provider=apple subject_prefix={} client_ip={}",
-                user_id, sub_prefix, client_ip
+                "audit identity_link outcome=conflict user_id={} provider=apple subject_prefix={}",
+                user_id, sub_prefix
             );
             AppleSigninError::LinkConflict.into_response()
         }
@@ -1047,7 +1021,7 @@ async fn link_with_token(
     link: &VerifiedLink<'_>,
     code: Option<&str>,
 ) -> Response {
-    let (user_id, client_ip) = (link.user_id, link.client_ip);
+    let user_id = link.user_id;
     let sub = link.claims.sub.as_str();
     let sub_prefix = subject_prefix(sub);
     // The token's client: the submitted id_token's audience, one of APPLE_CLIENT_ID.
@@ -1056,8 +1030,8 @@ async fn link_with_token(
     // 1. A code is required: without it there is no token to revoke later.
     let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
         warn!(
-            "audit identity_link outcome=no_code user_id={} provider=apple subject_prefix={} client_ip={}",
-            user_id, sub_prefix, client_ip
+            "audit identity_link outcome=no_code user_id={} provider=apple subject_prefix={}",
+            user_id, sub_prefix
         );
         return AppleSigninError::AuthorizationCodeRequired.into_response();
     };
@@ -1067,8 +1041,8 @@ async fn link_with_token(
         Ok(t) => t,
         Err(e) => {
             warn!(
-                "audit identity_link outcome=exchange_failed user_id={} provider=apple subject_prefix={} client_ip={}: {}",
-                user_id, sub_prefix, client_ip, e
+                "audit identity_link outcome=exchange_failed user_id={} provider=apple subject_prefix={}: {}",
+                user_id, sub_prefix, e
             );
             return AppleSigninError::TokenExchangeFailed.into_response();
         }
@@ -1091,14 +1065,14 @@ async fn link_with_token(
     {
         if e.status().is_server_error() {
             warn!(
-                "audit identity_link outcome=returned_token_unverifiable user_id={} provider=apple subject_prefix={} client_ip={}: {}",
-                user_id, sub_prefix, client_ip, e
+                "audit identity_link outcome=returned_token_unverifiable user_id={} provider=apple subject_prefix={}: {}",
+                user_id, sub_prefix, e
             );
             return e.into_response();
         }
         warn!(
-            "audit identity_link outcome=binding_mismatch user_id={} provider=apple subject_prefix={} client_ip={}: {}",
-            user_id, sub_prefix, client_ip, e
+            "audit identity_link outcome=binding_mismatch user_id={} provider=apple subject_prefix={}: {}",
+            user_id, sub_prefix, e
         );
         apple
             .revoke_quietly(client_id, &tokens.refresh_token, "binding mismatch")
@@ -1114,8 +1088,8 @@ async fn link_with_token(
         Ok(s) => s,
         Err(e) => {
             error!(
-                "audit identity_link outcome=token_store_failed user_id={} provider=apple subject_prefix={} client_ip={}: {}",
-                user_id, sub_prefix, client_ip, e
+                "audit identity_link outcome=token_store_failed user_id={} provider=apple subject_prefix={}: {}",
+                user_id, sub_prefix, e
             );
             match db.get_identity_link("apple", sub).await {
                 Ok(None) => {
@@ -1144,8 +1118,8 @@ async fn link_with_token(
             // account's deletion revokes it if the link stored a token.
             // Revoking here would end it now.
             warn!(
-                "audit identity_link outcome=conflict user_id={} provider=apple subject_prefix={} client_ip={}",
-                user_id, sub_prefix, client_ip
+                "audit identity_link outcome=conflict user_id={} provider=apple subject_prefix={}",
+                user_id, sub_prefix
             );
             return AppleSigninError::LinkConflict.into_response();
         }
@@ -1171,8 +1145,8 @@ async fn link_with_token(
         Ok(true) => {}
         Ok(false) => {
             warn!(
-                "audit identity_link outcome=account_deleted user_id={} provider=apple subject_prefix={} client_ip={}",
-                user_id, sub_prefix, client_ip
+                "audit identity_link outcome=account_deleted user_id={} provider=apple subject_prefix={}",
+                user_id, sub_prefix
             );
             take_back_from_deleted_account(db, apple, link, &tokens.refresh_token).await;
             return AppleSigninError::InvalidAuth.into_response();
@@ -1187,8 +1161,8 @@ async fn link_with_token(
         }
     }
     info!(
-        "audit identity_link outcome=linked user_id={} provider=apple subject_prefix={} client_ip={} apple_token=stored",
-        user_id, sub_prefix, client_ip
+        "audit identity_link outcome=linked user_id={} provider=apple subject_prefix={} apple_token=stored",
+        user_id, sub_prefix
     );
 
     // A re-link replaced an older token and does not revoke it: Apple's revoke
@@ -1239,8 +1213,6 @@ fn subject_prefix(sub: &str) -> &str {
     }
 }
 
-/// Extract the originating client IP for audit logs.
-///
 /// `DELETE /oauth/apple/link`: unlink every Apple ID from the signed-in
 /// account, without deleting the account.
 ///
@@ -1250,8 +1222,8 @@ fn subject_prefix(sub: &str) -> &str {
 ///  1. the account's Apple links are found by a consistent scan (no `user_id`
 ///     index; [`APPLE_UNLINKS_PER_MINUTE`] bounds it per account);
 ///  2. `apple_unlinked_at` is recorded on the account, before anything is
-///     removed, so a refresh token issued before refresh tokens named their
-///     Apple ID ends too (`oidc::upstream_link_ended`);
+///     removed. Nothing reads it since 0.48.0; it is kept so a rollback to
+///     0.47, whose refresh grant reads it, still ends Apple sessions;
 ///  3. each link holding no token is deleted, only while it is still the
 ///     account's and still holds none;
 ///  4. each stored token is revoked with Apple (TN3194), then its link is
@@ -1419,20 +1391,6 @@ async fn unlink_apple(
     Ok(unlinked_count)
 }
 
-/// Sanitize the first `X-Forwarded-For` value strictly as an `IpAddr` for log
-/// correlation only. Never trusted for security decisions, and refusing
-/// non-IP strings prevents newline / `key=value` audit log injection.
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 /// Extract the authenticated arkavo user_id from the inbound `X-Auth-Token`
 /// CWT header, requiring a passkey auth CWT (never a ~99-year registration
 /// CWT). Renewed session passkey CWTs are accepted so Creator and mobile apps
@@ -1499,8 +1457,7 @@ pub async fn apple_callback_handler(Json(_form): Json<AppleCallbackForm>) -> Res
             error_description:
                 "Apple web callback is intentionally disabled until code exchange and \
                  state-bound nonce verification are implemented. Use the native flow \
-                 (GET /oauth/apple/nonce + POST /oauth/apple/idtoken) or the OIDC \
-                 authorize endpoint with idp=apple instead.",
+                 (GET /oauth/apple/nonce + POST /oauth/apple/idtoken) instead.",
         }),
     )
         .into_response()
@@ -1878,31 +1835,6 @@ mod tests {
         let prefix = subject_prefix(sub);
         assert_eq!(prefix, "αβγδεζηθ");
         assert_eq!(prefix.chars().count(), 8);
-    }
-
-    #[test]
-    fn test_client_ip_uses_first_xff_value() {
-        use axum::http::HeaderValue;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("203.0.113.7, 10.0.0.1, 10.0.0.2"),
-        );
-        assert_eq!(client_ip_from_headers(&headers), "203.0.113.7");
-    }
-
-    #[test]
-    fn test_client_ip_falls_back_to_unknown() {
-        let headers = HeaderMap::new();
-        assert_eq!(client_ip_from_headers(&headers), "unknown");
-    }
-
-    #[test]
-    fn test_client_ip_ignores_empty_xff() {
-        use axum::http::HeaderValue;
-        let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static(""));
-        assert_eq!(client_ip_from_headers(&headers), "unknown");
     }
 
     #[tokio::test]

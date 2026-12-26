@@ -46,7 +46,8 @@ paths:
   Contract: [docs/owner-kas-routes.md](docs/owner-kas-routes.md); format and
   assertion check in the lib module `owner_kas_route.rs`.
 - `PUT /owner-kas/routes/:route_id` (owner, passkey auth CWT, live account),
-  body ≤ 8 KiB `{record, assertion{credentialId, authenticatorData,
+  body ≤ 16 KiB (8 KiB before 0.64.3; an ML-DSA-87 `credential` is up
+  to 8,192 bytes) `{record, assertion{credentialId, authenticatorData,
   clientDataJSON, signature}, credential}`, all unpadded base64url, unknown
   members refused. `record` is deterministic CBOR with exactly `v` (1),
   `route_id` (= the path), `owner_sub` (= the session's bare UUID),
@@ -76,7 +77,7 @@ paths:
 - **A route id is retired, never deleted** (`db/owner_kas.rs`): every
   recipient of a shared file knows it, and a freed id could be registered by
   one of them to receive later requests for the owner's files. `DELETE` and
-  the deletion sweep (`retire_owner_kas_routes_of`; the link step skips these
+  the deletion sweep (`clear_identity_links_of`, which retires these
   rows like passkey rows) set `retired_at`, remove the bundle and push token
   and keep `user_id`. A retired row takes no write (410). Until the sweep
   runs, the mint and the relay read treat a route whose owner is not live as

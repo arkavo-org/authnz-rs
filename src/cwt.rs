@@ -31,6 +31,23 @@ pub enum CwtError {
     /// The protected-header `kid` is absent or names no key in the set (#107).
     #[error("unknown signing key")]
     UnknownKey,
+    /// The signer could not sign (KMS unreachable or refusing), or returned
+    /// a signature that does not verify: nothing was minted. Or a token may
+    /// be the KMS key's while that key is still unread
+    /// ([`crate::keys::KeySet::expect_late_key`]). Answered 503 with
+    /// `Retry-After`, never 401.
+    #[error("signing key unavailable")]
+    SignerUnavailable,
+    /// The token would be longer than its kind's ceiling (the ML-DSA-87
+    /// wire contract's guaranteed maximum), so it was not minted.
+    #[error("token over its size ceiling")]
+    TooLarge,
+}
+
+impl From<crate::signer::SignError> for CwtError {
+    fn from(_: crate::signer::SignError) -> Self {
+        Self::SignerUnavailable
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +80,9 @@ pub struct ArkavoNpe {
     pub app_id_hash: Option<String>,
     /// Device only (#114): `production` | `development`, from the aaguid.
     pub app_env: Option<String>,
+    /// Device only: `Some(true)` when the key passed the Mac checks at
+    /// attest; identity never mints `false`, only leaves it out.
+    pub key_policy_verified: Option<bool>,
     pub delegation_id: Option<String>,
     pub depth: Option<u8>,
     pub chain: Option<Vec<String>>,
@@ -111,16 +131,14 @@ pub struct CustomClaims {
     pub arkavo_age_shared: Option<bool>,
 }
 
-/// Coarse geographic facts resolved at mint time from the socket peer IP.
-/// Plain facts only — identity makes no access decision from them.
+/// The country resolved at mint time from the socket peer IP, and nothing
+/// finer: a region is never derived, whatever the database holds (identity
+/// carries the minimum). Plain facts only — identity makes no access
+/// decision from them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArkavoLocation {
     /// ISO 3166-1 alpha-2 country code, uppercase (e.g. `"US"`).
     pub country: String,
-    /// ISO 3166-2 subdivision code, uppercase (e.g. `"US-TX"`), omitted when
-    /// the database has no subdivision for this IP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
 }
 
 /// Plain age-range facts verified from an App Attest–bound `DeclaredAgeRange`
@@ -205,12 +223,18 @@ impl ArkavoUserClaims {
         out
     }
 
-    /// These claims without the derived entitlements, for a token whose
-    /// lifetime outlives any membership check (the ~99-year registration
-    /// token).
+    /// These claims without the derived entitlements and without the
+    /// moderator role, for a token whose lifetime outlives any membership
+    /// or role check (the ~99-year registration token).
     pub fn stored_only(&self) -> Self {
         Self {
             derived_entitlements: Vec::new(),
+            roles: self
+                .roles
+                .iter()
+                .filter(|r| r.as_str() != crate::constants::ROLE_MODERATOR)
+                .cloned()
+                .collect(),
             ..self.clone()
         }
     }
@@ -509,7 +533,7 @@ impl ArkavoClaims {
 use base64::Engine;
 use ciborium::value::{Integer, Value};
 use coset::{AsCborValue, CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::Signer, signature::Verifier};
+use p256::ecdsa::VerifyingKey;
 
 /// Convert a P-256 VerifyingKey into a COSE_Key (RFC 9052 §7).
 pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset::CoseKey {
@@ -534,24 +558,35 @@ pub fn cose_key_from_p256_verifying_key(vk: &VerifyingKey, kid: &[u8]) -> coset:
 /// `cose_key` is derived from the passkey's credential public key.
 /// `kid` is set to the credential_id bytes.
 ///
-/// Only P-256 (SECP256R1) EC2 keys are supported. Returns
-/// [`CwtError::UnsupportedKeyType`] for any other key type.
+/// Only P-256 (ES256) keys have a `cnf`. Returns
+/// [`CwtError::UnsupportedKeyType`] for any other key.
 pub fn cnf_from_passkey(passkey: &webauthn_rs::prelude::Passkey) -> Result<Cnf, CwtError> {
-    use webauthn_rs::prelude::{COSEKeyType, ECDSACurve};
+    cnf_from_credential_key(
+        crate::credential_key::CredentialKey::of(passkey),
+        passkey.cred_id().as_ref(),
+    )
+}
 
-    let kid = passkey.cred_id().as_ref().to_vec();
+/// [`cnf_from_passkey`] for a key already classified. Every variant is
+/// matched: a new one must say here what its `cnf` is. The verifier of this
+/// `cnf` is the platform, so a new form is agreed with it first.
+pub fn cnf_from_credential_key(
+    key: crate::credential_key::CredentialKey<'_>,
+    credential_id: &[u8],
+) -> Result<Cnf, CwtError> {
+    use crate::credential_key::CredentialKey;
 
-    let cose_pub = passkey.get_public_key();
-    let cose_key = match &cose_pub.key {
-        COSEKeyType::EC_EC2(ec2) if ec2.curve == ECDSACurve::SECP256R1 => {
-            let x = ec2.x.as_ref().to_vec();
-            let y = ec2.y.as_ref().to_vec();
-            coset::CoseKeyBuilder::new_ec2_pub_key(coset::iana::EllipticCurve::P_256, x, y)
-                .algorithm(coset::iana::Algorithm::ES256)
-                .key_id(kid.clone())
-                .build()
-        }
-        _ => return Err(CwtError::UnsupportedKeyType),
+    let kid = credential_id.to_vec();
+    let cose_key = match key {
+        CredentialKey::P256 { x, y } => coset::CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            x.to_vec(),
+            y.to_vec(),
+        )
+        .algorithm(coset::iana::Algorithm::ES256)
+        .key_id(kid.clone())
+        .build(),
+        CredentialKey::Unbound(_) => return Err(CwtError::UnsupportedKeyType),
     };
 
     Ok(Cnf { cose_key, kid })
@@ -617,23 +652,62 @@ pub fn strip_cwt_tag(bytes: &[u8]) -> Result<&[u8], CwtError> {
         .ok_or(CwtError::Malformed)
 }
 
-pub fn mint(claims: &ArkavoClaims, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
-    let payload = claims_to_cbor(claims)?;
+pub fn mint(
+    claims: &ArkavoClaims,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
 
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    claims: &ArkavoClaims,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// How many characters the CWT of `claims` takes as a header carries it
+/// (unpadded base64url), signed by a key of `alg` under `kid`. Computed
+/// without signing: the signature's length is fixed by the algorithm.
+pub fn header_chars(
+    claims: &ArkavoClaims,
+    alg: coset::iana::Algorithm,
+    kid: &[u8],
+) -> Result<usize, CwtError> {
+    let mut sign1 = unsigned(claims, alg, kid)?;
+    sign1.signature = vec![0; crate::signer::signature_len(alg).ok_or(CwtError::UnsupportedAlg)?];
+    Ok(base64url_chars(finish(sign1)?.len()))
+}
+
+/// The length of `bytes` bytes in unpadded base64url.
+pub fn base64url_chars(bytes: usize) -> usize {
+    (bytes * 4).div_ceil(3)
+}
+
+/// The COSE_Sign1 of `claims`, its signature still empty.
+fn unsigned(
+    claims: &ArkavoClaims,
+    alg: coset::iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
+    let payload = claims_to_cbor(claims)?;
     let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .build();
-
-    let sign1 = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected)
         .payload(payload)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
-        .build();
+        .build())
+}
 
+/// The signed message, in the CWT tag.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
     let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
     // Wrap in CBOR tag #6.61 (CWT) per RFC 8392 §6 so strict CWT verifiers
     // (HSM-backed validators, opentdf tdf-rs) can disambiguate the message
@@ -749,6 +823,9 @@ pub(crate) fn claims_to_cbor(c: &ArkavoClaims) -> Result<Vec<u8>, CwtError> {
         }
         if let Some(v) = &n.app_env {
             m.push((Value::Text("app_env".into()), Value::Text(v.clone())));
+        }
+        if let Some(v) = n.key_policy_verified {
+            m.push((Value::Text("key_policy_verified".into()), Value::Bool(v)));
         }
         if let Some(v) = &n.delegation_id {
             m.push((Value::Text("delegation_id".into()), Value::Text(v.clone())));
@@ -1310,6 +1387,7 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                     device_id: None,
                     app_id_hash: None,
                     app_env: None,
+                    key_policy_verified: None,
                     delegation_id: None,
                     depth: None,
                     chain: None,
@@ -1330,6 +1408,9 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                             n.app_id_hash = Some(v)
                         }
                         (Value::Text(k), Value::Text(v)) if k == "app_env" => n.app_env = Some(v),
+                        (Value::Text(k), Value::Bool(v)) if k == "key_policy_verified" => {
+                            n.key_policy_verified = Some(v)
+                        }
                         (Value::Text(k), Value::Text(v)) if k == "delegation_id" => {
                             n.delegation_id = Some(v)
                         }
@@ -1356,6 +1437,7 @@ pub fn claims_from_cbor(bytes: &[u8]) -> Result<ArkavoClaims, CwtError> {
                                     | "device_id"
                                     | "app_id_hash"
                                     | "app_env"
+                                    | "key_policy_verified"
                                     | "delegation_id"
                                     | "depth"
                                     | "chain"
@@ -1437,10 +1519,10 @@ pub fn verify(
     let inner = strip_cwt_tag(bytes)?;
     let sign1 = coset::CoseSign1::from_slice(inner).map_err(|_| CwtError::Malformed)?;
 
-    // Strictness: alg MUST be ES256 in the PROTECTED header.
-    match sign1.protected.header.alg {
-        Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
+    // Strictness: alg MUST be ES256 or ML-DSA-87, in the PROTECTED header,
+    // and the one of the key the kid names (checked below).
+    if !crate::keys::is_supported_alg(&sign1.protected.header.alg) {
+        return Err(CwtError::UnsupportedAlg);
     }
     // No CWT minted here carries a content type, critical headers, or
     // unprotected header parameters (#104).
@@ -1452,18 +1534,8 @@ pub fn verify(
     }
 
     // The kid picks the key; one outside the set is refused before any
-    // signature check (#107).
-    let key = keys
-        .get(&sign1.protected.header.key_id)
-        .ok_or(CwtError::UnknownKey)?;
-
-    // Verify signature.
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
+    // signature check (#107), and the header's alg must be that key's.
+    keys.verify_sign1(&sign1)?;
 
     // Decode payload (borrowed from sign1, no clone).
     let payload = sign1.payload.as_ref().ok_or(CwtError::Malformed)?;
@@ -1517,7 +1589,7 @@ pub fn decode_from_header(s: &str) -> Result<Vec<u8>, CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::SigningKey;
+    use p256::ecdsa::{SigningKey, signature::Signer};
     use p256::elliptic_curve::Generate;
 
     fn test_keypair() -> (SigningKey, p256::ecdsa::VerifyingKey) {
@@ -2352,6 +2424,70 @@ mod tests {
         ));
     }
 
+    /// A P-256 passkey's `cnf` is its own point as a COSE_Key, `alg` ES256,
+    /// `kid` the credential id.
+    #[test]
+    fn a_p256_credential_key_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, tests::sample};
+        let key = sample(CredentialAlgorithm::Es256);
+        let classified = CredentialKey::from_cose(&key);
+        let CredentialKey::P256 { x, y } = classified else {
+            panic!("{classified:?}");
+        };
+        let cnf = cnf_from_credential_key(classified, b"cred-id").expect("cnf");
+        assert_eq!(cnf.kid, b"cred-id".to_vec());
+        let expected = coset::CoseKeyBuilder::new_ec2_pub_key(
+            iana::EllipticCurve::P_256,
+            x.to_vec(),
+            y.to_vec(),
+        )
+        .algorithm(iana::Algorithm::ES256)
+        .key_id(b"cred-id".to_vec())
+        .build();
+        assert_eq!(
+            cnf.cose_key.to_cbor_value().unwrap(),
+            expected.to_cbor_value().unwrap()
+        );
+    }
+
+    /// No other key has a `cnf`, so `finish_register` refuses it before
+    /// anything is written.
+    #[test]
+    fn no_other_credential_key_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, tests::sample};
+        for algorithm in CredentialAlgorithm::ALL {
+            if algorithm == CredentialAlgorithm::Es256 {
+                continue;
+            }
+            let key = sample(algorithm);
+            assert!(
+                matches!(
+                    cnf_from_credential_key(CredentialKey::from_cose(&key), b"cred-id"),
+                    Err(CwtError::UnsupportedKeyType)
+                ),
+                "{}",
+                algorithm.label()
+            );
+        }
+    }
+
+    /// What registration accepts and what has a `cnf` are the same set: an
+    /// accepted credential always gets its registration token.
+    #[test]
+    fn every_algorithm_registration_accepts_has_a_cnf() {
+        use crate::credential_key::{CredentialAlgorithm, CredentialKey, registration_accepts};
+        for algorithm in CredentialAlgorithm::ALL {
+            let key = crate::credential_key::tests::sample(algorithm);
+            let cnf = cnf_from_credential_key(CredentialKey::from_cose(&key), b"cred-id");
+            assert_eq!(
+                cnf.is_ok(),
+                registration_accepts(algorithm),
+                "{}",
+                algorithm.label()
+            );
+        }
+    }
+
     #[test]
     fn cnf_from_app_attest_constructs_cnf() {
         // What a device binding stores: the credCert's DER SubjectPublicKeyInfo.
@@ -2397,6 +2533,7 @@ mod tests {
             device_id: None,
             app_id_hash: None,
             app_env: None,
+            key_policy_verified: None,
             delegation_id: Some("deleg-1".into()),
             depth: Some(0),
             chain: Some(vec![]),
@@ -2474,6 +2611,7 @@ mod tests {
                 device_id: Some("keyid".into()),
                 app_id_hash: Some("ab12".into()),
                 app_env: Some("production".into()),
+                key_policy_verified: None,
                 delegation_id: None,
                 depth: None,
                 chain: None,

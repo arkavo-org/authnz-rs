@@ -86,21 +86,24 @@ fn conflicts<'a>(aud: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
     others.any(|other| normal(other) == aud)
 }
 
-/// Mints per account in the current minute, in process: (window start, count).
-pub(crate) type MintWindows = HashMap<Uuid, (i64, u32)>;
+/// Requests per key in the current minute, in process: (window start, count).
+pub(crate) type Windows<K> = HashMap<K, (i64, u32)>;
 
-/// Count a mint for `user_id` at `now`, or the seconds until it may mint
-/// again.
-pub(crate) fn admit(
-    windows: &Mutex<MintWindows>,
+/// Mints per account in the current minute.
+pub(crate) type MintWindows = Windows<Uuid>;
+
+/// Count a request for `key` (an account, a service client) at `now`, or the
+/// seconds until it may make one again.
+pub(crate) fn admit<K: Eq + std::hash::Hash + Clone>(
+    windows: &Mutex<Windows<K>>,
     per_minute: u32,
-    user_id: &Uuid,
+    key: &K,
     now: i64,
 ) -> Result<(), u64> {
     const WINDOW: i64 = 60;
     let mut map = windows.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (start, _)| now - *start < WINDOW);
-    let (start, count) = map.entry(*user_id).or_insert((now, 0));
+    let (start, count) = map.entry(key.clone()).or_insert((now, 0));
     if *count >= per_minute {
         return Err((*start + WINDOW - now).max(1) as u64);
     }
@@ -144,7 +147,7 @@ pub(crate) async fn live_account(
         warn!("audit {name} outcome=rate_limited user_id={user_id}");
         return Err(rate_limited(retry_after));
     }
-    match app_state.db_store.get_user_by_id(user_id).await {
+    match app_state.db_store.get_user_for_mint(user_id).await {
         Ok(Some(user)) => Ok(user),
         Ok(None) => {
             warn!("audit {name} outcome=unauthorized reason=account_gone {caller}");
@@ -157,23 +160,27 @@ pub(crate) async fn live_account(
     }
 }
 
-/// Sign `claims`: the token's text.
-pub(crate) fn sign(
+/// Sign `claims` for `user_id`'s account: the token's text.
+pub(crate) async fn sign(
     app_state: &AppState,
     profile: &Profile,
     claims: &Claims,
+    user_id: &Uuid,
 ) -> Result<String, Response> {
-    purpose_token::mint(
-        profile,
-        claims,
-        &app_state.cwt_signing_key,
-        &app_state.cwt_kid,
-    )
-    .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
-    .map_err(|e| {
-        error!("{}: signing failed: {e}", profile.name);
-        refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER)
-    })
+    app_state
+        .token_signers
+        .mint_purpose(profile, claims, user_id)
+        .await
+        .map(|bytes| authnz_rs::cwt::encode_for_header(&bytes))
+        .map_err(|e| {
+            error!("{}: signing failed: {e}", profile.name);
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => crate::edge::signer_unavailable(
+                    refuse(StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
+                ),
+                _ => refuse(StatusCode::INTERNAL_SERVER_ERROR, ERR_SERVER),
+            }
+        })
 }
 
 /// The one audit line of an answered request: the account and `detail`, never

@@ -68,12 +68,13 @@ credential (128 random bits), so keep it private.
 
 - The account record is deleted: passkeys, username, DID and DID log
   (`/dids/<username>/did.json` and `did.jsonl` return 404), entitlements,
-  any moderation record, App Store subscription state, the list of
-  market.arkavo.com purchases, and the secret behind the account's
-  activity-log pseudonyms. Without that secret, the person's activity-log
-  entries can no longer be tied to the account. (A deployment that backs up
-  the account table keeps those backups at most 35 days and deletes such
-  accounts again after a restore: [activity pseudonyms](activity-pseudonyms.md).)
+  any publishing suspension, the moderator role and its history, App Store
+  subscription state, the list of market.arkavo.com purchases, and the
+  secret behind the account's activity-log pseudonyms. Without that secret,
+  the person's activity-log entries can no longer be tied to the account.
+  (A deployment that backs up the account table keeps those backups at most
+  35 days and deletes such accounts again after a restore:
+  [activity pseudonyms](activity-pseudonyms.md).)
 - The handle `<username>.arkavo.social` is retired. It stops resolving, and
   it is never issued to anyone again.
 - **Identity refuses every token the account holds**, in every app,
@@ -85,9 +86,9 @@ credential (128 random bits), so keep it private.
   deletion stops working too.
 - No new token is issued for another service to check on its own: game,
   owner-KAS, activity-log and DeviceCheck tokens. One issued before the
-  deletion works there until it expires, within an hour. A service that
-  accepts identity's sign-in tokens without asking identity must check the
-  account itself: `GET /entities/:id` answers 404 once it is deleted.
+  deletion may work there until it expires, within an hour. A service that
+  accepts identity's tokens without asking identity must check the account
+  itself: `GET /entities/:id` answers 404 once it is deleted.
 - The age range and location the platform reads by reference
   (`GET /facts/:facts_id`) are no longer served. Their encrypted copies
   expire with the sign-in token that named them, within an hour.
@@ -115,35 +116,57 @@ credential (128 random bits), so keep it private.
 - The passkey credentials' records are marked revoked as of the deletion
   (`GET /passkeys/credentials/:id/status` reports them revoked from the
   moment of deletion).
+- The phones a moderator registered for report alerts
+  ([moderator-push.md](moderator-push.md)) are erased. They stop being
+  listed at once, with the deletion request.
 - Guardians the account set up are revoked, and the labels of its agents and
   Guardians and the owner's username are erased. The revoked records stay
   (see **Kept**), so those keys can never be reused to impersonate a fresh
   identity.
-- **Sign in with Apple** (last, after everything above): for every Apple ID
-  the account linked with an authorization code, the server revokes the
-  refresh token it holds at Apple, then deletes it with the link. Until then
-  that link stays (all other identity links go earlier). Revocation removes the
-  app from the person's Apple Account → Sign in with Apple list (TN3194).
-  A link made before the server held tokens (no authorization code) is
-  removed without a revocation. The app should tell the person they can
+- **Sign in with Apple** (last, after everything above), only where the
+  operator has configured token revocation ([below](#sign-in-with-apple-links)):
+  for every Apple ID the account linked with an authorization code, the
+  server revokes the refresh token it holds at Apple, then deletes it with
+  the link. Until then that link stays (all other identity links go
+  earlier). Revocation removes the app from the person's Apple Account →
+  Sign in with Apple list (TN3194). A link made without an authorization
+  code (before the server held tokens, or on a server without revocation
+  configured) is removed without a revocation: Arkavo stays in that list
+  until the person removes it. The app should tell the person they can
   remove it in their Apple Account settings.
 
-**Kept.** None of these holds the username, an email address or other
-contact detail, and the labels given to agents and Guardians are erased.
-Where one names the account, it is by its random account id.
+**After 20 minutes**, where the operator runs a market (`MARKET_ISSUER`
+with `MARKET_DELETION_TOKEN`): the market is told the account is deleted and
+removes what it holds for it, such as an open Game Pass request and its
+payment link. Identity tries until the market confirms, for up to 7 days.
+The status endpoint does not wait for it.
+
+**At the catalog node's next daily run**: the node's deletion job finds
+the account deleted and erases its published catalog and recordings. It
+looks up the account's tombstone ([account-deletion-lookup.md](account-deletion-lookup.md));
+identity sends nothing. The status endpoint does not report it.
+
+**Kept, forever.** Apart from the retired handle's name, none of these
+holds the username, an email address or other contact detail, and the
+labels given to agents and Guardians are erased. Where one names the
+account, it is by its random account id.
 
 - A tombstone holding the account id, the deletion id, its status and
-  timestamps. It is what makes the account's old tokens fail and what the
-  status endpoint reads.
-- The retired handle's name, without the account id, so it is never issued
-  again.
+  timestamps, and whether the market was told. Until the cleanup completes
+  it also holds the handle, so the cleanup can retire it; that is removed
+  when it completes. The tombstone is what makes the account's old
+  tokens fail, what the status endpoint reads and what the catalog node's
+  deletion job looks up.
+- The retired handle's name (`<username>.arkavo.social`), without the
+  account id or DID, so it is never issued again.
 - Revoked passkey credential records (credential id, account id, link and
   revocation times), so their status stays "revoked".
 - Retired owner-KAS route records (route id, account id, times), so a route
   id never passes to another account.
 - Revoked agent delegations and Guardians: the public key, the account id,
-  the entitlements the agent held, its swarm id if it had one, and the
-  times. A revoked key must never come back as a fresh identity.
+  the entitlements the agent held, its delegation chain and swarm id if it
+  had them, its trust state, and the times. A revoked key must never come
+  back as a fresh identity.
 - App Attest registration counters (keyed by device key, not by account),
   for abuse prevention.
 
@@ -156,8 +179,10 @@ it expires.
 
 **Not changed.** Deleting the account cancels no subscription and refunds
 no purchase. An App Store subscription keeps billing through Apple until
-the person cancels it in their Apple Account settings, so the app should say
-so before the person confirms (Apple's account-deletion guidance).
+the person cancels it in their Apple Account settings, and a Patreon
+membership keeps billing through Patreon until they end it there, so the
+app should say so before the person confirms (Apple's account-deletion
+guidance).
 
 ## Sign in with Apple links
 

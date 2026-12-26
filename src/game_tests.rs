@@ -457,7 +457,7 @@ async fn only_the_sessions_device_key_can_mint() {
 }
 
 #[tokio::test]
-async fn an_over_or_idle_session_is_refused_and_never_ended_here() {
+async fn an_over_session_is_refused_and_never_ended_here() {
     // Past the 24 h deadline.
     let Some(f) = Fixture::new(SESSION_MAX_SECONDS + 1, 60).await else {
         return;
@@ -465,18 +465,12 @@ async fn an_over_or_idle_session_is_refused_and_never_ended_here() {
     f.unauthorized(f.device.request(&f.session, AUDIENCE)).await;
     assert!(f.stored().await.is_some(), "the renewal route ends it");
 
-    // Inside the deadline, idle past the limit.
-    let f = Fixture::new(
-        7_200 + SESSION_IDLE_LIMIT_SECONDS,
-        SESSION_IDLE_LIMIT_SECONDS + 1,
-    )
-    .await
-    .unwrap();
-    f.unauthorized(f.device.request(&f.session, AUDIENCE)).await;
-    assert!(f.stored().await.is_some());
+    // No idle limit (#183): never renewed since a sign-in 23 h ago.
+    let f = Fixture::new(23 * 3600, 23 * 3600).await.unwrap();
+    assert_eq!(f.mint(AUDIENCE).await.0, StatusCode::OK);
 
-    // Just inside both.
-    let f = Fixture::new(7_200, SESSION_IDLE_LIMIT_SECONDS - 30)
+    // Just inside the deadline.
+    let f = Fixture::new(SESSION_MAX_SECONDS - 30, SESSION_MAX_SECONDS - 30)
         .await
         .unwrap();
     assert_eq!(f.mint(AUDIENCE).await.0, StatusCode::OK);
@@ -576,6 +570,7 @@ async fn an_account_that_may_publish_gets_the_pass_and_no_other_entitlement() {
         bundle_id: "com.example.game".into(),
         app_apple_id: 4_242,
         products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
         environments: [Environment::Production].into(),
     });
     f.state.app_store = Arc::new(Some(cfg));
@@ -595,6 +590,7 @@ async fn an_account_that_may_publish_gets_the_pass_and_no_other_entitlement() {
                     grace_expires_at: None,
                     revoked_at: None,
                     last_signed_at: now,
+                    will_renew: None,
                 },
                 GraceUpdate::Keep,
             )
@@ -848,6 +844,15 @@ async fn the_passkey_session_mint_answers_as_before() {
 }
 
 #[tokio::test]
+async fn a_session_unused_for_hours_still_opens_a_game_session() {
+    // No idle limit (#183): never renewed since a sign-in 23 h ago.
+    let Some(f) = Fixture::new(23 * 3600, 23 * 3600).await else {
+        return;
+    };
+    f.open_game_session().await;
+}
+
+#[tokio::test]
 async fn only_a_passkey_session_in_service_opens_a_game_session() {
     let open_refused = |f: Fixture, body: Value| async move {
         let (st, _, got) = post_to(&f.state, "/game/session", body).await;
@@ -860,15 +865,6 @@ async fn only_a_passkey_session_in_service_opens_a_game_session() {
     let Some(f) = Fixture::new(SESSION_MAX_SECONDS + 1, 60).await else {
         return;
     };
-    let body = f.device.open(&f.session);
-    open_refused(f, body).await;
-    // Idle.
-    let f = Fixture::new(
-        7_200 + SESSION_IDLE_LIMIT_SECONDS,
-        SESSION_IDLE_LIMIT_SECONDS + 1,
-    )
-    .await
-    .unwrap();
     let body = f.device.open(&f.session);
     open_refused(f, body).await;
     // Another key.
@@ -1042,7 +1038,10 @@ async fn a_deleted_accounts_game_session_cannot_mint_and_the_sweep_removes_it() 
         .await
         .unwrap();
     f.unauthorized(f.device.game_request(&id, AUDIENCE)).await;
-    f.store.delete_identity_links_of(&f.user).await.unwrap();
+    f.store
+        .clear_identity_links_of(&f.user, 1_700_000_000)
+        .await
+        .unwrap();
     assert!(f.store.get_game_session(&id).await.unwrap().is_none());
 }
 

@@ -1,6 +1,8 @@
 ---
 paths:
   - "src/agent.rs"
+  - "src/agent_owner.rs"
+  - "src/agent_owner_tests.rs"
   - "src/agent_state.rs"
   - "src/guardian.rs"
   - "src/agent_plane_tests.rs"
@@ -25,9 +27,12 @@ paths:
   `AGENT_OWNER_APPRAISAL_TTL_SECONDS` (`owner_appraisal_deadline`; 403 once
   past), with `plan_authorize` deciding the `state_version` (a swarm change
   bumps it). Refused while the key is quarantined or once it has been
-  recovered; 409 while another owner's delegation of the DID is live. The
+  recovered; 409 while another owner's delegation of the DID is live, unless
+  it is a claim that waits, or the request's `proof` takes over one the key
+  never agreed to (`agent_owner.rs`, below). The
   agent quota applies only when authorize adds a delegation.
-  Response `{success, message, agent, state, state_version, appraised_until}`.
+  Response `{success, message, agent, state, state_version, appraised_until,
+  confirmed}`.
 - **The market request entitlement**
   `https://arkavo.net/attr/market/value/request`
   (`constants::ENTITLEMENT_MARKET_REQUEST`): an agent holding it may ask
@@ -42,7 +47,11 @@ paths:
   delegation. The market's contract: arkavo-com/market
   `docs/market-identity-interface.md`, "Requests: the tokens identity
   issues".
-- `GET /agents/delegations`, `DELETE /agents/delegations/:did` (cascade).
+- A `did:key` is refused by length before it is decoded
+  (`ED25519_BASE58_LEN`), as base58 decoding is not linear in its input.
+  Keep the check on any new route that takes a DID.
+- `GET /agents/delegations`, `DELETE /agents/delegations/:did` (cascade,
+  over the owner's delegations by `root_user_id-index`, never a scan).
   The DELETE takes the owner's passkey auth CWT or, from 0.37.0, an
   `agents:delegate` Bearer token under quarantine's rule (allowlisted
   client, `auth_time` within 3600 s): revoking only removes power, so an
@@ -78,7 +87,39 @@ paths:
 - Extracted from PR #23; agent→agent delegation, per-agent OAuth clients
   (#50) and the ERS surface (#48) are follow-ups
 - Wire contract for all of this and the endpoints below:
-  [docs/agent-credentials-contract.md](docs/agent-credentials-contract.md) (v2).
+  [docs/agent-credentials-contract.md](docs/agent-credentials-contract.md)
+  (v3, proposed).
+
+## agent_owner.rs: The agent key's agreement to its owner
+
+- The agent's key signs `arkavo-agent-owner\n<owner uuid>\n<did>\n<ts>`
+  (`owner_message`), sent as `<ts>.<sig>`, ±300 s, `verify_strict`: as
+  `proof` in the authorize when the agent knows its owner by then, else
+  afterwards to `POST /agents/confirm`. `POST /agents/claim` (its own context,
+  `arkavo-agent-claim\n<did>\n<ts>`) tells the key's holder who claims it.
+  Neither route takes another credential; both check the proof before any
+  read and share the mint rate limit.
+- `AGENT_OWNER_PROOF` (`Mode`, `enforce` by default): what an authorize the key
+  has not agreed to becomes. `log` writes a delegation as before v3 and logs
+  it at warn; `enforce` writes a **claim that waits**
+  (`AgentTrust::pending`: `unassessed` with an `appraised_until`). A proof
+  that is sent is always checked: 400 on authorize (Edge reads 401 there as
+  "the owner's sign-in was refused"), 401 on the two agent routes.
+- **A claim that waits is nobody's agent.** It mints nothing, answers 404 to
+  the status route and `GET /entities`, gives way to any other owner, and
+  `agent_state::owned_agent` refuses to quarantine, recover or appraise it,
+  live or not: each would mark a key that never agreed. A new route that
+  acts on an owned agent goes through `owned_agent`; a new reader of the row
+  decides what `pending()` means for it.
+- `proved_owner` on the row is the account the key last agreed to, never a
+  flag: a write that changes the owner without knowing the attribute then
+  leaves no agreement standing. `AgentDelegation::owner_proved` compares it
+  with the owner.
+- `plan_authorize` decides: renewing a delegation in force needs no
+  agreement (rows from before v3 keep working); a live delegation the key
+  never agreed to gives way only to a request that carries a proof
+  (`AuthorizeOver::Unproved`), one it agreed to stands. No proof lifts the
+  quarantine latch or a recovery.
 
 ## agent_state.rs: The agent identity's trust state (quarantine, recovery, appraisal, status)
 
@@ -105,23 +146,29 @@ paths:
   recovered key); clamps `appraised_until` to that; 403 for quarantined,
   revoked, expired, another owner's agent, a stale owner assertion, or a
   Guardian whose key is the agent's own.
-- The 403 bodies in the contract's "Refusal bodies" table are part of v2
+- The 403 bodies in the contract's "Refusal bodies" table are part of v3
   (`agent::REFUSE_*`, `AgentError::{WorkloadQuarantined, DelegationRevoked}`);
-  `agent_plane_tests::refusal_bodies_are_contract_v2` pins them.
+  `agent_plane_tests::refusal_bodies_are_contract_v3` pins them.
 - `GET /agents/:did/status`: service CWT from `AGENT_STATUS_CLIENT_IDS`;
   `valid_until = now + 5`, capped at `appraised_until` while eligible; 404 for
-  an unknown, revoked or expired delegation unless quarantined.
+  an unknown, revoked or expired delegation unless quarantined, and for a
+  claim that waits for the agent's key.
 - `AppraisalConfig` parses the two appraisal lifetimes at startup.
 
 ## guardian.rs: Minimal Guardian enrollment and revocation
 
-- `POST /guardians` (owner, passkey auth CWT): registers a 32-byte Ed25519 key
+- `POST /guardians` (owner, passkey auth CWT whose assertion is at most
+  `GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS` = 300 s old, else 401, like
+  recovery: a Guardian can quarantine and appraise every agent of its
+  owner): registers a 32-byte Ed25519 key
   (weak keys refused), proving possession of it — `proof` is that key's
   signature over an enrollment message naming the owner (400 if missing,
   malformed, or not a valid signature by that key for that owner).
   `guardian_id` is a UUID derived from the key's SHA-256, so a key enrolls at
   most once, ever, under any owner (409), and a revoked key can never
   re-enroll with a fresh id.
+- `GET /guardians` (owner, passkey auth CWT): the owner's Guardians, revoked
+  ones included.
 - `DELETE /guardians/:id` (owner who enrolled it, passkey auth CWT only): 204
   (idempotent on an already-revoked Guardian), 403 belongs to another owner,
   404 unknown or non-canonical id. Revocation is a marker, never a delete.

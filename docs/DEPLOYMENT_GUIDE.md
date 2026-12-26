@@ -157,7 +157,7 @@ DYNAMODB_IDENTITY_LINKS_TABLE=identity_links
 DYNAMODB_AGENT_DELEGATIONS_TABLE=agent_delegations
 DYNAMODB_GUARDIANS_TABLE=guardians
 
-# Agent credentials (docs/agent-credentials-contract.md v2)
+# Agent credentials (docs/agent-credentials-contract.md v3)
 # Agent tokens go to every audience listed here, and only the platform checks
 # agent status, so list exactly these two. Never the KAS
 # (https://kas.arkavo.net) nor "arkavo": either one stops startup.
@@ -201,20 +201,6 @@ AWS_REGION=us-east-1
 # OIDC_PLATFORM_AUDIENCE=https://platform.arkavo.net
 # catalog-node and mcp-edge are registered; do not recreate them.
 # Mint: python3 scripts/mint-pep-cwt.py catalog-node --eval
-
-# Sign in with Google as an upstream IdP for /oauth/authorize?idp=google
-# (browser redirect flow; see docs/google-signin.md). Create a "Web
-# application" OAuth client in Google Cloud Console and register
-# https://identity.arkavo.net/oauth/google/callback as an authorized
-# redirect URI. Both vars must be set or the idp=google path fails closed.
-# GOOGLE_CLIENT_ID=<...>.apps.googleusercontent.com
-# GOOGLE_CLIENT_SECRET=<...>
-# GOOGLE_REDIRECT_URI=https://identity.arkavo.net/oauth/google/callback   # default
-
-# ClosureKB Android: public PKCE client, signs in via Google, custom-scheme
-# redirect. Access tokens carry aud = [client_id, OIDC_PLATFORM_AUDIENCE].
-# OIDC_CLIENT_CLOSUREKB_ID=closurekb-android
-# OIDC_CLIENT_CLOSUREKB_REDIRECT_URIS=com.closurekb:/oauth2redirect
 
 # Sign in with Apple token revocation (TN3194; docs/account-deletion.md).
 # The team's Sign in with Apple key (Certificates, IDs & Profiles → Keys,
@@ -273,14 +259,11 @@ identities bound to their account ("which providers have I linked?"). Add it
 when that endpoint ships — no rows need backfilling, GSI population happens
 asynchronously on the existing data.
 
-**Audit log → X-Forwarded-For trust**: `/oauth/apple/link` records the
-originating client IP in its audit log by reading `X-Forwarded-For`. The
-deployment **must** put a reverse proxy (HAProxy, nginx) in front of
-authnz-rs that strips any client-supplied `X-Forwarded-For` header and
-prepends the real peer address. If clients can reach authnz-rs directly,
-they can forge this header and poison the audit log. The audit value is
-not used for any authorization decision — it is operator-correlation
-only — but log integrity still matters for incident response.
+**Audit log peer address**: from 0.60.0 the audit lines of
+`/oauth/apple/link`, `/oauth/patreon/link` and the unlinks name the peer of
+the connection. `X-Forwarded-For` is ignored: a client that reaches
+authnz-rs directly could write anything in it. Behind a reverse proxy the
+lines name the proxy; correlate with the proxy's own log.
 
 #### Sign in with Apple tokens (0.17.0)
 
@@ -359,8 +342,9 @@ No new table, IAM grant or environment variable. `POST /session` writes an
 `DeleteItem`, which that table already needs). Each row carries
 `expires_at` (unix seconds, the session's 24 h deadline), so enabling
 DynamoDB TTL on that attribute later removes sessions that simply stop
-renewing; until then they are deleted when a renewal is refused, and by the
-account-deletion sweep. Only rows with `expires_at` are affected:
+renewing; until then ended sessions stay (retired, unusable) until the
+account-deletion sweep. Without it the table, which account deletion scans,
+only grows. Only rows with `expires_at` are affected:
 
 ```bash
 aws dynamodb update-time-to-live --table-name prod-identity-links \
@@ -396,7 +380,7 @@ enrollment and signed request fails with 503. The agent trust state
 (contract v2) lives on the existing `agent_delegations` rows, so there is no
 other new table; `agent_workloads` is not used (v1 was never deployed;
 delete it if a staging environment created one). See
-[docs/agent-credentials-contract.md](agent-credentials-contract.md) (v2) and
+[docs/agent-credentials-contract.md](agent-credentials-contract.md) (v3) and
 `.claude/rules/dynamodb-schema.md` for the full attribute list.
 
 ```bash
@@ -464,6 +448,81 @@ the underlying per-item actions on each referenced table:
 | `DYNAMODB_HANDLES_TABLE` | **`dynamodb:PutItem`** (new, for transactional handle reservation at registration), plus existing `GetItem`, `UpdateItem` |
 | `DYNAMODB_IDENTITY_LINKS_TABLE` | existing `UpdateItem`, `GetItem`, `DeleteItem`, `Scan`, `BatchGetItem`, `PutItem` |
 | `PATREON_KMS_KEY_ID` | existing `kms:Encrypt` and `kms:Decrypt`; new writes pass per-user `EncryptionContext` (`purpose=patreon_tokens, user_id=<uuid>` or `purpose=apple_tokens, user_id=<uuid>`) while `Decrypt` falls back to empty context (still pinning `key_id`) for pre-0.42.1 rows — ensure no key policy or IAM condition restricts `kms:EncryptionContext:*` |
+
+#### Registration key bindings (0.57.0)
+
+No new table or index. Two changes to `DYNAMODB_DEVICE_BINDINGS_TABLE`:
+
+- Passkey account creation's `TransactWriteItems` now puts the
+  registration key's binding too, so it needs `dynamodb:PutItem` on that
+  table, which `POST /device-check/attest` already uses.
+- A binding is written only where none exists, and a refused write asks
+  for the stored item (`ReturnValuesOnConditionCheckFailure`), so an SDK
+  retry of the same write succeeds.
+
+0.57.0 also added `POST /device-check/assessment-challenge` and
+`/assessment-token`, behind `ASSESSMENT_TOKEN_AUDIENCE`. 0.58.0 removed
+both, unused: from then on the setting is not read, and the line can go
+from the start script.
+
+#### App Attest keys for verifiers, the Mac checks (0.58.0)
+
+No new table or index. `device_bindings` gains two optional attributes,
+`key_policy_verified` (Boolean) and `validation_category` (Number), written
+with the binding; bindings from before read as unverified.
+
+- `DEVICE_KEY_CLIENT_IDS`: the service clients that may call
+  `GET /device-keys/:key_id` (production: `arks-media`). Unset ⇒ 403.
+- `APP_ATTEST_KEY_POLICY`: `log` (the default) or `enforce`. Start with
+  `log`, and add `authnz_rs::app_attest_policy=info` to `RUST_LOG` so each
+  attestation's system name and result reach the log. Switch to `enforce`
+  only when both hold: the logged names cover every app and device in use
+  (it gates registration and `POST /device-check/attest` in every app),
+  **and** every client build still in use handles 403
+  `key_policy_rejected`. A client that only rebinds on the assert route's
+  `Device Not Found` keeps a refused key and attests a new one each time
+  it rebinds, spending keys it cannot reset. Agree the switch with the
+  client teams first.
+- The route reads `device_bindings` (`GetItem`) and `credentials`
+  (`GetItem`), which identity already may.
+- `POST /device-check/assessment-challenge` and `/assessment-token` are
+  removed (above); drop `ASSESSMENT_TOKEN_AUDIENCE` from the start script.
+
+#### Moderators' alert phones (0.59.0)
+
+No new table, index or IAM action. The phones are one item in
+`DYNAMODB_IDENTITY_LINKS_TABLE` (`GetItem`, `UpdateItem`), and listing reads
+each moderator's `credentials` row (`GetItem`).
+
+- `MODERATOR_PUSH_CLIENT_IDS`: the service clients that may call
+  `GET`/`DELETE /moderators/push` (production: `owner-kas-relay`). Unset ⇒
+  403.
+
+#### The agent key's agreement to its owner (0.61.0)
+
+No new table, index or IAM action. `agent_delegations` gains one optional
+attribute, `proved_owner` (String), and existing rows need no change: a
+delegation in force keeps minting and its owner renews it as before.
+
+- `AGENT_OWNER_PROOF`: `enforce` (the default since 0.61.1; 0.61.0 defaulted
+  to `log`) or `log`; anything else fails startup. Startup prints the mode to
+  stdout, whatever `RUST_LOG` is: `Agent owner proof: Enforce`. Under
+  `enforce` an authorize without the agent key's agreement becomes a claim
+  that mints nothing until the agent calls `POST /agents/confirm`. Under
+  `log` it is accepted and logged at warn (`authorized without its key's
+  agreement`, target `authnz_rs::agent`): for development, or until the
+  agent builds in use agree to their owner. Do not leave it set in
+  production.
+- Under `enforce`, agent builds must agree to their owner, by `proof` in the
+  authorize or by `/agents/claim` and `/agents/confirm`: an older one stays
+  at 403 `Forbidden: agent has not confirmed its owner` after a new
+  authorize. A delegation in force is not affected.
+- **Upgrading to 0.61.1 without the variable** therefore changes what an
+  authorize does. To keep the old behaviour set `AGENT_OWNER_PROOF=log`
+  explicitly, knowing that it accepts an agent without its agreement.
+- 0.60.0 reads a claim that waits as `unassessed` and mints nothing for it.
+  But it knows no agreement, so after a rollback every authorize counts as
+  under `log`: prefer a fixed release to a rollback.
 
 ### Systemd Service Setup
 

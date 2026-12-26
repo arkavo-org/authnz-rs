@@ -10,6 +10,9 @@ paths:
   - "src/entities.rs"
   - "src/entitlements.rs"
   - "src/constants.rs"
+  - "src/moderator.rs"
+  - "src/moderator_tests.rs"
+  - "src/db/moderator.rs"
 ---
 
 # Derived entitlements, the market and the entity view
@@ -121,7 +124,7 @@ paths:
   drops any); the cached snapshot keeps them all. `owned_campaign.tiers`
   lists at most `MAX_CLAIM_OWNED_TIERS` (25; every owned tier still yields
   its entitlement values). A patron's CWT at the cap is about 44.8 KB, a
-  creator's with 40 tiers about 56.9 KB, under the 64 KiB HTTP/2 header
+  creator's with 40 tiers about 56.9 KB, under the 128 KiB HTTP/2 header
   limit (`MAX_REQUEST_HEADER_LIST_BYTES`); the caps rise once the
   title-slug tier form is retired.
 - **The whole `https://patreon.arkavo.com/` namespace is derived-only**
@@ -140,6 +143,116 @@ paths:
   and catalog metadata with it (tdf-iroh-s3#38). The platform defines it with
   no listed values, `anyOf` (opentdf-platform#64). No viewer is granted
   another creator's value yet.
+- **Official attribute** (#191, `constants::OFFICIAL_ATTRIBUTE`):
+  `https://arkavo.net/attr/official/value/<account id>` seals what an
+  operator's own account publishes for every signed-in person. The
+  platform grants it from its own fixed source (read to every person,
+  publish to that account; owner decision 2026-12-07). Identity holds no
+  "official" concept and never emits, stores or delegates it
+  (`is_never_stored`): `validate_fqns` refuses it, `effective_entitlements`
+  drops a stored copy, and the `credentials` read strips one
+  (`db::strip_never_stored`) so no delegation can name it.
+
+## creator_access.rs: Creator subscriptions (#189)
+
+Contract: [docs/creator-access-purchase.md](docs/creator-access-purchase.md),
+built against by the viewer app (arkavo-ios ADR-0084) and the platform's
+lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
+
+- A viewer subscribes to **one** creator's catalog: an auto-renewable
+  subscription, **a group and product per creator** (owner decisions
+  2026-12-06). Identity records the subscription and states it; the
+  platform decides. Content is sealed to
+  `https://arkavo.net/attr/purchase/value/<creator>`
+  (`constants::PURCHASE_ATTRIBUTE`), which identity never emits, stores or
+  delegates (`is_never_stored`). A buyer never gets the creator's own value.
+- **The creator is the product id**, which Apple signs into every
+  transaction: `<APP_STORE_<TAG>_CREATOR_ACCESS_PRODUCT_PREFIX><creator
+  uuid>`, the uuid bare, lowercase and hyphenated, nothing else
+  (`AppStoreApp::creator_of`, `grant_for`). A prefix that is not product-id
+  characters, is over 64 bytes, starts a listed product of the app, or
+  clashes with another app's products or prefix leaves the app(s) out, as
+  a shared product id does. `appAccountToken` is the buyer's account id, as
+  for the membership. Identity holds no per-creator config.
+- **Recording is the membership's path, unchanged**: `decode_transaction`
+  (Apple's `expiresDate`), the `appstore#` link, `put_app_store_state`
+  into the buyer's `app_store` map, every notification type, grace,
+  refund and revocation. `Grant::CreatorAccess` has no FQN, and
+  `grant_of` returns it for a creator record, so `app_store_active` never
+  counts one toward publish or online play. The post answers
+  `{active, expires_at, environment, creator}` (grace included).
+- **The move rule's (b) applies in Production to creator subscriptions**:
+  a newer period whose `appAccountToken` names another live account moves
+  the subscription there (two Arkavo accounts on one Apple Account; a
+  resubscription keeps its `originalTransactionId`). Membership products
+  keep the Sandbox-only rule.
+- `GET /accounts/:buyer/purchases/:creator`: the `/entities` gate
+  (`ENTITY_CLIENT_IDS`/`ADMIN_CLIENT_IDS`), never rate-limited. 200
+  `{expires_at}` (latest end, grace included, over unrevoked records of
+  that creator) is the only yes; 404 the only no (lapsed, refunded, a
+  deleted buyer or creator, buyer = creator); 401 means re-mint the
+  service token. Strongly consistent, no cache at identity.
+- `GET /creator-access/purchases` (passkey CWT): per creator
+  `{creator, expires_at, active, will_renew, creator_live}` (`will_renew`,
+  0.54.0: Apple's `autoRenewStatus` from the last notification's renewal
+  info, of the record giving `expires_at`; `null` until one arrives; stored
+  as a Set-only key of the `app_store` record, so the app's post keeps it),
+  listed until
+  `CREATOR_ACCESS_LISTED_SECONDS` (90 d) after the access ended; all
+  refunded ⇒ left out. `creator_live: false` tells the app to have the
+  buyer cancel: Apple keeps billing a deleted creator's subscribers.
+
+## moderator.rs: The moderator role (#182)
+
+- Identity is the one source of who moderates. A person token whose
+  account holds the role carries `moderator` in `arkavo_roles` after
+  `user` (`oidc::person_roles`). Contract:
+  [docs/moderator-role.md](docs/moderator-role.md), which arks builds
+  against.
+- **Added per mint site**, never inside `AuthenticatedUser::webauthn`, so
+  a site that forgets fails safe: passkey sign-in, session renewal, the
+  age-range re-mint, `/oauth/authorize` and `/entities` build their user
+  with `AuthenticatedUser::person(&record)`. The code exchange and the refresh grant recompute it
+  from the row they re-read. **Never** on DeviceCheck tokens
+  (`device_check::device_token_user`), the registration token (no
+  `with_moderator`, and `ArkavoUserClaims::stored_only` strips it), agent
+  or purpose tokens. Revocation lag: one token lifetime, 1 h + 60 s.
+- `PUT`/`DELETE`/`GET /admin/users/:id/moderator`: service CWT on
+  `MODERATOR_ADMIN_CLIENT_IDS` only (an operator's client; startup fails
+  if an id is also on `MODERATION_CLIENT_IDS`). `PUT` and `DELETE` require
+  `{"reason"}`. A removal is recorded on the record, never deleted; a
+  re-grant moves the removed record to `moderator_history`. **The row is
+  the audit record** (owner decision 2026-12-06): an append-only history
+  of every grant and removal. The `audit moderator_role` line (info, no
+  reason) appears only where info logging is on.
+- `UserCredentials::moderator` reads a malformed record as not held.
+
+## moderator_push.rs: Moderators' alert phones (0.59.0)
+
+Contract: [docs/moderator-push.md](docs/moderator-push.md), built against by
+arks (the read and prune) and the Arkavo app (register, sign out).
+
+- `PUT`/`DELETE /me/moderator-push` (passkey auth CWT, original or renewed,
+  `agent::verify_passkey_auth_token`): `{apns_token (lowercase hex 64–200),
+  environment: "production"}` / `{apns_token}`. The `PUT` reads the role
+  from the row (`holds_moderator_role`, consistent), never from the token's
+  claim: 403 `not_moderator`; a deleted account 401. The `DELETE` takes any
+  live account. Checks run auth, body, then the store.
+- `GET`/`DELETE /moderators/push`: service CWT on
+  `MODERATOR_PUSH_CLIENT_IDS` (production `owner-kas-relay`, its own grant;
+  `arks-media` is kept away from push tokens on purpose). The read lists
+  the phones of accounts whose row holds the role **at that read** (one
+  `holds_moderator_role` per registered account), `no-store`, no account
+  ids, `[]` when none; a store fault is 500, never "none". The `DELETE`
+  removes exactly that token wherever registered.
+- `register`: a token moves to the account registering it (one token per
+  install), at most `MAX_DEVICES_PER_ACCOUNT` (5, the oldest replaced),
+  `MAX_DEVICES_TOTAL` (500, 503 `moderator_push_full`).
+- The role's removal (`moderator::delete_moderator`, either outcome) erases
+  the account's phones, best effort (`forget_on_role_removal`): the read
+  never lists them anyway. The deletion sweep erases them as a step that
+  stops the sweep on failure.
+- An APNs token is never logged, only `token_ref` (a SHA-256 prefix).
 
 ## market.rs: market.arkavo.com lifetime membership (#141)
 
@@ -184,6 +297,28 @@ paths:
 - Deletion: the sweep's link step removes `market#` rows (they carry
   `user_id`); the tombstone drops `market_links`. The purchase is then free
   for another account.
+- **The deletion signal** (`market/deletion.rs`, owner decision
+  2026-12-24): with `MARKET_DELETION_TOKEN` set, a deleted account is sent
+  to the market as `DELETE <issuer>/subscriptions/<account uuid>`, no body,
+  its own bearer secret (never the lookup token; equal values leave it
+  off), 30 s timeout. `204` is the only final answer; `401` (wrong token)
+  and `404` (the path is not a lowercase hyphenated UUID: the market answers
+  `204` when it holds nothing) are logged as errors and tried again like
+  any failure (`Signalled::NotAnAccount` lets the startup backlog skip a
+  `404` instead of stopping at it).
+- **Paced** (`deletion::Pace`, one per `MarketSource`): calls start at
+  least `MARKET_DELETION_PACE_MILLIS` (250) apart, at most four a second
+  (they may overlap while waiting for answers), because the
+  market limits each client network (20 a second, bursts of 60) and the
+  subscription lookups share that allowance. A `429` holds every later
+  call for its `Retry-After` (seconds; default 5, at most 300) and is
+  `Signalled::TooMany`, never a skip or the end of the backlog, unless
+  `MARKET_DELETION_MAX_CONSECUTIVE_429` (10) come in a row for one account:
+  then the backlog stops, left for the next start.
+- **Order**: set `MARKET_DELETION_TOKEN` only once the market's `DELETE`
+  route is live. Before, it answers 405, retried until abandoned. When and how often: `account.rs` (see
+  `account-deletion.md`). Contract: arkavo-com/market
+  `docs/market-identity-interface.md`.
 
 ## entities.rs: Service-gated entity lookup (spec §2.4)
 
@@ -195,8 +330,7 @@ paths:
 - Gate: service CWT on `ENTITY_CLIENT_IDS` ∪ `ADMIN_CLIENT_IDS`
 - **A person is the live view of a fresh mint** (0.26.0): its claims are
   what that account's own token would carry at that moment (any human
-  token: Apple and Google sign-ins also carry roles `["user"]` and
-  `sub` `arkavo:<uuid>`), from the same builder
+  token: roles `["user"]`, `sub` `arkavo:<uuid>`), from the same builder
   (`oidc::try_arkavo_user_claims_from`): `arkavo_entitlements` stored +
   derived (Patreon campaign/tier values, publish, creator) and
   `arkavo_patreon` as the token's map in JSON (#128's names, `creator_sub`

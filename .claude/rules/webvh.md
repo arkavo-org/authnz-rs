@@ -23,6 +23,10 @@ Contract and rollout: [docs/did-handle-binding.md](docs/did-handle-binding.md).
     `https://<label>.arkavo.social/.well-known/did.json`. 404 unless the
     handle row is owned, not retired, names the account's live DID, and the
     latest state names the handle.
+  - All three: 200 answers carry `Cache-Control: public, max-age=60` (so a
+    deletion shows within a minute), errors carry none; per-peer
+    `PUBLIC_READ_LIMIT`; the account's log and liveness come from one read
+    (`get_live_webvh_log`).
 - `:id` is a UUID (resolved by account key, the DID's path must match) or a
   legacy name, resolved **only** through the permanent handle row, whose DID
   must match the log's id and path. The handle row is the reserved-name map:

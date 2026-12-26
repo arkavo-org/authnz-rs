@@ -14,7 +14,6 @@
 use crate::cwt::{CWT_TAG_PREFIX, CwtError, strip_cwt_tag};
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1Builder, HeaderBuilder, iana};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer, signature::Verifier};
 
 /// The payload key of the account's permanent handle.
 pub const HANDLE_CLAIM: &str = "arkavo_handle";
@@ -38,6 +37,11 @@ pub struct Profile {
     /// Which entitlements it may carry, each only while the account holds it.
     /// `None`: no entitlement.
     pub may_entitle: Option<fn(&str) -> bool>,
+    /// Whether the token names no account, only a pseudonym (the activity
+    /// token). Such a token is never a canary token (#208,
+    /// `token_signer`): a key only the canary's tokens carry would tie the
+    /// pseudonym to the canary list.
+    pub pseudonymous: bool,
 }
 
 /// Every profile.
@@ -130,15 +134,38 @@ fn int(n: i64) -> Value {
 pub fn mint(
     profile: &Profile,
     claims: &Claims,
-    key: &SigningKey,
+    key: &impl crate::signer::CoseSigner,
     kid: &[u8],
 ) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(profile, claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_now(unsigned, key))
+}
+
+/// [`mint`] with a signer that may wait (the KMS key, #208).
+pub async fn mint_with(
+    profile: &Profile,
+    claims: &Claims,
+    key: &dyn crate::signer::AsyncCoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
+    let unsigned = unsigned(profile, claims, key.algorithm(), kid)?;
+    finish(crate::signer::sign_later(unsigned, key).await?)
+}
+
+/// The COSE_Sign1 of `claims` under `profile`, its signature still empty.
+fn unsigned(
+    profile: &Profile,
+    claims: &Claims,
+    alg: iana::Algorithm,
+    kid: &[u8],
+) -> Result<coset::CoseSign1, CwtError> {
     if !profile.allows(claims) {
         return Err(CwtError::Malformed);
     }
     let text = |s: &str| Value::Text(s.into());
     // Deterministic order: integer keys ascending, then text keys by encoded
-    // length (`arkavo_handle` is shorter than `arkavo_entitlements`).
+    // length, then bytewise. `arkavo_handle` is shorter than
+    // `arkavo_entitlements`.
     let mut entries = vec![
         (int(1), text(&claims.iss)),
         (int(2), text(&claims.sub)),
@@ -162,27 +189,27 @@ pub fn mint(
         .map_err(|_| CwtError::Malformed)?;
 
     let protected = HeaderBuilder::new()
-        .algorithm(iana::Algorithm::ES256)
+        .algorithm(alg)
         .key_id(kid.to_vec())
         .content_type(profile.content_type.to_string())
         .build();
-    let inner = CoseSign1Builder::new()
+    Ok(CoseSign1Builder::new()
         .protected(protected)
         .payload(bytes)
-        .create_signature(b"", |to_sign| {
-            let sig: Signature = key.sign(to_sign);
-            sig.to_bytes().to_vec()
-        })
-        .build()
-        .to_vec()
-        .map_err(|_| CwtError::Malformed)?;
+        .build())
+}
+
+/// The signed message, in the CWT tag.
+fn finish(sign1: coset::CoseSign1) -> Result<Vec<u8>, CwtError> {
+    let inner = sign1.to_vec().map_err(|_| CwtError::Malformed)?;
     let mut out = Vec::with_capacity(CWT_TAG_PREFIX.len() + inner.len());
     out.extend_from_slice(&CWT_TAG_PREFIX);
     out.extend_from_slice(&inner);
     Ok(out)
 }
 
-/// A verifier's first checks, as a reference: the tag, ES256, the content
+/// A verifier's first checks, as a reference: the tag, the `alg` (that of
+/// the key the `kid` names: ES256 or ML-DSA-87), the content
 /// type, a `kid` in `keys`, the signature, and exactly the profile's claims.
 /// The caller then checks the issuer, the audience and
 /// [`Claims::check_time`]. Identity never accepts a purpose token; this
@@ -195,9 +222,8 @@ pub fn open(
     let sign1 =
         coset::CoseSign1::from_slice(strip_cwt_tag(bytes)?).map_err(|_| CwtError::Malformed)?;
     let header = &sign1.protected.header;
-    match header.alg {
-        Some(coset::Algorithm::Assigned(iana::Algorithm::ES256)) => {}
-        _ => return Err(CwtError::UnsupportedAlg),
+    if !crate::keys::is_supported_alg(&header.alg) {
+        return Err(CwtError::UnsupportedAlg);
     }
     if header.content_type != Some(coset::ContentType::Text(profile.content_type.into()))
         || !header.crit.is_empty()
@@ -205,13 +231,7 @@ pub fn open(
     {
         return Err(CwtError::Malformed);
     }
-    let key = keys.get(&header.key_id).ok_or(CwtError::UnknownKey)?;
-    sign1
-        .verify_signature(b"", |sig_bytes, to_verify| {
-            let sig = Signature::from_slice(sig_bytes).map_err(|_| ())?;
-            key.verify(to_verify, &sig).map_err(|_| ())
-        })
-        .map_err(|_| CwtError::InvalidSignature)?;
+    keys.verify_sign1(&sign1)?;
     let claims = parse_payload(sign1.payload.as_deref().ok_or(CwtError::Malformed)?)?;
     if !profile.allows(&claims) {
         return Err(CwtError::Malformed);
@@ -333,6 +353,7 @@ fn parse_cnf(v: &Value) -> Result<([u8; 32], [u8; 32]), CwtError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
     use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"purpose-test-kid";
@@ -382,6 +403,7 @@ mod tests {
             bound: false,
             handle: false,
             may_entitle: Some(|e| e == HELD),
+            pseudonymous: false,
         };
         let key = SigningKey::generate();
         let keys = crate::keys::KeySet::new(*key.verifying_key(), KID.to_vec());

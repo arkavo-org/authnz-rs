@@ -5,9 +5,7 @@
 
 use crate::AppState;
 use crate::authentication_tests::{Registered, registered_account, unique_name};
-use crate::constants::{
-    PASSKEY_SESSION_TOKEN_SECONDS, SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS,
-};
+use crate::constants::{PASSKEY_SESSION_TOKEN_SECONDS, SESSION_MAX_SECONDS};
 use crate::db::Session;
 use crate::session::{
     Ended, SessionError, open_message, refresh_message, session_id_for, signout_message,
@@ -411,7 +409,8 @@ async fn a_session_renews_rotates_and_ends_on_reuse() {
         session_id_for(&claims_of(&h.state, &sign_in).cti).to_string()
     );
     assert_eq!(opened["sessionExpiresAt"], asserted + SESSION_MAX_SECONDS);
-    assert_eq!(opened["idleTimeoutSeconds"], SESSION_IDLE_LIMIT_SECONDS);
+    // No idle limit (#183): the idle limit stated is the whole session.
+    assert_eq!(opened["idleTimeoutSeconds"], SESSION_MAX_SECONDS);
     let first = opened["credential"].as_str().unwrap().to_string();
     assert!(first.starts_with("1."));
 
@@ -467,6 +466,116 @@ async fn a_session_renews_rotates_and_ends_on_reuse() {
 }
 
 #[tokio::test]
+async fn a_canary_s_renewal_is_ml_dsa_87_and_a_failed_signature_keeps_the_credential() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let base = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let (down, _) = with_canary(base.clone(), &[r.user_id], &[], Canary::Down);
+    let (up, kid) = with_canary(base, &[r.user_id], &[], Canary::Up);
+    let h_down = harness_with(down);
+    let h = harness_with(up);
+    let device = Device::new();
+    let sign_in = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 10);
+    let (st, opened) = h.open(&sign_in, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let first = opened["credential"].as_str().unwrap().to_string();
+
+    // The signer down: 503, and the credential is not spent.
+    let (st, body) = h_down.refresh(&device, &id, &first).await;
+    assert_eq!(
+        (st, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signing_unavailable"))
+    );
+    let (st, renewed) = h.refresh(&device, &id, &first).await;
+    assert_eq!(st, StatusCode::OK, "{renewed}");
+    let token = renewed["token"].as_str().unwrap();
+    assert_eq!(alg_and_kid(token), (ML_DSA_87, kid));
+    crate::agent::verify_passkey_auth_token(&h.state, &token_headers(token)).unwrap();
+}
+
+#[tokio::test]
+async fn a_fresh_registration_opens_a_session_without_a_second_prompt() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let h = harness(&r);
+    let device = Device::new();
+    // The token `POST /register` answered with.
+    let registered = claims_of(&h.state, &r.token);
+
+    let (st, opened) = h.open(&r.token, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    assert_eq!(
+        opened["sessionExpiresAt"],
+        registered.iat + SESSION_MAX_SECONDS
+    );
+    let (st, again) = h.open(&r.token, &device).await;
+    assert_eq!(
+        (st, again["error"].as_str()),
+        (StatusCode::CONFLICT, Some("session_exists"))
+    );
+
+    // The first renewal may follow at once. Its token is an ordinary renewed
+    // passkey auth token: an hour at most, and `auth_time` = the registration,
+    // so it never passes for a fresh sign-in.
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let credential = opened["credential"].as_str().unwrap().to_string();
+    let (st, b) = h.refresh(&device, &id, &credential).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let renewed = claims_of(&h.state, b["token"].as_str().unwrap());
+    assert_eq!(renewed.custom.auth_time, Some(registered.iat));
+    assert!(renewed.exp - renewed.iat <= PASSKEY_SESSION_TOKEN_SECONDS);
+}
+
+/// The renewal straight after registration is what a new account's first
+/// protected call carries, so it must have a passkey sign-in token's shape:
+/// the platform audience beside `arkavo`, the account `sub`, `idp` and the
+/// account claims, all from configuration and the account row, never from
+/// the registration token that opened the session.
+#[tokio::test]
+async fn the_first_renewal_after_registration_carries_the_sign_in_claims() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let mut state = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let platform = "https://platform.example";
+    state.platform_audience = std::sync::Arc::new(Some(platform.to_string()));
+    let h = harness_with(state);
+    let device = Device::new();
+    let registered = claims_of(&h.state, &r.token);
+
+    let (st, opened) = h.open(&r.token, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let credential = opened["credential"].as_str().unwrap().to_string();
+    let (st, b) = h.refresh(&device, &id, &credential).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    let renewed = claims_of(&h.state, b["token"].as_str().unwrap());
+
+    let signed_in = crate::authn::passkey_auth_claims(
+        &h.state,
+        &uuid::Uuid::parse_str(&registered.sub).unwrap(),
+        false,
+    );
+    assert_eq!(
+        renewed.aud,
+        crate::cwt::Audience::Multiple(vec!["arkavo".into(), platform.into()])
+    );
+    assert_eq!(renewed.aud, signed_in.aud);
+    assert_eq!(renewed.sub, registered.sub);
+    assert_eq!(renewed.custom.idp, signed_in.custom.idp);
+    assert_eq!(
+        renewed.custom.arkavo_account_id.as_deref(),
+        Some(registered.sub.as_str())
+    );
+    assert!(renewed.custom.arkavo_entitlements.is_some());
+    assert_eq!(renewed.custom.auth_time, Some(registered.iat));
+}
+
+#[tokio::test]
 async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
@@ -513,15 +622,34 @@ async fn opening_needs_a_fresh_original_token_and_the_key_s_proof() {
         (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
     );
 
-    // A registration CWT is not a passkey sign-in.
-    let (st, _) = h
+    // A registration CWT more than 300 s old opens nothing (#183): one
+    // captured later is no passkey ceremony.
+    let old_registration = crate::test_helpers::registration_cwt_aged(&h.state, r.user_id, 301);
+    let (st, b) = h
         .post(
             "/session",
-            Some(&r.token),
-            json!({"publicKey": pk, "proof": "AA"}),
+            Some(&old_registration),
+            json!({"publicKey": pk, "proof": proof_for(&old_registration)}),
         )
         .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        (st, b["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
+    );
+
+    // Neither an auth token's lifetime nor a registration's.
+    let two_hours = crate::test_helpers::auth_cwt_lasting(&h.state, r.user_id, 7200);
+    let (st, b) = h
+        .post(
+            "/session",
+            Some(&two_hours),
+            json!({"publicKey": pk, "proof": proof_for(&two_hours)}),
+        )
+        .await;
+    assert_eq!(
+        (st, b["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("passkey_assertion_required"))
+    );
 
     let fresh = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 0);
     let compressed =
@@ -610,7 +738,7 @@ async fn a_bad_proof_or_credential_keeps_the_session() {
 }
 
 #[tokio::test]
-async fn idle_and_absolute_timeouts_end_the_session() {
+async fn only_the_absolute_timeout_ends_the_session() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
     };
@@ -631,13 +759,28 @@ async fn idle_and_absolute_timeouts_end_the_session() {
     let (st, b) = h.refresh(&device, &id, &credential).await;
     assert_eq!(st, StatusCode::OK, "{b}");
 
+    // No idle limit (#183): never renewed since a sign-in 2 h, 12 h or 23 h
+    // ago, the session still renews.
+    for age in [2 * 3600, 12 * 3600, 23 * 3600] {
+        let (id, credential) = h.stored(&r, &device, now - age, now - age).await;
+        let (st, b) = h.refresh(&device, &id, &credential).await;
+        assert_eq!(st, StatusCode::OK, "{age} s: {b}");
+    }
+
+    // Never renewed, at the deadline: `expired`, never `idle`.
     let (id, credential) = h
-        .stored(&r, &device, now - 7200, now - SESSION_IDLE_LIMIT_SECONDS)
+        .stored(
+            &r,
+            &device,
+            now - SESSION_MAX_SECONDS,
+            now - SESSION_MAX_SECONDS,
+        )
         .await;
     let (st, b) = h.refresh(&device, &id, &credential).await;
-    assert_eq!((st, reason(&b)), (StatusCode::UNAUTHORIZED, Some("idle")));
-    let (_, b) = h.refresh(&device, &id, &credential).await;
-    assert_eq!(reason(&b), Some("not_found"), "ended, not just refused");
+    assert_eq!(
+        (st, reason(&b)),
+        (StatusCode::UNAUTHORIZED, Some("expired"))
+    );
 
     let (id, credential) = h
         .stored(&r, &device, now - SESSION_MAX_SECONDS, now - 60)
@@ -740,6 +883,68 @@ async fn a_renewed_token_says_whether_apple_is_linked_now() {
             Some(Value::Bool(want)),
             "{step}"
         );
+        credential = renewed["credential"].as_str().unwrap().to_string();
+    }
+}
+
+/// #182: a renewal re-reads the account, so the moderator role appears on
+/// the next renewed token after a grant and is gone from the next one after
+/// a removal: a removal lasts at most one token lifetime.
+#[tokio::test]
+async fn a_renewed_token_carries_the_moderator_role_while_it_is_held() {
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let h = harness(&r);
+    let device = Device::new();
+    let sign_in = crate::test_helpers::auth_cwt_aged(&h.state, r.user_id, 10);
+    let (st, opened) = h.open(&sign_in, &device).await;
+    assert_eq!(st, StatusCode::CREATED, "{opened}");
+    let id = opened["sessionId"].as_str().unwrap().to_string();
+    let mut credential = opened["credential"].as_str().unwrap().to_string();
+
+    let store = &r.ceremony.store;
+    let grant = crate::db::ModeratorRecord {
+        reason: "test".into(),
+        granted_by: "client:moderator-admin".into(),
+        granted_at: Utc::now().timestamp(),
+        removed_by: None,
+        removed_at: None,
+        removal_reason: None,
+    };
+    for (step, want) in [
+        ("never granted", vec!["user"]),
+        ("granted", vec!["user", "moderator"]),
+        ("removed", vec!["user"]),
+    ] {
+        match step {
+            "granted" => {
+                store.grant_moderator(&r.user_id, &grant).await.unwrap();
+            }
+            "removed" => {
+                store
+                    .remove_moderator(
+                        &r.user_id,
+                        "client:moderator-admin",
+                        Utc::now().timestamp(),
+                        "test",
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let (st, renewed) = h.refresh(&device, &id, &credential).await;
+        assert_eq!(st, StatusCode::OK, "{step}: {renewed}");
+        let bytes = crate::cwt::decode_from_header(renewed["token"].as_str().unwrap()).unwrap();
+        let opts = crate::cwt::VerifyOptions {
+            expected_iss: Some(&h.state.issuer),
+            expected_aud: Some("arkavo"),
+            now: Utc::now().timestamp(),
+            skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
+        };
+        let claims = crate::cwt::verify(&bytes, &h.state.cwt_keys, &opts).unwrap();
+        assert_eq!(claims.custom.arkavo_roles.unwrap(), want, "{step}");
         credential = renewed["credential"].as_str().unwrap().to_string();
     }
 }

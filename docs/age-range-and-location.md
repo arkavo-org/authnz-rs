@@ -98,17 +98,17 @@ with `FACTS_POLICY_ATTRIBUTE`, and protected by an `HS256` `policyBinding` and
   "facts_id": "<facts_id>",
   "exp": 1790003600,
   "location": {
-    "country": "US",
-    "region": "US-TX"
+    "country": "US"
   }
 }
 ```
 
 - `country`: ISO 3166-1 alpha-2 uppercase country code.
-- `region`: optional ISO 3166-2 uppercase subdivision code (`<COUNTRY>-<SUB>`),
-  omitted when the database has none for the IP.
+- No region or anything finer, whatever the GeoIP database holds (0.61.2;
+  before it, an optional ISO 3166-2 `region` was added where the database had
+  one).
 - Re-resolved from `ConnectInfo<SocketAddr>` on every `POST /session/refresh`
-  so traveling viewers get their current region automatically.
+  so traveling viewers get their current country automatically.
 
 ## Endpoints
 
@@ -194,7 +194,8 @@ and returns a fresh passkey auth CWT carrying `arkavo_facts_id` and
 Authorized exclusively to service CWTs (passed in `X-Auth-Token`) listed in
 `ENTITY_CLIENT_IDS` or `ADMIN_CLIENT_IDS` (same gate as `GET /entities/:id`,
 for `opentdf-platform`).
-Returns `404` when unknown/expired, or `200 OK` with
+Returns `404` when unknown, expired or its account has been deleted (that
+bundle is evicted), or `200 OK` with
 `Cache-Control: private, max-age=<remaining>`:
 
 ```json

@@ -11,7 +11,6 @@
 use crate::constants::LOG_READER_ATTRIBUTE;
 use crate::cwt::CwtError;
 use crate::purpose_token::{self, Claims, Profile};
-use p256::ecdsa::SigningKey;
 
 /// `exp - iat`.
 pub const LIFETIME_SECONDS: i64 = 900;
@@ -24,6 +23,7 @@ pub const PROFILE: Profile = Profile {
     handle: false,
     // Never another value of the attribute, such as an auditor's.
     may_entitle: Some(|e| owner_of(e).is_some()),
+    pseudonymous: true,
 };
 
 /// An activity token's payload.
@@ -72,7 +72,11 @@ impl ActivityToken {
 }
 
 /// Sign `t` with `key` under `kid`: the tag-61 CWT bytes.
-pub fn mint(t: &ActivityToken, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
+pub fn mint(
+    t: &ActivityToken,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
     purpose_token::mint(&PROFILE, &t.claims(), key, kid)
 }
 
@@ -114,6 +118,7 @@ mod tests {
     use crate::keys::KeySet;
     use ciborium::value::Value;
     use coset::CborSerializable;
+    use p256::ecdsa::SigningKey;
     use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"activity-test-kid";

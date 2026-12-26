@@ -45,6 +45,8 @@ pub(crate) fn router(state: AppState) -> Router {
             get(crate::agent::generate_agent_challenge),
         )
         .route("/agents/token", post(crate::agent::issue_agent_token))
+        .route("/agents/claim", post(crate::agent_owner::read_claim))
+        .route("/agents/confirm", post(crate::agent_owner::confirm_owner))
         .route(
             "/agents/:did/quarantine",
             post(crate::agent_state::quarantine_agent),
@@ -58,7 +60,10 @@ pub(crate) fn router(state: AppState) -> Router {
             "/agents/:did/appraisal",
             post(crate::agent_state::appraise_agent),
         )
-        .route("/guardians", post(crate::guardian::enroll_guardian))
+        .route(
+            "/guardians",
+            get(crate::guardian::list_guardians).post(crate::guardian::enroll_guardian),
+        )
         .route(
             "/guardians/:guardian_id",
             delete(crate::guardian::revoke_guardian),
@@ -92,8 +97,9 @@ impl Plane {
             .put_user_entitlements(&user.user_id, &ents)
             .await
             .unwrap();
-        let token =
-            crate::authn::mint_auth_token(&self.state, &user.user_id, false, None, None).unwrap();
+        let token = crate::authn::mint_auth_token(&self.state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         (user.user_id, token)
     }
 
@@ -222,7 +228,7 @@ impl Plane {
     }
 
     /// An `agents:delegate`-style OIDC access token for `owner`.
-    pub fn delegate_token(
+    pub async fn delegate_token(
         &self,
         owner: Uuid,
         client: &str,
@@ -242,6 +248,7 @@ impl Plane {
             }),
             None,
         )
+        .await
         .unwrap()
     }
 
@@ -452,6 +459,7 @@ async fn the_owner_appraisal_runs_from_the_passkey_assertion() {
             "webauthn",
             Some(auth_time)
         )
+        .await
     );
     let (st, body) = p
         .authorize(
@@ -466,7 +474,7 @@ async fn the_owner_appraisal_runs_from_the_passkey_assertion() {
     // the pinned body, and nothing is written.
     let mut short = p.state.clone();
     short.appraisal.owner_ttl_seconds = 600;
-    let authorize_with = |auth_time: i64, a: &SigningKey| {
+    let authorize_with = async |auth_time: i64, a: &SigningKey| {
         let bearer = format!(
             "Bearer {}",
             p.delegate_token(
@@ -476,6 +484,7 @@ async fn the_owner_appraisal_runs_from_the_passkey_assertion() {
                 "webauthn",
                 Some(auth_time)
             )
+            .await
         );
         Request::post("/agents/authorize")
             .header("Authorization", bearer)
@@ -485,7 +494,7 @@ async fn the_owner_appraisal_runs_from_the_passkey_assertion() {
     };
     let a = fresh_agent();
     let resp = router(short.clone())
-        .oneshot(authorize_with(Utc::now().timestamp() - 900, &a))
+        .oneshot(authorize_with(Utc::now().timestamp() - 900, &a).await)
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -505,7 +514,7 @@ async fn the_owner_appraisal_runs_from_the_passkey_assertion() {
     // Within that lifetime: the deadline is auth_time + 600.
     let recent = Utc::now().timestamp() - 300;
     let resp = router(short)
-        .oneshot(authorize_with(recent, &a))
+        .oneshot(authorize_with(recent, &a).await)
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -867,6 +876,7 @@ async fn agents_delegate_access_token_authorizes() {
             "webauthn",
             Some(Utc::now().timestamp() - 120)
         )
+        .await
     );
     let (st, body) = p
         .authorize(
@@ -929,7 +939,7 @@ async fn access_tokens_without_delegate_rights_are_refused() {
         let a = fresh_agent();
         let bearer = format!(
             "Bearer {}",
-            p.delegate_token(owner, client, scope, idp, auth_time)
+            p.delegate_token(owner, client, scope, idp, auth_time).await
         );
         let (st, body) = p
             .authorize(
@@ -1030,6 +1040,7 @@ async fn a_delegate_token_stops_working_once_its_client_is_delisted() {
             "webauthn",
             Some(Utc::now().timestamp())
         )
+        .await
     );
     // The allowlist is read when the token is used, not when it was minted.
     let mut delisted = p.state.clone();
@@ -1671,7 +1682,7 @@ async fn an_expired_delegation_does_not_clear_the_latch() {
 }
 
 #[tokio::test]
-async fn refusal_bodies_are_contract_v2() {
+async fn refusal_bodies_are_contract_v3() {
     let Some(p) = Plane::new().await else { return };
     let (owner, cwt) = p.user(&[READ]).await;
     let auth = ("X-Auth-Token", cwt.as_str());
@@ -1706,7 +1717,7 @@ async fn refusal_bodies_are_contract_v2() {
         StatusCode::OK
     );
 
-    // The texts are pinned in docs/agent-credentials-contract.md v2; edge
+    // The texts are pinned in docs/agent-credentials-contract.md v3; edge
     // matches them byte for byte.
     let refused = |text: &str| (StatusCode::FORBIDDEN, json!(text));
     assert_eq!(
@@ -1761,6 +1772,26 @@ async fn refusal_bodies_are_contract_v2() {
             "Forbidden: passkey assertion is older than the owner appraisal lifetime; sign in again"
         )
     );
+    // A claim that waits for the agent's key.
+    let mut enforcing = p.state.clone();
+    enforcing.agent_owner_proof = crate::agent_owner::Mode::Enforce;
+    let waiting = Plane {
+        app: router(enforcing.clone()),
+        state: enforcing,
+        store: p.store.clone(),
+    };
+    let claimed = fresh_agent();
+    assert_eq!(
+        waiting
+            .authorize(auth, authorize_body(&claimed, "kit-1", false))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        waiting.mint(&claimed).await,
+        refused("Forbidden: agent has not confirmed its owner")
+    );
 }
 
 #[tokio::test]
@@ -1778,10 +1809,11 @@ async fn owner_quarantine_accepts_an_agents_delegate_token() {
     );
     let path = format!("/agents/{did}/quarantine");
     let now = Utc::now().timestamp();
-    let bearer = |user: Uuid, client: &str, scope: &str, auth_time: i64| {
+    let bearer = async |user: Uuid, client: &str, scope: &str, auth_time: i64| {
         format!(
             "Bearer {}",
             p.delegate_token(user, client, scope, "webauthn", Some(auth_time))
+                .await
         )
     };
     let body = json!({"incident": "inc-1", "evidence_ref": null});
@@ -1793,22 +1825,23 @@ async fn owner_quarantine_accepts_an_agents_delegate_token() {
                 DELEGATE_CLIENT,
                 "openid agents:delegate",
                 now - 3_700,
-            ),
+            )
+            .await,
             StatusCode::UNAUTHORIZED,
         ),
         (
             "no scope",
-            bearer(owner, DELEGATE_CLIENT, "openid", now),
+            bearer(owner, DELEGATE_CLIENT, "openid", now).await,
             StatusCode::FORBIDDEN,
         ),
         (
             "wrong client",
-            bearer(owner, "some-other-rp", "openid agents:delegate", now),
+            bearer(owner, "some-other-rp", "openid agents:delegate", now).await,
             StatusCode::FORBIDDEN,
         ),
         (
             "not the owner",
-            bearer(stranger, DELEGATE_CLIENT, "openid agents:delegate", now),
+            bearer(stranger, DELEGATE_CLIENT, "openid agents:delegate", now).await,
             StatusCode::FORBIDDEN,
         ),
     ];
@@ -1828,7 +1861,8 @@ async fn owner_quarantine_accepts_an_agents_delegate_token() {
         DELEGATE_CLIENT,
         "openid agents:delegate",
         now - 3_000,
-    );
+    )
+    .await;
     let (st, resp) = p.post_json(&path, ("Authorization", &ok), body).await;
     assert_eq!(st, StatusCode::OK, "{resp}");
     assert_eq!(resp["state"], "quarantined");
@@ -2160,37 +2194,38 @@ async fn owner_recovery_accepts_a_fresh_agents_delegate_token() {
     );
     assert_eq!(p.quarantine(&cwt, &did, "inc-1").await.0, StatusCode::OK);
     let now = Utc::now().timestamp();
-    let bearer = |user: Uuid, client: &str, scope: &str, auth_time: i64| {
+    let bearer = async |user: Uuid, client: &str, scope: &str, auth_time: i64| {
         format!(
             "Bearer {}",
             p.delegate_token(user, client, scope, "webauthn", Some(auth_time))
+                .await
         )
     };
     let cases = [
         // Fine for authorize and quarantine (≤ 3600 s), not for recovery (≤ 300 s).
         (
             "stale for recovery",
-            bearer(owner, DELEGATE_CLIENT, "openid agents:delegate", now - 400),
+            bearer(owner, DELEGATE_CLIENT, "openid agents:delegate", now - 400).await,
             StatusCode::UNAUTHORIZED,
         ),
         (
             "just past the bound",
-            bearer(owner, DELEGATE_CLIENT, "openid agents:delegate", now - 302),
+            bearer(owner, DELEGATE_CLIENT, "openid agents:delegate", now - 302).await,
             StatusCode::UNAUTHORIZED,
         ),
         (
             "no scope",
-            bearer(owner, DELEGATE_CLIENT, "openid", now),
+            bearer(owner, DELEGATE_CLIENT, "openid", now).await,
             StatusCode::FORBIDDEN,
         ),
         (
             "wrong client",
-            bearer(owner, "some-other-rp", "openid agents:delegate", now),
+            bearer(owner, "some-other-rp", "openid agents:delegate", now).await,
             StatusCode::FORBIDDEN,
         ),
         (
             "not the owner",
-            bearer(stranger, DELEGATE_CLIENT, "openid agents:delegate", now),
+            bearer(stranger, DELEGATE_CLIENT, "openid agents:delegate", now).await,
             StatusCode::FORBIDDEN,
         ),
     ];
@@ -2208,7 +2243,8 @@ async fn owner_recovery_accepts_a_fresh_agents_delegate_token() {
         DELEGATE_CLIENT,
         "openid agents:delegate",
         Utc::now().timestamp() - 299,
-    );
+    )
+    .await;
     let (st, body) = p.recover(("Authorization", &ok), &did, "inc-1").await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["state"], "unassessed");
@@ -2763,6 +2799,18 @@ async fn guardians_get_403_everywhere_but_quarantine_and_appraisal() {
         ),
         (
             "POST",
+            "/agents/claim".into(),
+            "/agents/claim".into(),
+            Some(json!({"agent_did": did, "proof": "1.AA"}).to_string()),
+        ),
+        (
+            "POST",
+            "/agents/confirm".into(),
+            "/agents/confirm".into(),
+            Some(json!({"agent_did": did, "owner": Uuid::nil(), "proof": "1.AA"}).to_string()),
+        ),
+        (
+            "POST",
             format!("/agents/{agent}/recover"),
             format!("/agents/{agent}/recover"),
             Some(json!({"incident": "g-inc-1"}).to_string()),
@@ -2782,6 +2830,7 @@ async fn guardians_get_403_everywhere_but_quarantine_and_appraisal() {
                     .to_string(),
             ),
         ),
+        ("GET", "/guardians".into(), "/guardians".into(), None),
         (
             "DELETE",
             format!("/guardians/{gid}"),
@@ -3001,6 +3050,73 @@ async fn a_public_key_enrolls_only_once_whoever_the_owner() {
             .await;
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
     }
+}
+
+/// A Guardian outlives every token, so a captured one more than five
+/// minutes from its passkey assertion (a renewed one included) adds none.
+#[tokio::test]
+async fn enrolling_a_guardian_needs_a_fresh_assertion() {
+    let Some(p) = Plane::new().await else { return };
+    let (owner, _) = p.user(&[READ]).await;
+    let gsk = fresh_agent();
+    let old = crate::test_helpers::auth_cwt_aged(&p.state, owner, 301);
+    let (st, body) = p
+        .post_json(
+            "/guardians",
+            ("X-Auth-Token", &old),
+            enroll_body(owner, &gsk, "pager"),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    let recent = crate::test_helpers::auth_cwt_aged(&p.state, owner, 290);
+    p.enroll_guardian(owner, &recent, &gsk).await;
+}
+
+/// The owner sees every Guardian they enrolled, revoked ones marked, and
+/// nobody else's.
+#[tokio::test]
+async fn an_owner_lists_their_guardians() {
+    let Some(p) = Plane::new().await else { return };
+    let (owner, cwt) = p.user(&[READ]).await;
+    let (other, other_cwt) = p.user(&[READ]).await;
+    let list = |cwt: String| {
+        p.send(
+            Request::get("/guardians")
+                .header("X-Auth-Token", cwt)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        list(cwt.clone()).await,
+        (StatusCode::OK, json!({"guardians": []}))
+    );
+
+    let (kept, gone) = (fresh_agent(), fresh_agent());
+    let kept_id = p.enroll_guardian(owner, &cwt, &kept).await;
+    let gone_id = p.enroll_guardian(owner, &cwt, &gone).await;
+    p.enroll_guardian(other, &other_cwt, &fresh_agent()).await;
+    assert_eq!(p.revoke_guardian(&cwt, &gone_id).await.0, 204);
+
+    let (st, body) = list(cwt).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let guardians = body["guardians"].as_array().unwrap();
+    assert_eq!(guardians.len(), 2, "{body}");
+    let of = |id: &str| guardians.iter().find(|g| g["guardian_id"] == id).unwrap();
+    assert_eq!(of(&kept_id)["revoked"], false);
+    assert_eq!(of(&kept_id)["name"], "pager");
+    assert_eq!(
+        of(&kept_id)["public_key"],
+        b64url(kept.verifying_key().as_bytes())
+    );
+    assert!(of(&kept_id).get("revoked_at").is_none());
+    assert_eq!(of(&gone_id)["revoked"], true);
+    assert!(of(&gone_id)["revoked_at"].is_i64());
+
+    let (st, _) = p
+        .send(Request::get("/guardians").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -3278,6 +3394,7 @@ async fn the_owner_renews_by_appraisal_but_never_a_recovered_key() {
             "webauthn",
             Some(Utc::now().timestamp() - 600)
         )
+        .await
     );
     assert_eq!(
         p.post_json(&path, ("Authorization", &bearer), json!({}))
@@ -3434,7 +3551,7 @@ async fn an_owner_appraisal_runs_from_the_assertion_and_is_clamped_to_it() {
     let path = format!("/agents/{did}/appraisal");
     // A refreshed agents:delegate token: minted now, its auth_time 50 minutes old.
     let auth_time = Utc::now().timestamp() - 3_000;
-    let bearer = |auth_time: i64| {
+    let bearer = async |auth_time: i64| {
         format!(
             "Bearer {}",
             p.delegate_token(
@@ -3444,11 +3561,16 @@ async fn an_owner_appraisal_runs_from_the_assertion_and_is_clamped_to_it() {
                 "webauthn",
                 Some(auth_time)
             )
+            .await
         )
     };
     let deadline = auth_time + 43_200;
     let (st, body) = p
-        .post_json(&path, ("Authorization", &bearer(auth_time)), json!({}))
+        .post_json(
+            &path,
+            ("Authorization", &bearer(auth_time).await),
+            json!({}),
+        )
         .await;
     assert_eq!(
         (st, &body["appraised_until"]),
@@ -3457,7 +3579,7 @@ async fn an_owner_appraisal_runs_from_the_assertion_and_is_clamped_to_it() {
     let (st, body) = p
         .post_json(
             &path,
-            ("Authorization", &bearer(auth_time)),
+            ("Authorization", &bearer(auth_time).await),
             json!({"appraised_until": deadline + 7_000}),
         )
         .await;
@@ -3470,7 +3592,7 @@ async fn an_owner_appraisal_runs_from_the_assertion_and_is_clamped_to_it() {
     let (st, body) = p
         .post_json(
             &path,
-            ("Authorization", &bearer(auth_time)),
+            ("Authorization", &bearer(auth_time).await),
             json!({"appraised_until": sooner}),
         )
         .await;
@@ -3485,7 +3607,7 @@ async fn an_owner_appraisal_runs_from_the_assertion_and_is_clamped_to_it() {
     let resp = router(short)
         .oneshot(
             Request::post(path.as_str())
-                .header("Authorization", bearer(Utc::now().timestamp() - 900))
+                .header("Authorization", bearer(Utc::now().timestamp() - 900).await)
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -3573,8 +3695,9 @@ async fn the_owner_revokes_with_an_agents_delegate_bearer_token() {
             .0
         }
     };
-    let token = |who: Uuid, client: &str, scope: &str, idp: &str, age: i64| {
+    let token = async |who: Uuid, client: &str, scope: &str, idp: &str, age: i64| {
         p.delegate_token(who, client, scope, idp, Some(now - age))
+            .await
     };
     let scope = "openid agents:delegate";
 
@@ -3582,11 +3705,11 @@ async fn the_owner_revokes_with_an_agents_delegate_bearer_token() {
     // delegate scope, a client off the allowlist, a federated sign-in,
     // another account.
     for refused in [
-        token(owner, DELEGATE_CLIENT, scope, "webauthn", 3_700),
-        token(owner, DELEGATE_CLIENT, "openid", "webauthn", 60),
-        token(owner, "some-other-client", scope, "webauthn", 60),
-        token(owner, DELEGATE_CLIENT, scope, "google", 60),
-        token(stranger, DELEGATE_CLIENT, scope, "webauthn", 60),
+        token(owner, DELEGATE_CLIENT, scope, "webauthn", 3_700).await,
+        token(owner, DELEGATE_CLIENT, "openid", "webauthn", 60).await,
+        token(owner, "some-other-client", scope, "webauthn", 60).await,
+        token(owner, DELEGATE_CLIENT, scope, "google", 60).await,
+        token(stranger, DELEGATE_CLIENT, scope, "webauthn", 60).await,
     ] {
         let st = revoke(refused).await;
         assert!(
@@ -3598,7 +3721,7 @@ async fn the_owner_revokes_with_an_agents_delegate_bearer_token() {
 
     let before = p.state_version(&did).await;
     assert_eq!(
-        revoke(token(owner, DELEGATE_CLIENT, scope, "webauthn", 600)).await,
+        revoke(token(owner, DELEGATE_CLIENT, scope, "webauthn", 600).await).await,
         StatusCode::NO_CONTENT
     );
     assert_eq!(p.state_version(&did).await, before + 1);

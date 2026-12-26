@@ -10,20 +10,20 @@
 //! - `GET /oauth/userinfo`                   - UserInfo endpoint
 //!
 //! Token claims include OpenTDF-compatible attributes:
-//! `iss`, `sub`, `aud`, `email`, `email_verified`, `idp`,
-//! `arkavo_account_id`, `arkavo_roles`, `arkavo_entitlements`.
+//! `iss`, `sub`, `aud`, `idp`, `arkavo_account_id`, `arkavo_roles`,
+//! `arkavo_entitlements`.
 //!
-//! Authentication during the authorize step is delegated to an upstream
-//! identity source (WebAuthn-issued Arkavo CWT, Apple Sign In, etc.).
+//! The authorize step accepts only a passkey: the WebAuthn-issued Arkavo CWT
+//! in `X-Auth-Token` (0.48.0; Apple and Google sign-in here were removed).
 //! Operators MUST configure allowed clients/redirect URIs via environment
 //! variables (see [`OidcConfig`]).
 
 use crate::AppState;
-use crate::apple_signin;
 use crate::constants::{
     ACCESS_TOKEN_LIFETIME_SECONDS, AGENTS_DELEGATE_SCOPE, AUTHORIZATION_CODE_LIFETIME_SECONDS,
     DEFAULT_OIDC_ISSUER, DEFAULT_USER_ENTITLEMENTS, ENTITLEMENT_TDF_CREATE,
-    ENTITLEMENT_TDF_DECRYPT, ID_TOKEN_LIFETIME_SECONDS,
+    ENTITLEMENT_TDF_DECRYPT, ID_TOKEN_LIFETIME_SECONDS, REFRESH_REUSE_GRACE_SECONDS,
+    REFRESH_SESSION_MAX_SECONDS, REFRESH_TOKEN_LIFETIME_SECONDS,
 };
 use axum::Json;
 use axum::extract::{Extension, Form, Query};
@@ -32,7 +32,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
 use chrono::Utc;
 use fred::interfaces::{ClientLike, KeysInterface};
-use jsonwebtoken::{Algorithm, Header, encode};
+use hmac::{Hmac, Mac};
 use log::{debug, error, info, warn};
 use p256::PublicKey;
 use p256::elliptic_curve::sec1::ToSec1Point;
@@ -52,8 +52,9 @@ use uuid::Uuid;
 pub struct OidcConfig {
     pub issuer: String,
     pub clients: HashMap<String, OidcClient>,
-    /// `kid` embedded in JWT headers: the current signing key's.
-    pub signing_kid: String,
+    /// The id_token's `alg`: the current key's (`ES256`, or `ML-DSA-87` once
+    /// `TOKEN_SIGNER=kms`). The `kid` comes from the signer.
+    pub id_token_alg: &'static str,
     /// JWKS keys: the CWT key set as JWKs, current signing key first (#107).
     pub jwks: Vec<Jwk>,
 }
@@ -69,9 +70,16 @@ pub struct OidcClient {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jwk {
     pub kty: String,
-    pub crv: String,
-    pub x: String,
-    pub y: String,
+    /// EC keys only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
+    /// AKP (ML-DSA-87) keys only: the public key, base64url (RFC 9964).
+    #[serde(default, rename = "pub", skip_serializing_if = "Option::is_none")]
+    pub pub_: Option<String>,
     #[serde(rename = "use")]
     pub use_: String,
     pub alg: String,
@@ -88,6 +96,7 @@ pub struct DiscoveryDocument {
     pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub revocation_endpoint: String,
     pub userinfo_endpoint: String,
     pub jwks_uri: String,
     pub response_types_supported: Vec<&'static str>,
@@ -117,13 +126,6 @@ pub struct OidcClaims {
     pub auth_time: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub email_verified: Option<bool>,
-    /// Display name from the upstream IdP (`profile` scope), when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     pub idp: String,
     pub arkavo_account_id: String,
     pub arkavo_roles: Vec<String>,
@@ -133,18 +135,15 @@ pub struct OidcClaims {
 /// Information about an authenticated user used to mint OIDC tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthenticatedUser {
-    /// Stable subject identifier used in the `sub` claim.
-    /// Format: `apple:<apple_sub>` or `arkavo:<uuid>` so it's clear which IdP issued.
+    /// Stable subject identifier used in the `sub` claim: `arkavo:<uuid>`,
+    /// or `client:<id>` for a service account.
     pub subject: String,
     /// Internal Arkavo account id (UUID), mapped into `arkavo_account_id`.
     pub arkavo_account_id: String,
-    pub email: Option<String>,
-    pub email_verified: Option<bool>,
-    /// Display name from the upstream IdP, when it supplies one. `default`
-    /// so authorization codes parked in Redis across a deploy still decode.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Upstream identity provider (`apple`, `google`, `webauthn`, ...).
+    /// How the user signed in: `webauthn` for every token this endpoint
+    /// issues (0.48.0). `apple` on the identity record of
+    /// `POST /oauth/apple/idtoken`, and on codes or refresh records written
+    /// before 0.48.0, which the token endpoint refuses.
     pub idp: String,
     pub roles: Vec<String>,
     pub entitlements: Vec<String>,
@@ -153,12 +152,10 @@ pub struct AuthenticatedUser {
     /// `default` so codes parked in Redis across a deploy still decode.
     #[serde(default)]
     pub auth_time: Option<i64>,
-    /// The upstream IdP's own subject (the Apple or Google `sub`) when the
-    /// user signed in through one. Recorded on the refresh token, so a refresh
-    /// ends once that identity is unlinked. Never put in a token. `default`
-    /// so codes parked in Redis across a deploy still decode.
-    #[serde(default)]
-    pub upstream_subject: Option<String>,
+    /// `UserCredentials::publishing` of the row this mint read. Never stored
+    /// with a code: an exchange reads the row again.
+    #[serde(skip)]
+    pub publishing: Option<crate::db::PublishingState>,
 }
 
 impl AuthenticatedUser {
@@ -171,15 +168,39 @@ impl AuthenticatedUser {
         Self {
             subject: format!("arkavo:{}", user_id),
             arkavo_account_id: user_id.to_string(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "webauthn".to_string(),
-            roles: vec!["user".to_string()],
+            roles: person_roles(false),
             entitlements,
             auth_time: None,
-            upstream_subject: None,
+            publishing: None,
         }
+    }
+
+    /// The person behind a short-lived person token, read from the account
+    /// row: [`Self::webauthn`] plus the moderator role while the account
+    /// holds it (#182). Every such mint (passkey sign-in, renewal, the
+    /// age-range re-mint, `/oauth/authorize`, `/entities`) builds its user
+    /// here; a DeviceCheck or registration mint never does.
+    pub fn person(record: &crate::db::UserCredentials) -> Self {
+        Self::webauthn(record.user_id, record.entitlements.clone())
+            .with_moderator(record.moderator)
+            .with_publishing(record.publishing.clone())
+    }
+
+    /// The state this mint's account row held, so its derived entitlements
+    /// need no second read.
+    pub fn with_publishing(mut self, publishing: Option<crate::db::PublishingState>) -> Self {
+        self.publishing = publishing;
+        self
+    }
+
+    /// The roles of an account that holds the moderator role or not
+    /// (`UserCredentials::moderator`, #182). Only [`Self::person`] and the
+    /// token grants that re-read the row call it, so a mint that does not
+    /// carries no moderator role.
+    pub fn with_moderator(mut self, moderator: bool) -> Self {
+        self.roles = person_roles(moderator);
+        self
     }
 
     pub fn with_auth_time(mut self, auth_time: Option<i64>) -> Self {
@@ -207,53 +228,71 @@ pub struct AuthorizationCodeRecord {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RefreshTokenRecord {
     pub subject: String,
-    /// The Arkavo account UUID (as a string), for both the `arkavo:<uuid>`
-    /// and `apple:<sub>` subject shapes — see `AuthenticatedUser::arkavo_account_id`,
-    /// which both auth paths populate with `UserCredentials.user_id`.
-    /// Threaded through refresh-token rotation so per-user entitlements can
-    /// be looked up at refresh time regardless of idp.
+    /// The Arkavo account UUID (as a string). Threaded through refresh-token
+    /// rotation so per-user entitlements can be looked up at refresh time.
     pub arkavo_account_id: String,
     pub client_id: String,
     pub scopes: String,
     pub expires_at: i64,
     pub created_at: i64,
-    /// Upstream IdP recorded at issuance so refreshed tokens keep the same
-    /// `idp` claim. `default` for records written before this field existed
-    /// (those fall back to deriving it from the subject prefix).
+    /// How the session signed in. A refresh is granted only for `webauthn`
+    /// (0.48.0). `default` for records written before this field existed
+    /// (those fall back to deriving it from the subject prefix). Records
+    /// written before 0.48.0 may also hold `email`, `email_verified`, `name`
+    /// and `upstream_subject`; they are ignored, and such a record is refused
+    /// unless it is a passkey one.
     #[serde(default)]
     pub idp: Option<String>,
-    /// Identity claims captured at issuance. Refreshed access tokens must
-    /// carry the same `email`/`email_verified` as the original: resource
-    /// servers (the OpenTDF platform) key policy on the access token's
-    /// `email` claim, and Apple only ever sends the address once.
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub email_verified: Option<bool>,
-    #[serde(default)]
-    pub name: Option<String>,
     /// WebAuthn assertion time from the original sign-in. Carried unchanged
     /// through rotation so a refreshed `agents:delegate` token still ages
     /// from the passkey ceremony, not from the refresh.
     #[serde(default)]
     pub auth_time: Option<i64>,
-    /// The Apple or Google `sub` the session was signed in with
-    /// (`AuthenticatedUser::upstream_subject`), carried through rotation. A
-    /// refresh fails once that identity no longer links to the account.
-    /// Absent on records issued before it was kept.
-    #[serde(default)]
-    pub upstream_subject: Option<String>,
     /// Immutable Unix timestamp when this refresh-token session was originally
-    /// issued (carried unchanged across rotations). Prevents re-linking the
-    /// same Apple ID from reviving refresh tokens minted before an unlink.
+    /// issued (carried unchanged across rotations). The session ends
+    /// [`REFRESH_SESSION_MAX_SECONDS`] after it.
     #[serde(default)]
     pub session_created_at: Option<i64>,
+    /// Names the session across rotations, so reusing a spent token or
+    /// revoking a current one ends every token of it. `None` on records
+    /// written before 0.60.0, whose first rotation names them.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
 }
+
+impl RefreshTokenRecord {
+    /// When the session this token belongs to ends, whatever its rotations.
+    fn session_ends_at(&self) -> i64 {
+        self.session_created_at
+            .unwrap_or(self.created_at)
+            .saturating_add(REFRESH_SESSION_MAX_SECONDS)
+    }
+}
+
+/// A refresh session, for as long as it is good: one record however often
+/// its token rotates. Ending a session deletes it, and a token whose session
+/// is gone is refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefreshSession {
+    /// The account, for the audit line.
+    account: String,
+    client_id: String,
+    ends_at: i64,
+    /// What its tokens are made with ([`Self::issue`]).
+    key: String,
+    /// Hash of the current token.
+    current: String,
+    /// Hashes of tokens rotated within [`REFRESH_REUSE_GRACE_SECONDS`], and
+    /// when.
+    recent: Vec<(String, i64)>,
+}
+
+/// `EphemeralStore` namespace of [`RefreshSession`]s, by session id.
+const EPH_NS_REFRESH_SESSION: &str = "oidc-refresh-session";
 
 /// The relying-party-facing parameters of a validated authorize request —
 /// everything needed to mint the authorization code once the end user has
-/// been authenticated. Serializable so an upstream redirect flow (Google)
-/// can park it while the browser is away.
+/// been authenticated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizeRequest {
     pub client_id: String,
@@ -275,6 +314,8 @@ const MAX_LOCAL_OIDC_ENTRIES: usize = 16_384;
 pub struct AuthorizationCodeStore {
     redis: fred::clients::RedisClient,
     local_fallback: Arc<Mutex<HashMap<String, AuthorizationCodeRecord>>>,
+    /// See [`Self::redis_configured`].
+    redis_configured: bool,
 }
 
 impl AuthorizationCodeStore {
@@ -282,7 +323,16 @@ impl AuthorizationCodeStore {
         Self {
             redis,
             local_fallback: Arc::new(Mutex::new(HashMap::new())),
+            redis_configured: false,
         }
+    }
+
+    /// Whether this deployment has a Redis (`REDIS_URL` is set). While it is
+    /// unreachable, an item that is not held locally may be there, so a miss
+    /// is an error, not an answer.
+    pub fn redis_configured(mut self, configured: bool) -> Self {
+        self.redis_configured = configured;
+        self
     }
 
     fn lock_local(&self) -> std::sync::MutexGuard<'_, HashMap<String, AuthorizationCodeRecord>> {
@@ -330,61 +380,76 @@ impl AuthorizationCodeStore {
             self.lock_local().remove(&code);
             return Ok(());
         }
+        offline_miss::<()>(self.redis_configured)?;
         log::warn!("Redis is offline; falling back to in-memory AuthorizationCodeStore");
         self.insert_local(code, record);
         Ok(())
     }
 
     pub async fn take(&self, code: &str) -> Result<Option<AuthorizationCodeRecord>, String> {
-        let key = format!("oidc:code:{}", code);
-        if self.redis.is_connected() {
-            // GETDEL is the sole authoritative single-use redemption path when
-            // Redis is connected, preventing split-brain double redemption.
-            self.lock_local().remove(code);
-            let val: Option<String> = self
-                .redis
-                .getdel(&key)
-                .await
-                .map_err(|e| format!("Redis getdel failed: {}", e))?;
-            if let Some(json_str) = val {
-                let record: AuthorizationCodeRecord = serde_json::from_str(&json_str)
-                    .map_err(|e| format!("Deserialization failed: {}", e))?;
-                if record.expires_at < Utc::now().timestamp() {
-                    return Ok(None);
-                }
-                Ok(Some(record))
-            } else {
-                Ok(None)
-            }
-        } else {
-            let local_record = { self.lock_local().remove(code) };
-            if let Some(record) = local_record {
-                if record.expires_at < Utc::now().timestamp() {
-                    return Ok(None);
-                }
-                Ok(Some(record))
-            } else {
-                Ok(None)
-            }
+        let live = |r: &AuthorizationCodeRecord| r.expires_at >= Utc::now().timestamp();
+        // A code is in one store only, the one in use when it was issued, so
+        // whichever holds it redeems it once: the map under its lock, Redis
+        // by GETDEL.
+        let local = self.lock_local().remove(code);
+        if let Some(record) = local {
+            return Ok(Some(record).filter(live));
         }
+        if !self.redis.is_connected() {
+            return offline_miss(self.redis_configured);
+        }
+        let key = format!("oidc:code:{}", code);
+        let val: Option<String> = self
+            .redis
+            .getdel(&key)
+            .await
+            .map_err(|e| format!("Redis getdel failed: {}", e))?;
+        Ok(from_json::<AuthorizationCodeRecord>(val)?.filter(live))
     }
+}
+
+/// The answer for an item held in no local map while Redis is offline:
+/// absent when there is no Redis at all, else unknown.
+fn offline_miss<T>(redis_configured: bool) -> Result<Option<T>, String> {
+    if redis_configured {
+        return Err("Redis is offline".to_string());
+    }
+    Ok(None)
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(json: Option<String>) -> Result<Option<T>, String> {
+    json.map(|j| serde_json::from_str(&j).map_err(|e| format!("Deserialization failed: {e}")))
+        .transpose()
 }
 
 /// Redis-backed (with bounded local in-memory fallback) refresh token store.
 ///
-/// Stores SHA-256 hash of refresh tokens with 30-day automatic expiration.
+/// Stores the SHA-256 hash of the current refresh token of each session, and
+/// the session itself ([`RefreshSession`]), until the session ends.
 #[derive(Clone)]
 pub struct RefreshTokenStore {
     redis: fred::clients::RedisClient,
     local_fallback: Arc<Mutex<HashMap<String, RefreshTokenRecord>>>,
+    sessions: crate::ephemeral::EphemeralStore,
+    /// See [`AuthorizationCodeStore::redis_configured`].
+    redis_configured: bool,
 }
 
 impl RefreshTokenStore {
     pub fn new(redis: fred::clients::RedisClient) -> Self {
         Self {
+            sessions: crate::ephemeral::EphemeralStore::new(redis.clone()),
             redis,
             local_fallback: Arc::new(Mutex::new(HashMap::new())),
+            redis_configured: false,
         }
+    }
+
+    /// See [`AuthorizationCodeStore::redis_configured`].
+    pub fn redis_configured(mut self, configured: bool) -> Self {
+        self.redis_configured = configured;
+        self.sessions = self.sessions.requiring_redis(configured);
+        self
     }
 
     fn lock_local(&self) -> std::sync::MutexGuard<'_, HashMap<String, RefreshTokenRecord>> {
@@ -416,8 +481,8 @@ impl RefreshTokenStore {
     pub async fn insert(&self, token: &str, record: RefreshTokenRecord) -> Result<(), String> {
         let token_hash = self.hash_token(token);
         let key = format!("oidc:refresh:{}", token_hash);
-        let ttl_seconds = (record.expires_at - Utc::now().timestamp())
-            .clamp(1, crate::constants::REFRESH_TOKEN_LIFETIME_SECONDS);
+        let ttl_seconds =
+            (record.expires_at - Utc::now().timestamp()).clamp(1, REFRESH_TOKEN_LIFETIME_SECONDS);
 
         if self.redis.is_connected() {
             let value = serde_json::to_string(&record)
@@ -437,67 +502,257 @@ impl RefreshTokenStore {
             self.lock_local().remove(&token_hash);
             return Ok(());
         }
+        offline_miss::<()>(self.redis_configured)?;
         log::warn!("Redis is offline; falling back to in-memory RefreshTokenStore");
         self.insert_local(token_hash, record);
         Ok(())
     }
 
-    pub async fn take(&self, token: &str) -> Result<Option<RefreshTokenRecord>, String> {
-        let token_hash = self.hash_token(token);
-        let key = format!("oidc:refresh:{}", token_hash);
+    /// Store the token hashed `token_hash` again after a failed take, unless
+    /// it is still there. Redis only: a take from local memory cannot fail.
+    async fn put_back(&self, token_hash: &str, record: &RefreshTokenRecord) -> Result<(), String> {
+        let ttl = (record.expires_at - Utc::now().timestamp()).max(1);
+        let value = serde_json::to_string(record).map_err(|e| e.to_string())?;
+        let _: Option<String> = self
+            .redis
+            .set(
+                format!("oidc:refresh:{token_hash}"),
+                value,
+                Some(fred::types::Expiration::EX(ttl)),
+                Some(fred::types::SetOptions::NX),
+                false,
+            )
+            .await
+            .map_err(|e| format!("Redis set failed for refresh token: {e}"))?;
+        Ok(())
+    }
 
-        if self.redis.is_connected() {
-            // GETDEL is the sole authoritative single-use redemption path when
-            // Redis is connected.
-            self.lock_local().remove(&token_hash);
-            let val: Option<String> = self
-                .redis
-                .getdel(&key)
-                .await
-                .map_err(|e| format!("Redis getdel failed: {}", e))?;
-            if let Some(json_str) = val {
-                let record: RefreshTokenRecord = serde_json::from_str(&json_str)
-                    .map_err(|e| format!("Deserialization failed: {}", e))?;
-                if record.expires_at < Utc::now().timestamp() {
-                    return Ok(None);
-                }
-                Ok(Some(record))
-            } else {
-                Ok(None)
-            }
-        } else {
-            let local_record = { self.lock_local().remove(&token_hash) };
-            if let Some(record) = local_record {
-                if record.expires_at < Utc::now().timestamp() {
-                    return Ok(None);
-                }
-                Ok(Some(record))
-            } else {
-                Ok(None)
-            }
+    /// Read `token` without spending it.
+    pub async fn peek(&self, token: &str) -> Result<Option<RefreshTokenRecord>, String> {
+        let token_hash = self.hash_token(token);
+        let local = self.lock_local().get(&token_hash).cloned();
+        if let Some(record) = local {
+            return Ok(Some(record).filter(Self::live));
+        }
+        if !self.redis.is_connected() {
+            return offline_miss(self.redis_configured);
+        }
+        let val: Option<String> = self
+            .redis
+            .get(format!("oidc:refresh:{token_hash}"))
+            .await
+            .map_err(|e| format!("Redis get failed: {}", e))?;
+        Ok(from_json::<RefreshTokenRecord>(val)?.filter(Self::live))
+    }
+
+    /// Spend `token`: exactly one concurrent caller gets the record. A token
+    /// is in one store only, the one in use when it was issued.
+    pub async fn take(&self, token: &str) -> Result<Option<RefreshTokenRecord>, String> {
+        self.take_hash(&self.hash_token(token)).await
+    }
+
+    async fn take_hash(&self, token_hash: &str) -> Result<Option<RefreshTokenRecord>, String> {
+        let local = self.lock_local().remove(token_hash);
+        if let Some(record) = local {
+            return Ok(Some(record).filter(Self::live));
+        }
+        if !self.redis.is_connected() {
+            return offline_miss(self.redis_configured);
+        }
+        let val: Option<String> = self
+            .redis
+            .getdel(format!("oidc:refresh:{token_hash}"))
+            .await
+            .map_err(|e| format!("Redis getdel failed: {}", e))?;
+        Ok(from_json::<RefreshTokenRecord>(val)?.filter(Self::live))
+    }
+
+    fn live(record: &RefreshTokenRecord) -> bool {
+        record.expires_at >= Utc::now().timestamp()
+    }
+
+    async fn open_session(&self, id: &Uuid, session: &RefreshSession) -> Result<(), String> {
+        self.sessions
+            .put_keyed(
+                EPH_NS_REFRESH_SESSION,
+                &id.to_string(),
+                session,
+                session.ttl(),
+            )
+            .await
+    }
+
+    /// The session, `None` once it has ended.
+    async fn session(&self, id: &Uuid) -> Result<Option<RefreshSession>, String> {
+        let found: Option<RefreshSession> = self
+            .sessions
+            .peek_either(EPH_NS_REFRESH_SESSION, &id.to_string())
+            .await?;
+        Ok(found.filter(|s| s.ttl() > 0))
+    }
+
+    /// The session that issued `token` to `client_id`, if it goes on.
+    async fn session_of(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> Result<Option<(Uuid, RefreshSession)>, String> {
+        let Some((id, bytes)) = refresh_token_parts(token) else {
+            return Ok(None);
+        };
+        Ok(self
+            .session(&id)
+            .await?
+            .filter(|s| s.client_id == client_id && s.issued(&bytes))
+            .map(|s| (id, s)))
+    }
+
+    /// Record a rotation. `false` when the session ended meanwhile, which
+    /// this never undoes.
+    async fn rotate_session(&self, id: &Uuid, session: &RefreshSession) -> Result<bool, String> {
+        self.sessions
+            .replace(
+                EPH_NS_REFRESH_SESSION,
+                &id.to_string(),
+                session,
+                session.ttl(),
+            )
+            .await
+    }
+
+    /// End a session: no token of it, spent or current, is good any more.
+    async fn end_session(&self, id: &Uuid) -> Result<(), String> {
+        let ended: Option<RefreshSession> = self
+            .sessions
+            .take(EPH_NS_REFRESH_SESSION, &id.to_string())
+            .await?;
+        // Of no use without its session; best effort.
+        if let Some(session) = ended
+            && let Err(e) = self.take_hash(&session.current).await
+        {
+            warn!("refresh token store: an ended session's token was not deleted: {e}");
+        }
+        Ok(())
+    }
+}
+
+impl RefreshSession {
+    /// The session `record` belongs to, before its first token.
+    fn of(record: &RefreshTokenRecord) -> Self {
+        Self {
+            account: record.arkavo_account_id.clone(),
+            client_id: record.client_id.clone(),
+            ends_at: record.session_ends_at(),
+            key: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            current: String::new(),
+            recent: Vec::new(),
         }
     }
+
+    fn ttl(&self) -> i64 {
+        self.ends_at - Utc::now().timestamp()
+    }
+
+    /// A new refresh token of this session, which is `id`: the id, 32 random
+    /// bytes, and an HMAC over both by the session's key. The id lets a spent
+    /// token name its session without a record of its own, and the HMAC
+    /// proves that the session issued it.
+    fn issue(&self, id: &Uuid) -> String {
+        let mut bytes = Vec::with_capacity(REFRESH_TOKEN_BYTES);
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+        bytes.extend_from_slice(Uuid::new_v4().as_bytes());
+        let mac = self.mac(&bytes).finalize().into_bytes();
+        bytes.extend_from_slice(&mac[..REFRESH_TOKEN_MAC_BYTES]);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn issued(&self, token: &[u8; REFRESH_TOKEN_BYTES]) -> bool {
+        let (body, mac) = token.split_at(REFRESH_TOKEN_BYTES - REFRESH_TOKEN_MAC_BYTES);
+        self.mac(body).verify_truncated_left(mac).is_ok()
+    }
+
+    fn mac(&self, body: &[u8]) -> Hmac<Sha256> {
+        let mac = Hmac::<Sha256>::new_from_slice(self.key.as_bytes());
+        mac.expect("HMAC accepts a key of any length")
+            .chain_update(body)
+    }
+
+    /// Whether the token hashed `hash` is one to refresh with: the current
+    /// one. A stored token that is not was put back or left behind by a
+    /// failure. While the current one is listed as spent, its rotation was
+    /// not finished, and the token it gave is good too.
+    fn accepts(&self, hash: &str) -> bool {
+        self.current == hash || self.recent.iter().any(|(h, _)| *h == self.current)
+    }
+
+    /// The token hashed `old` is about to be spent.
+    fn note_spent(&mut self, old: String) {
+        // Now, not when the request came: the grace counts from here.
+        let now = Utc::now().timestamp();
+        // A duplicate request can leave a spent token named as the current
+        // one. While it is, its entry stays: `accepts` goes by it.
+        let current = &self.current;
+        self.recent
+            .retain(|(h, at)| h == current || now - at <= REFRESH_REUSE_GRACE_SECONDS);
+        self.recent.push((old, now));
+    }
+}
+
+const REFRESH_TOKEN_BYTES: usize = 64;
+const REFRESH_TOKEN_MAC_BYTES: usize = 16;
+
+/// The parts of a refresh token; `None` for one from before 0.60.0.
+fn refresh_token_parts(token: &str) -> Option<(Uuid, [u8; REFRESH_TOKEN_BYTES])> {
+    // Before decoding: a caller chose the text.
+    if token.len() != (REFRESH_TOKEN_BYTES * 4).div_ceil(3) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .ok()?;
+    let bytes: [u8; REFRESH_TOKEN_BYTES] = bytes.try_into().ok()?;
+    let id = Uuid::from_slice(&bytes[..16]).ok()?;
+    Some((id, bytes))
 }
 
 impl OidcConfig {
     /// `keys` is the CWT key set, so the JWKS and `cose-keys` list the same
     /// keys under the same `kid`s.
-    pub fn from_env(keys: &crate::keys::KeySet) -> Result<Self, String> {
-        let issuer = env::var("OIDC_ISSUER")
-            .unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
-
+    /// `jwks.json`'s keys and the id_token's `alg`, from the key set. The
+    /// ML-DSA-87 key joins `jwks.json` only once it signs (`jwks_keys`):
+    /// id_tokens are ES256 until `TOKEN_SIGNER=kms` (#208), and then it is the
+    /// only key there.
+    pub(crate) fn key_documents(
+        keys: &crate::keys::KeySet,
+    ) -> Result<(Vec<Jwk>, &'static str), String> {
         let jwks = keys
-            .iter()
-            .map(|(_, vk)| ec_public_key_to_jwk(&PublicKey::from(vk)))
+            .jwks_keys()
+            .map(|(kid, key)| match key {
+                crate::keys::VerifyKey::Es256(vk) => ec_public_key_to_jwk(&PublicKey::from(vk)),
+                crate::keys::VerifyKey::MlDsa87(public_key) => {
+                    Ok(akp_public_key_to_jwk(public_key, kid))
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let signing_kid = jwks[0].kid.clone();
+        // The set's first key is the current one, the signer's.
+        let id_token_alg = match keys.iter().next().map(|(_, key)| key) {
+            Some(crate::keys::VerifyKey::MlDsa87(_)) => authnz_rs::signer::ML_DSA_87_JOSE,
+            _ => "ES256",
+        };
+        Ok((jwks, id_token_alg))
+    }
 
+    pub fn from_env(keys: &crate::keys::KeySet) -> Result<Self, String> {
+        let issuer = env::var("OIDC_ISSUER").unwrap_or_else(|_| DEFAULT_OIDC_ISSUER.to_string());
+
+        let (jwks, id_token_alg) = Self::key_documents(keys)?;
         let clients = load_clients_from_env()?;
 
         Ok(Self {
             issuer,
             clients,
-            signing_kid,
+            id_token_alg,
             jwks,
         })
     }
@@ -625,28 +880,53 @@ pub fn ec_public_key_to_jwk(pub_key: &PublicKey) -> Result<Jwk, String> {
 
     Ok(Jwk {
         kty: "EC".to_string(),
-        crv: "P-256".to_string(),
-        x,
-        y,
+        crv: Some("P-256".to_string()),
+        x: Some(x),
+        y: Some(y),
+        pub_: None,
         use_: "sig".to_string(),
         alg: "ES256".to_string(),
         kid,
     })
 }
 
+/// An ML-DSA-87 public key as a JWK (RFC 9964): `kty` `AKP`, `alg`
+/// `ML-DSA-87`, `pub`, and the `kid` the key set holds (the RFC 9964
+/// thumbprint), base64url, with `use` `sig` like the EC key's.
+pub fn akp_public_key_to_jwk(public_key: &[u8], kid: &[u8]) -> Jwk {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    Jwk {
+        kty: "AKP".to_string(),
+        crv: None,
+        x: None,
+        y: None,
+        pub_: Some(b64.encode(public_key)),
+        use_: "sig".to_string(),
+        alg: authnz_rs::signer::ML_DSA_87_JOSE.to_string(),
+        kid: b64.encode(kid),
+    }
+}
+
 // --------- Endpoint handlers ---------
+
+/// The public metadata documents change only with a deployment. Ten minutes,
+/// as `cose-keys`: a rotation publishes the next key well before it signs
+/// (`docs/key-rotation.md`).
+pub(crate) const PUBLIC_METADATA_CACHE: [(http::header::HeaderName, &str); 1] =
+    [(http::header::CACHE_CONTROL, "public, max-age=600")];
 
 pub async fn discovery(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl IntoResponse {
     let base = oidc.issuer.trim_end_matches('/');
     let doc = DiscoveryDocument {
         authorization_endpoint: format!("{}/oauth/authorize", base),
         token_endpoint: format!("{}/oauth/token", base),
+        revocation_endpoint: format!("{}/oauth/revoke", base),
         userinfo_endpoint: format!("{}/oauth/userinfo", base),
         jwks_uri: format!("{}/.well-known/jwks.json", base),
         issuer: oidc.issuer.clone(),
         response_types_supported: vec!["code"],
         subject_types_supported: vec!["public"],
-        id_token_signing_alg_values_supported: vec!["ES256"],
+        id_token_signing_alg_values_supported: vec![oidc.id_token_alg],
         scopes_supported: vec![
             "openid",
             "email",
@@ -666,9 +946,6 @@ pub async fn discovery(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl Into
             "exp",
             "iat",
             "nonce",
-            "email",
-            "email_verified",
-            "name",
             "idp",
             "arkavo_account_id",
             "arkavo_roles",
@@ -684,13 +961,14 @@ pub async fn discovery(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl Into
             oidc.issuer.trim_end_matches('/')
         ),
     };
-    Json(doc)
+    (PUBLIC_METADATA_CACHE, Json(doc))
 }
 
 pub async fn jwks(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl IntoResponse {
-    Json(Jwks {
+    let keys = Jwks {
         keys: oidc.jwks.clone(),
-    })
+    };
+    (PUBLIC_METADATA_CACHE, Json(keys))
 }
 
 /// Serve the key set as a COSE_Key Set (RFC 9052 §7) in CBOR form.
@@ -703,8 +981,8 @@ pub async fn jwks(Extension(oidc): Extension<Arc<OidcConfig>>) -> impl IntoRespo
 pub async fn cose_keys(Extension(app_state): Extension<AppState>) -> impl IntoResponse {
     use coset::AsCborValue;
     let mut key_values = Vec::new();
-    for (kid, vk) in app_state.cwt_keys.iter() {
-        match crate::cwt::cose_key_from_p256_verifying_key(vk, kid).to_cbor_value() {
+    for (kid, key) in app_state.cwt_keys.iter() {
+        match key.cose_key(kid).to_cbor_value() {
             Ok(v) => key_values.push(v),
             Err(e) => {
                 error!("cose_keys: CoseKey -> CBOR conversion failed: {:?}", e);
@@ -730,6 +1008,10 @@ pub async fn cose_keys(Extension(app_state): Extension<AppState>) -> impl IntoRe
         .into_response()
 }
 
+/// The refusal of every sign-in but a passkey, at `/oauth/authorize` and at
+/// the token endpoint for codes and refresh records written before 0.48.0.
+const PASSKEY_ONLY: &str = "only passkey sign-in is supported";
+
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
     pub response_type: String,
@@ -740,11 +1022,11 @@ pub struct AuthorizeQuery {
     pub nonce: Option<String>,
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
-    /// Identity-source hint. Supported: `apple` (with `id_token`), `google`
-    /// (server-side redirect to Google), `webauthn` (Arkavo CWT in the
-    /// `X-Auth-Token` header).
+    /// Identity-source hint. Only `webauthn` (the Arkavo CWT in the
+    /// `X-Auth-Token` header), or absent. Any other value is refused
+    /// (`invalid_request`) since 0.48.0.
     pub idp: Option<String>,
-    /// Apple id_token, when `idp=apple`. Alternatively pass `X-Apple-Id-Token` header.
+    /// Read only to refuse it: an upstream id_token is not accepted here.
     pub id_token: Option<String>,
     /// RFC 8707 resource indicator. When present it must name an audience
     /// this server already issues for (the client itself or the configured
@@ -758,29 +1040,18 @@ pub struct AuthorizeQuery {
 
 /// Authorization endpoint.
 ///
-/// Accepts standard OIDC authorize parameters. The end-user must already be
-/// authenticated via one of the supported upstream identity sources:
+/// Accepts standard OIDC authorize parameters. The end user must already have
+/// signed in with a passkey: the request carries the Arkavo CWT from the
+/// WebAuthn flow in `X-Auth-Token`, and this upgrades it into an
+/// authorization code. Nothing else signs a user in here (0.48.0): an `idp`
+/// other than `webauthn`, an `id_token` parameter or an `X-Apple-Id-Token`
+/// header is refused with `invalid_request` on the client's redirect URI.
 ///
-/// 1. `idp=apple` + `id_token` (or `X-Apple-Id-Token` header): validates the
-///    Apple-issued id_token, maps to an Arkavo account, and issues an
-///    authorization code.
-/// 2. `X-Auth-Token` header with a valid Arkavo CWT (from WebAuthn flow):
-///    upgrades the WebAuthn session into an OIDC authorization code.
-/// 3. `idp=google`: no credential is presented; the browser is redirected to
-///    Google and the code grant completes at `/oauth/google/callback` (see
-///    [`crate::google_signin`]). This is the hosted-login path for relying
-///    parties that open the authorize URL in a system browser / Custom Tab.
-///
-/// If no upstream credential is presented, returns 401 with a JSON body
-/// explaining how to authenticate. (A future enhancement is a login HTML page
-/// that walks the user through these flows; for now this endpoint is intended
-/// to be driven by an SPA or native client that has already authenticated the
-/// user via one of the supported flows.)
+/// With no credential, returns 401 `login_required`: the client runs a
+/// passkey ceremony and retries.
 pub async fn authorize(
     Extension(app_state): Extension<AppState>,
     Extension(oidc): Extension<Arc<OidcConfig>>,
-    Extension(apple): Extension<Arc<apple_signin::AppleJwksCache>>,
-    Extension(google): Extension<Arc<crate::google_signin::GoogleSignin>>,
     Extension(code_store): Extension<AuthorizationCodeStore>,
     headers: HeaderMap,
     Query(params): Query<AuthorizeQuery>,
@@ -840,9 +1111,23 @@ pub async fn authorize(
     // failures are reported on the client's redirect URI (RFC 6749 §4.1.2.1)
     // rather than as a JSON page in the user's browser.
 
-    // Public clients must use PKCE. The token endpoint enforces this too, but
-    // catching it here avoids sending the user through a full upstream (Google)
-    // login only to fail the code exchange afterwards.
+    // Passkey sign-in only (0.48.0). Apple and Google sign-in were removed
+    // from this endpoint; their inputs are refused, never ignored, so none
+    // can fall through to the passkey path alongside an `X-Auth-Token`.
+    if params.idp.as_deref().is_some_and(|idp| idp != "webauthn")
+        || params.id_token.is_some()
+        || headers.contains_key("X-Apple-Id-Token")
+    {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_request",
+            PASSKEY_ONLY,
+        );
+    }
+
+    // Public clients must use PKCE. The token endpoint enforces this too;
+    // catching it here tells the client before the user signs in.
     if client.client_secret.is_none()
         && params
             .code_challenge
@@ -869,52 +1154,35 @@ pub async fn authorize(
         );
     }
 
-    if let Some(max_age) = params.max_age {
-        // max_age ages a passkey assertion; a federated sign-in has none.
-        let federated = params.idp.as_deref().is_some_and(|idp| idp != "webauthn")
-            || params.id_token.is_some()
-            || headers.contains_key("X-Apple-Id-Token");
-        if max_age < 0 || federated {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_request",
-                "max_age is supported only for passkey sign-in",
-            );
-        }
+    if params.max_age.is_some_and(|max_age| max_age < 0) {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_request",
+            "max_age must not be negative",
+        );
     }
 
     // agents:delegate authorizes agents on the user's behalf. Only
-    // allowlisted clients may ask for it, and only over a passkey sign-in:
-    // there is no consent screen here, so an unlisted RP must not be able to
-    // obtain it silently.
+    // allowlisted clients may ask for it, and only over a passkey sign-in
+    // (not the ~99-year registration CWT, checked below): there is no consent
+    // screen here, so an unlisted RP must not be able to obtain it silently.
     let wants_delegate = has_scope(&scope, AGENTS_DELEGATE_SCOPE);
-    if wants_delegate {
-        if !app_state
+    if wants_delegate
+        && !app_state
             .agent_delegate_client_ids
             .iter()
             .any(|c| c == &client.client_id)
-        {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_scope",
-                "agents:delegate is not available to this client",
-            );
-        }
-        if params.idp.as_deref().is_some_and(|idp| idp != "webauthn") {
-            return redirect_error_to_client(
-                &params.redirect_uri,
-                params.state.as_deref(),
-                "invalid_scope",
-                "agents:delegate requires a passkey sign-in",
-            );
-        }
+    {
+        return redirect_error_to_client(
+            &params.redirect_uri,
+            params.state.as_deref(),
+            "invalid_scope",
+            "agents:delegate is not available to this client",
+        );
     }
 
-    // Bound optional parameter lengths before storing in AuthorizationCodeStore
-    // or PendingAuthorizeStore (prevents memory DoS via unauthenticated
-    // GET /oauth/authorize?idp=google).
+    // Bound optional parameter lengths before storing in AuthorizationCodeStore.
     const MAX_PARAM_LEN: usize = 512;
     if params.scope.as_deref().is_some_and(|s| s.len() > MAX_PARAM_LEN)
         || params.state.as_deref().is_some_and(|s| s.len() > MAX_PARAM_LEN)
@@ -942,26 +1210,12 @@ pub async fn authorize(
         code_challenge_method: params.code_challenge_method.clone(),
     };
 
-    // Google is a browser redirect flow: nothing to verify yet, park the
-    // request and send the user-agent upstream.
-    if params.idp.as_deref() == Some("google") {
-        return google.begin_authorize(request).await;
-    }
-
-    // Resolve the authenticated user from one of the supported upstream sources.
-    let user = match resolve_user(&app_state, &oidc, &apple, &headers, &params).await {
+    let user = match resolve_user(&app_state, &oidc, &headers).await {
         Ok(user) => user,
-        // The RP's redirect_uri is already validated at this point, so an
-        // unlinked identity goes back to the RP as a standard OAuth2 error
-        // rather than rendering on the identity origin.
-        Err(AuthorizeError::IdentityNotLinked) => {
-            return identity_not_linked_redirect(&params.redirect_uri, params.state.as_deref());
-        }
         Err(e) => return e.into_response(),
     };
 
-    // Federated requests were refused above; a registration CWT has no
-    // `auth_time`, so it gets `login_required` here.
+    // A registration CWT has no `auth_time`, so it gets `login_required` here.
     if let Some(max_age) = params.max_age {
         let fresh = user
             .auth_time
@@ -980,15 +1234,37 @@ pub async fn authorize(
         );
     }
 
+    // The ~99-year registration CWT is not a sign-in: a code for it would
+    // turn a token that never expires into a full session.
+    if user.auth_time.is_none() {
+        return AuthorizeError::LoginRequired.into_response();
+    }
+
+    // Each code may open one refresh session, which is kept for 30 days.
+    if has_scope(&request.scope, "offline_access")
+        && let Some(user_id) = arkavo_user_uuid(&user)
+        && let Err(retry_after) = app_state
+            .refresh_sessions
+            .admit(&user_id, Utc::now().timestamp())
+    {
+        warn!("audit oidc_session outcome=rate_limited user_id={user_id}");
+        let mut response = oidc_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many sign-ins; try again later",
+        );
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, retry_after.into());
+        return response;
+    }
+
     complete_authorization(&code_store, request, user).await
 }
 
 /// Mint a single-use authorization code for `user` and redirect the
 /// user-agent back to the relying party with `code` (+ `state`).
-///
-/// Shared by the synchronous authorize paths (Apple id_token, Arkavo CWT)
-/// and the Google callback.
-pub(crate) async fn complete_authorization(
+async fn complete_authorization(
     code_store: &AuthorizationCodeStore,
     request: AuthorizeRequest,
     user: AuthenticatedUser,
@@ -1013,9 +1289,9 @@ pub(crate) async fn complete_authorization(
     {
         error!("Failed to store authorization code: {}", err);
         return oidc_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Internal server error",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+            "authorization code store unavailable",
         );
     }
 
@@ -1049,21 +1325,6 @@ pub(crate) fn redirect_error_to_client(
         axum::http::HeaderValue::from_static("no-store"),
     );
     resp
-}
-
-/// The single refusal shape for a federated sign-in whose identity is not
-/// linked to an Arkavo account.
-///
-/// Shared by `/oauth/authorize?idp=apple` and the Google callback so both
-/// emit byte-identical errors: a client only has to recognise one thing to
-/// route the user to passkey registration.
-pub(crate) fn identity_not_linked_redirect(redirect_uri: &str, state: Option<&str>) -> Response {
-    redirect_error_to_client(
-        redirect_uri,
-        state,
-        "access_denied",
-        crate::constants::IDENTITY_NOT_LINKED,
-    )
 }
 
 /// Append form-encoded `pairs` to `uri`, using `&` when it already carries a
@@ -1214,8 +1475,12 @@ async fn handle_authorization_code_grant(
     };
 
     // Authenticate the client. Support either form params or HTTP Basic.
-    let (presented_client_id, presented_client_secret) =
-        extract_client_credentials_for(&headers, &form, &oidc);
+    let (presented_client_id, presented_client_secret) = extract_client_credentials_for(
+        &headers,
+        form.client_id.clone(),
+        form.client_secret.clone(),
+        &oidc,
+    );
     let presented_client_id = match presented_client_id {
         Some(id) => id,
         None => {
@@ -1305,71 +1570,27 @@ async fn handle_authorization_code_grant(
     }
 
     let mut record = record;
-    let code_issued_at = record.expires_at - AUTHORIZATION_CODE_LIFETIME_SECONDS;
 
-    // Re-read the account row: verify liveness, refresh stored entitlements,
-    // and verify any upstream Apple/Google identity link is still intact.
-    // On transient 503 storage errors, restore the authorization code (same
-    // expires_at) so a DynamoDB hiccup does not force a full re-login.
+    // Passkey sign-in only (0.48.0): a code an Apple or Google sign-in parked
+    // before the upgrade is refused. It stays consumed.
+    if record.user.idp != "webauthn" {
+        return oidc_error_response(StatusCode::BAD_REQUEST, "invalid_grant", PASSKEY_ONLY);
+    }
+
+    // Re-read the account row: verify liveness and refresh stored
+    // entitlements. On transient 503 storage errors, restore the
+    // authorization code (same expires_at) so a DynamoDB hiccup does not
+    // force a full re-login.
+    record.user.publishing = None;
     if let Ok(user_id) = Uuid::parse_str(&record.user.arkavo_account_id) {
         let original_record = record.clone();
-        match app_state.db_store.get_user_by_id(&user_id).await {
+        match app_state.db_store.get_user_for_mint(&user_id).await {
             Ok(Some(user)) => {
+                // Roles too (#182): a removal between authorize and the
+                // exchange applies to the tokens it mints.
                 record.user.entitlements = user.entitlements;
-                let link_ok = match (record.user.idp.as_str(), record.user.upstream_subject.as_deref()) {
-                    ("apple", Some(sub)) => {
-                        let unlinked = match app_state.db_store.apple_unlinked_at(&user_id).await {
-                            Ok(ts) => ts.is_some_and(|t| t > code_issued_at),
-                            Err(e) => {
-                                error!("authorization_code grant: apple unlink lookup failed: {}", e);
-                                let _ = code_store.insert(code.to_string(), original_record).await;
-                                return oidc_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "temporarily_unavailable",
-                                    "account lookup failed",
-                                );
-                            }
-                        };
-                        if unlinked {
-                            false
-                        } else {
-                            match app_state.db_store.get_identity_link("apple", sub).await {
-                                Ok(owner) => owner == Some(user_id),
-                                Err(e) => {
-                                    error!("authorization_code grant: apple link lookup failed: {}", e);
-                                    let _ = code_store.insert(code.to_string(), original_record).await;
-                                    return oidc_error_response(
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        "temporarily_unavailable",
-                                        "account lookup failed",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ("google", Some(sub)) => {
-                        match app_state.db_store.get_identity_link("google", sub).await {
-                            Ok(owner) => owner == Some(user_id),
-                            Err(e) => {
-                                error!("authorization_code grant: google link lookup failed: {}", e);
-                                let _ = code_store.insert(code.to_string(), original_record).await;
-                                return oidc_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "temporarily_unavailable",
-                                    "account lookup failed",
-                                );
-                            }
-                        }
-                    }
-                    _ => true,
-                };
-                if !link_ok {
-                    return oidc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_grant",
-                        "identity no longer linked",
-                    );
-                }
+                record.user.roles = person_roles(user.moderator);
+                record.user.publishing = user.publishing;
             }
             Ok(None) => {
                 return oidc_error_response(
@@ -1411,21 +1632,24 @@ async fn handle_authorization_code_grant(
         iat: now,
         auth_time: record.user.auth_time,
         nonce: record.nonce.clone(),
-        email: record.user.email.clone(),
-        email_verified: record.user.email_verified,
-        name: record.user.name.clone(),
         idp: record.user.idp.clone(),
         arkavo_account_id: record.user.arkavo_account_id.clone(),
         arkavo_roles: record.user.roles.clone(),
         arkavo_entitlements: arkavo_user.effective_entitlements(),
     };
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            // The code goes back, with its own expiry, for a retry.
+            if let Err(e) = code_store.insert(code.to_string(), record.clone()).await {
+                warn!("authorization_code grant: the code was not restored: {e}");
+            }
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1436,8 +1660,6 @@ async fn handle_authorization_code_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: record.user.idp.clone(),
-            email: record.user.email.clone(),
-            email_verified: record.user.email_verified,
             arkavo_user: Some(arkavo_user),
             scope: Some(record.scope.clone()),
             auth_time: record.user.auth_time,
@@ -1454,8 +1676,18 @@ async fn handle_authorization_code_grant(
             // Deferred from JWT->CWT migration; access token is currently
             // unbound for WebAuthn flow, same security posture as today's JWT.
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("authorization_code grant: the access token could not be signed");
+                // The code goes back, with its own expiry, for a retry.
+                if let Err(e) = code_store.insert(code.to_string(), record.clone()).await {
+                    warn!("authorization_code grant: the code was not restored: {e}");
+                }
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -1474,30 +1706,36 @@ async fn handle_authorization_code_grant(
         .split_whitespace()
         .any(|s| s == "offline_access")
     {
-        let r_token = generate_refresh_token();
-        let expires_at = now + crate::constants::REFRESH_TOKEN_LIFETIME_SECONDS;
+        let session_id = Uuid::new_v4();
         let refresh_record = RefreshTokenRecord {
             subject: record.user.subject.clone(),
             arkavo_account_id: record.user.arkavo_account_id.clone(),
             client_id: record.client_id.clone(),
             scopes: record.scope.clone(),
-            expires_at,
+            expires_at: now + REFRESH_TOKEN_LIFETIME_SECONDS.min(REFRESH_SESSION_MAX_SECONDS),
             created_at: now,
             idp: Some(record.user.idp.clone()),
-            email: record.user.email.clone(),
-            email_verified: record.user.email_verified,
-            name: record.user.name.clone(),
             auth_time: record.user.auth_time,
-            upstream_subject: record.user.upstream_subject.clone(),
             session_created_at: Some(now),
+            session_id: Some(session_id),
         };
-        if let Err(err) = refresh_store.insert(&r_token, refresh_record).await {
-            error!("Failed to store refresh token: {}", err);
-            return oidc_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Failed to issue refresh token",
-            );
+        let mut session = RefreshSession::of(&refresh_record);
+        let r_token = session.issue(&session_id);
+        session.current = refresh_store.hash_token(&r_token);
+        let opened = refresh_store.open_session(&session_id, &session).await;
+        let stored = match opened {
+            Ok(()) => refresh_store.insert(&r_token, refresh_record).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stored {
+            // The code goes back, with its own expiry, for a retry.
+            if let Err(e) = refresh_store.end_session(&session_id).await {
+                warn!("authorization_code grant: an unused session was not deleted: {e}");
+            }
+            if let Err(e) = code_store.insert(code.to_string(), record).await {
+                warn!("authorization_code grant: the code was not restored: {e}");
+            }
+            return refresh_store_unavailable("store", &e);
         }
         refresh_token = Some(r_token);
     }
@@ -1537,8 +1775,12 @@ async fn handle_client_credentials_grant(
     headers: HeaderMap,
     form: TokenForm,
 ) -> Response {
-    let (presented_client_id, presented_client_secret) =
-        extract_client_credentials_for(&headers, &form, &oidc);
+    let (presented_client_id, presented_client_secret) = extract_client_credentials_for(
+        &headers,
+        form.client_id.clone(),
+        form.client_secret.clone(),
+        &oidc,
+    );
     let presented_client_id = match presented_client_id {
         Some(id) => id,
         None => {
@@ -1589,9 +1831,6 @@ async fn handle_client_credentials_grant(
         iat: now,
         auth_time: None,
         nonce: None,
-        email: None,
-        email_verified: None,
-        name: None,
         idp: "client_credentials".to_string(),
         arkavo_account_id: client_subject.clone(),
         arkavo_roles: vec!["service-account".to_string()],
@@ -1602,13 +1841,15 @@ async fn handle_client_credentials_grant(
         ],
     };
 
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1619,8 +1860,6 @@ async fn handle_client_credentials_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: id_claims.idp.clone(),
-            email: id_claims.email.clone(),
-            email_verified: id_claims.email_verified,
             arkavo_user: Some(crate::cwt::ArkavoUserClaims {
                 account_id: id_claims.arkavo_account_id.clone(),
                 roles: id_claims.arkavo_roles.clone(),
@@ -1639,8 +1878,14 @@ async fn handle_client_credentials_grant(
             &client.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -1677,40 +1922,6 @@ async fn handle_client_credentials_grant(
     response
 }
 
-/// Whether a refresh token's Apple or Google session has lost its link, so
-/// the refresh must fail. A record naming its `sub` needs that exact
-/// `identity_links` row to still point at the account. An Apple record from
-/// before records named it cannot be checked that way: it ends once the
-/// account has unlinked Apple at all (`apple_unlinked_at`). Passkey and
-/// service sessions have no upstream link.
-async fn upstream_link_ended(
-    db: &crate::db::DynamoDBStore,
-    idp: &str,
-    record: &RefreshTokenRecord,
-    user_id: &Uuid,
-) -> Result<bool, crate::db::DynamoDBError> {
-    match (idp, record.upstream_subject.as_deref()) {
-        ("apple", Some(sub)) => {
-            if let Some(unlinked_at) = db.apple_unlinked_at(user_id).await? {
-                match record.session_created_at {
-                    // Strict `>`: an unlink, relink, and new sign-in within the
-                    // same unix second must not kill the newly created session.
-                    Some(session_born) if unlinked_at > session_born => return Ok(true),
-                    // Legacy pre-0.42.1 refresh token without immutable
-                    // `session_created_at` (its `created_at` was reset on prior
-                    // rotations): fail closed if the account has unlinked Apple.
-                    None => return Ok(true),
-                    _ => {}
-                }
-            }
-            Ok(db.get_identity_link("apple", sub).await? != Some(*user_id))
-        }
-        ("google", Some(sub)) => Ok(db.get_identity_link("google", sub).await? != Some(*user_id)),
-        ("apple", None) => Ok(db.apple_unlinked_at(user_id).await?.is_some()),
-        _ => Ok(false),
-    }
-}
-
 async fn handle_refresh_token_grant(
     app_state: AppState,
     oidc: Arc<OidcConfig>,
@@ -1731,8 +1942,12 @@ async fn handle_refresh_token_grant(
     };
 
     // Authenticate the client (if client_secret exists, must authenticate)
-    let (presented_client_id, presented_client_secret) =
-        extract_client_credentials_for(&headers, &form, &oidc);
+    let (presented_client_id, presented_client_secret) = extract_client_credentials_for(
+        &headers,
+        form.client_id.clone(),
+        form.client_secret.clone(),
+        &oidc,
+    );
     let presented_client_id = match presented_client_id {
         Some(id) => id,
         None => {
@@ -1768,16 +1983,13 @@ async fn handle_refresh_token_grant(
         }
     }
 
-    // Retrieve and rotate (delete) token from Redis
-    let record = match refresh_store.take(r_token).await {
+    // Read, not spent: the token is spent only once everything that can fail
+    // is behind us, so a failure or a client that goes away meanwhile leaves
+    // it good for a retry.
+    let record = match refresh_store.peek(r_token).await {
         Ok(Some(rec)) => rec,
-        _ => {
-            return oidc_error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_grant",
-                "Invalid, expired, or rotated refresh token",
-            );
-        }
+        Ok(None) => return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await,
+        Err(e) => return refresh_store_unavailable("read", &e),
     };
 
     if record.client_id != presented_client_id {
@@ -1793,17 +2005,38 @@ async fn handle_refresh_token_grant(
     }
 
     let now = Utc::now().timestamp();
-    if record.expires_at < now {
-        return oidc_error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "Refresh token has expired",
-        );
+    let session_ends_at = record.session_ends_at();
+    if record.expires_at < now || session_ends_at <= now {
+        return refuse_for_good(
+            &refresh_store,
+            r_token,
+            "Refresh token has expired; sign in again",
+        )
+        .await;
     }
+    let r_hash = refresh_store.hash_token(r_token);
+    // `None` for a session from before 0.60.0, which gets one below.
+    let session = match &record.session_id {
+        None => None,
+        Some(id) => match refresh_store.session(id).await {
+            Ok(Some(session)) if session.accepts(&r_hash) => Some(session),
+            Ok(Some(_)) => {
+                discard(&refresh_store, r_token).await;
+                return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+            }
+            Ok(None) => {
+                return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
+            }
+            Err(e) => return refresh_store_unavailable("session check", &e),
+        },
+    };
 
     // Resolve standard roles, entitlements and the `arkavo_account_id` claim
     // based on subject pattern.
-    let (roles, entitlements, idp, account_id) = if record.subject.starts_with("client:") {
+    let (roles, entitlements, idp, account_id, publishing) = if record
+        .subject
+        .starts_with("client:")
+    {
         (
             vec!["service-account".to_string()],
             vec![
@@ -1814,6 +2047,7 @@ async fn handle_refresh_token_grant(
             // Matches `handle_client_credentials_grant`, which sets
             // `arkavo_account_id` to the `client:<id>` subject.
             record.subject.clone(),
+            None,
         )
     } else {
         // Prefer the idp recorded at issuance; derive from the subject
@@ -1822,81 +2056,38 @@ async fn handle_refresh_token_grant(
             .idp
             .clone()
             .unwrap_or_else(|| idp_from_subject(&record.subject).to_string());
-        // The record's `arkavo_account_id` is the Arkavo user UUID for both
-        // the webauthn (`arkavo:<uuid>`) and Apple (`apple:<sub>`) subject
-        // shapes — both auth paths set `AuthenticatedUser::arkavo_account_id`
-        // to `UserCredentials.user_id`, which is threaded onto the refresh
-        // record at issuance/rotation. `arkavo_account_id` is a required
-        // `String` field on `RefreshTokenRecord` (no `#[serde(default)]`), so
-        // a record predating this field would fail to deserialize before
-        // reaching this code at all — this fallback can't actually be
-        // reached that way. It stays purely defensive: fall back to the
-        // defaults if the value is ever unparseable for some other reason.
-        let entitlements = match Uuid::parse_str(&record.arkavo_account_id) {
+        // Passkey sign-in only (0.48.0): an Apple or Google session from
+        // before the upgrade gets no new token. Like a deleted account's,
+        // its refresh token is discarded.
+        if auth_idp != "webauthn" {
+            return refuse_for_good(&refresh_store, r_token, PASSKEY_ONLY).await;
+        }
+        // Nor does a session no passkey sign-in opened. `/oauth/authorize`
+        // opens none (0.60.0), but older ones are still stored.
+        if record.auth_time.is_none() {
+            return refuse_for_good(
+                &refresh_store,
+                r_token,
+                "session has no passkey sign-in; sign in again",
+            )
+            .await;
+        }
+        let (entitlements, moderator, publishing) = match Uuid::parse_str(&record.arkavo_account_id)
+        {
             // A DB failure here must NOT silently mint an entitlement-free
             // token: the client would get a valid access_token that quietly
             // decrypts nothing for its full lifetime, with no error to react
             // to. Surface it as retryable, the same way the authorize path
             // does, and let the client retry the refresh.
-            Ok(user_id) => match app_state.db_store.get_user_by_id(&user_id).await {
-                Ok(Some(user)) => {
-                    // An Apple or Google session ends with its link: a refresh
-                    // must not outlive `DELETE /oauth/apple/link`.
-                    match upstream_link_ended(&app_state.db_store, &auth_idp, &record, &user_id)
-                        .await
-                    {
-                        Ok(false) => user.entitlements,
-                        // Like a deleted account: the token stays consumed.
-                        Ok(true) => {
-                            return oidc_error_response(
-                                StatusCode::BAD_REQUEST,
-                                "invalid_grant",
-                                "identity no longer linked",
-                            );
-                        }
-                        Err(e) => {
-                            error!("refresh_token grant: identity link lookup failed: {}", e);
-                            if let Err(restore) =
-                                refresh_store.insert(r_token, record.clone()).await
-                            {
-                                error!(
-                                    "refresh_token grant: could not restore the rotated refresh token: {}; \
-                                     the client must re-authenticate",
-                                    restore
-                                );
-                            }
-                            return oidc_error_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "temporarily_unavailable",
-                                "identity link lookup failed",
-                            );
-                        }
-                    }
-                }
-                // Deleted (#88): the consumed refresh token stays consumed.
+            Ok(user_id) => match app_state.db_store.get_user_for_mint(&user_id).await {
+                Ok(Some(user)) => (user.entitlements, user.moderator, user.publishing),
+                // Deleted (#88): the refresh token goes too.
                 Ok(None) => {
-                    return oidc_error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_grant",
-                        "account does not exist",
-                    );
+                    return refuse_for_good(&refresh_store, r_token, "account does not exist")
+                        .await;
                 }
                 Err(e) => {
-                    // The token was already consumed by `take()` above, so a
-                    // bare 503 would tell the client to retry with a token
-                    // that no longer exists (the retry would 400
-                    // invalid_grant and force full re-authentication). Put
-                    // the record back first so the retry this status invites
-                    // can actually succeed. The record keeps its original
-                    // `expires_at`, so restoring it does not extend the
-                    // refresh token's lifetime.
                     error!("refresh_token grant: entitlement lookup failed: {}", e);
-                    if let Err(restore) = refresh_store.insert(r_token, record.clone()).await {
-                        error!(
-                            "refresh_token grant: could not restore the rotated refresh token: {};                              the client must re-authenticate",
-                            restore
-                        );
-                    }
                     return oidc_error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "temporarily_unavailable",
@@ -1909,21 +2100,24 @@ async fn handle_refresh_token_grant(
                     "refresh_token grant: arkavo_account_id {:?} is not a uuid, using default entitlements",
                     record.arkavo_account_id
                 );
-                DEFAULT_USER_ENTITLEMENTS
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
+                (
+                    DEFAULT_USER_ENTITLEMENTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    false,
+                    None,
+                )
             }
         };
-        // The account id claim must be the Arkavo user UUID, NOT the subject:
-        // for `apple:<sub>` / `google:<sub>` subjects the two differ, and
-        // OpenTDF keys off `arkavo_account_id`. Using the subject here would
-        // silently change the caller's identity across a refresh.
+        // The account id claim is the Arkavo user UUID, which OpenTDF keys
+        // off; the subject is `arkavo:<uuid>`.
         (
-            vec!["user".to_string()],
+            person_roles(moderator),
             entitlements,
             auth_idp,
             record.arkavo_account_id.clone(),
+            publishing,
         )
     };
 
@@ -1932,21 +2126,17 @@ async fn handle_refresh_token_grant(
     // exchange propagates within the 5-min cache TTL, and derive the
     // creator-publishing entitlement from it exactly as the code exchange,
     // passkey auth and DeviceCheck paths do. The builder keys off
-    // `arkavo_account_id` (the Arkavo user UUID), not the subject:
-    // `apple:<sub>` / `google:<sub>` subjects hold no UUID. Service-account
+    // `arkavo_account_id` (the Arkavo user UUID). Service-account
     // (`client:<id>`) records have no UUID at all, so they get no Patreon
     // snapshot and no derived entitlement.
     let refreshed_user = AuthenticatedUser {
         subject: record.subject.clone(),
         arkavo_account_id: account_id,
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         idp,
         roles,
         entitlements,
         auth_time: record.auth_time,
-        upstream_subject: record.upstream_subject.clone(),
+        publishing,
     };
     let arkavo_user = arkavo_user_claims_rechecking(&app_state, &patreon, &refreshed_user).await;
 
@@ -1960,21 +2150,20 @@ async fn handle_refresh_token_grant(
         iat: now,
         auth_time: record.auth_time,
         nonce: None,
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         idp: refreshed_user.idp.clone(),
         arkavo_account_id: refreshed_user.arkavo_account_id.clone(),
         arkavo_roles: refreshed_user.roles.clone(),
         arkavo_entitlements: arkavo_user.effective_entitlements(),
     };
-    let mut header = Header::new(Algorithm::ES256);
-    header.kid = Some(oidc.signing_kid.clone());
-
-    let id_token = match encode(&header, &id_claims, &app_state.encoding_key) {
+    // ES256 before the switch, ML-DSA-87 after (`TOKEN_SIGNER=kms`, #208).
+    let id_token = match app_state.token_signers.mint_jwt(&id_claims).await {
         Ok(t) => t,
+        Err(crate::cwt::CwtError::SignerUnavailable) => {
+            error!("Failed to sign id_token: the signer is unavailable");
+            return id_token_signer_unavailable();
+        }
         Err(e) => {
-            error!("Failed to encode id_token: {}", e);
+            error!("Failed to sign id_token: {}", e);
             return oidc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1985,8 +2174,6 @@ async fn handle_refresh_token_grant(
     let access_token = {
         let extras = AccessTokenExtras {
             idp: id_claims.idp.clone(),
-            email: id_claims.email.clone(),
-            email_verified: id_claims.email_verified,
             arkavo_user: Some(arkavo_user),
             scope: Some(record.scopes.clone()),
             auth_time: record.auth_time,
@@ -1997,8 +2184,14 @@ async fn handle_refresh_token_grant(
             &record.client_id,
             Some(extras),
             None,
-        ) {
+        )
+        .await
+        {
             Ok(t) => t,
+            Err(crate::cwt::CwtError::SignerUnavailable) => {
+                error!("Failed to mint access_token CWT: the signer is unavailable");
+                return access_token_signer_unavailable();
+            }
             Err(e) => {
                 error!("Failed to mint access_token CWT: {}", e);
                 return oidc_error_response(
@@ -2010,34 +2203,125 @@ async fn handle_refresh_token_grant(
         }
     };
 
-    // Rotate refresh token (issue a brand new one)
-    let new_refresh_token = generate_refresh_token();
-    let expires_at = now + crate::constants::REFRESH_TOKEN_LIFETIME_SECONDS;
+    // Rotate: store the new token, record that the old one is spent, spend
+    // it, then record the new one. In this order no failure leaves the client
+    // without a good token, the new one is no use to anybody until it is
+    // returned below, whoever finds the old one spent also finds when, and
+    // only the request that spent it names the new one.
+    let opens = session.is_none();
+    let session_id = record.session_id.unwrap_or_else(Uuid::new_v4);
+    let mut session = session.unwrap_or_else(|| RefreshSession::of(&record));
+    let new_refresh_token = session.issue(&session_id);
     let new_refresh_record = RefreshTokenRecord {
         subject: record.subject.clone(),
         arkavo_account_id: record.arkavo_account_id.clone(),
         client_id: record.client_id.clone(),
         scopes: record.scopes.clone(),
-        expires_at,
+        expires_at: (now + REFRESH_TOKEN_LIFETIME_SECONDS).min(session_ends_at),
         created_at: now,
         idp: Some(id_claims.idp.clone()),
-        email: record.email.clone(),
-        email_verified: record.email_verified,
-        name: record.name.clone(),
         auth_time: record.auth_time,
-        upstream_subject: record.upstream_subject.clone(),
         session_created_at: Some(record.session_created_at.unwrap_or(record.created_at)),
+        session_id: Some(session_id),
     };
     if let Err(err) = refresh_store
         .insert(&new_refresh_token, new_refresh_record)
         .await
     {
-        error!("Failed to store rotated refresh token: {}", err);
-        return oidc_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Failed to issue rotated refresh token",
-        );
+        return refresh_store_unavailable("store", &err);
+    }
+    // Minting can take seconds. Another request may have rotated this token
+    // since it was read, and then the session must not be written from what
+    // was read before: that would undo its rotation.
+    match refresh_store.peek(r_token).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+        }
+        Err(e) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refresh_store_unavailable("read", &e);
+        }
+    }
+    if !opens {
+        session = match refresh_store.session(&session_id).await {
+            Ok(Some(session)) if session.accepts(&r_hash) => session,
+            Ok(Some(_)) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                discard(&refresh_store, r_token).await;
+                return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+            }
+            // Ended while this request was under way.
+            Ok(None) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
+            }
+            Err(e) => {
+                discard(&refresh_store, &new_refresh_token).await;
+                return refresh_store_unavailable("session check", &e);
+            }
+        };
+    }
+    session.note_spent(r_hash.clone());
+    let recorded = if opens {
+        session.current = refresh_store.hash_token(&new_refresh_token);
+        let opened = refresh_store.open_session(&session_id, &session).await;
+        opened.map(|()| true)
+    } else {
+        refresh_store.rotate_session(&session_id, &session).await
+    };
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refuse_for_good(&refresh_store, r_token, INVALID_REFRESH_TOKEN).await;
+        }
+        Err(e) => {
+            discard(&refresh_store, &new_refresh_token).await;
+            return refresh_store_unavailable("rotation", &e);
+        }
+    }
+    let spent = refresh_store.take(r_token).await;
+    if !matches!(spent, Ok(Some(_))) {
+        discard(&refresh_store, &new_refresh_token).await;
+        // A session opened for this rotation is nobody's.
+        if opens && let Err(e) = refresh_store.end_session(&session_id).await {
+            warn!("refresh_token grant: an unused session was not deleted: {e}");
+        }
+    }
+    match spent {
+        Ok(Some(_)) => {}
+        // Another request spent it first.
+        Ok(None) => {
+            return refuse_spent_token(&refresh_store, r_token, &presented_client_id).await;
+        }
+        // It may have been spent and only the reply lost: put it back, so
+        // that the client can retry with it. Not when another request has
+        // rotated it or ended the session; should one do so just now, the
+        // session no longer accepts it.
+        Err(e) => {
+            let current = refresh_store.session(&session_id).await;
+            if matches!(current, Ok(Some(s)) if s.current == r_hash)
+                && let Err(e) = refresh_store.put_back(&r_hash, &record).await
+            {
+                warn!("refresh_token grant: the token was not put back: {e}");
+            }
+            return refresh_store_unavailable("spend", &e);
+        }
+    }
+    if !opens {
+        session.current = refresh_store.hash_token(&new_refresh_token);
+        match refresh_store.rotate_session(&session_id, &session).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return refuse_for_good(&refresh_store, &new_refresh_token, INVALID_REFRESH_TOKEN)
+                    .await;
+            }
+            // The new token is good all the same. Only, should the session
+            // end before the next rotation, the token's record stays behind.
+            Err(e) => warn!("refresh_token grant: the new token was not recorded: {e}"),
+        }
     }
 
     info!(
@@ -2065,34 +2349,166 @@ async fn handle_refresh_token_grant(
     response
 }
 
-/// Derive the upstream IdP from a subject prefix (`apple:…`, `google:…`,
-/// `arkavo:…`). Used only for refresh records written before `idp` was stored.
+const INVALID_REFRESH_TOKEN: &str = "Invalid, expired, or rotated refresh token";
+
+/// 503: the refresh store could not answer, which says nothing about the
+/// token. `invalid_grant` would make the client throw a good one away.
+fn refresh_store_unavailable(what: &str, e: &str) -> Response {
+    error!("refresh_token grant: refresh store {what} failed: {e}");
+    oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "refresh token store unavailable",
+    )
+}
+
+/// Delete a refresh token that must not be used. Best effort: it also ends
+/// with its own lifetime.
+async fn discard(store: &RefreshTokenStore, token: &str) {
+    if let Err(e) = store.take(token).await {
+        warn!("refresh token store: a refused token was not deleted: {e}");
+    }
+}
+
+/// `invalid_grant` for a token no retry can make good, which is deleted.
+async fn refuse_for_good(store: &RefreshTokenStore, token: &str, why: &str) -> Response {
+    discard(store, token).await;
+    oidc_error_response(StatusCode::BAD_REQUEST, "invalid_grant", why)
+}
+
+/// `invalid_grant` for a token the store does not hold. If its session goes
+/// on and it was not rotated within [`REFRESH_REUSE_GRACE_SECONDS`], someone
+/// holds a copy of it, and nobody can tell which of the two is the client:
+/// the session ends.
+async fn refuse_spent_token(store: &RefreshTokenStore, token: &str, client_id: &str) -> Response {
+    let session = match store.session_of(token, client_id).await {
+        Ok(session) => session,
+        Err(e) => return refresh_store_unavailable("session check", &e),
+    };
+    if let Some((id, session)) = session {
+        let hash = store.hash_token(token);
+        let now = Utc::now().timestamp();
+        let in_grace = session
+            .recent
+            .iter()
+            .any(|(h, at)| *h == hash && now - at <= REFRESH_REUSE_GRACE_SECONDS);
+        if !in_grace {
+            if let Err(e) = store.end_session(&id).await {
+                return refresh_store_unavailable("session end", &e);
+            }
+            warn!(
+                "audit oidc_session outcome=ended reason=refresh_token_reused \
+                 user_id={} client_id={client_id}",
+                session.account
+            );
+        }
+    }
+    oidc_error_response(
+        StatusCode::BAD_REQUEST,
+        "invalid_grant",
+        INVALID_REFRESH_TOKEN,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    pub token: Option<String>,
+    pub token_type_hint: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+}
+
+/// `POST /oauth/revoke` (RFC 7009): end the session of a refresh token, spent
+/// or current. 200 also for a token this server does not know or that is
+/// another client's: there is nothing to revoke. Access tokens cannot be
+/// revoked; they expire within the hour.
+pub async fn revoke(
+    Extension(oidc): Extension<Arc<OidcConfig>>,
+    Extension(refresh_store): Extension<RefreshTokenStore>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let Some(token) = form.token.as_deref().filter(|t| !t.is_empty()) else {
+        return oidc_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "token is required",
+        );
+    };
+    let (client_id, client_secret) =
+        extract_client_credentials_for(&headers, form.client_id, form.client_secret, &oidc);
+    let client = client_id.and_then(|id| oidc.clients.get(&id));
+    let authenticated = client.filter(|c| match (&c.client_secret, &client_secret) {
+        (Some(expected), Some(given)) => constant_time_eq(expected, given),
+        (Some(_), None) => false,
+        (None, _) => true,
+    });
+    let Some(client) = authenticated else {
+        return oidc_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid client credentials",
+        );
+    };
+
+    let current = match refresh_store.peek(token).await {
+        Ok(record) => record.filter(|r| r.client_id == client.client_id),
+        Err(e) => return refresh_store_unavailable("read", &e),
+    };
+    let session = match &current {
+        Some(record) => record.session_id,
+        None => match refresh_store.session_of(token, &client.client_id).await {
+            Ok(session) => session.map(|(id, _)| id),
+            Err(e) => return refresh_store_unavailable("session check", &e),
+        },
+    };
+    if current.is_none() && session.is_none() {
+        if form.token_type_hint.as_deref() == Some("access_token") {
+            return oidc_error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported_token_type",
+                "access tokens cannot be revoked; they expire within the hour",
+            );
+        }
+        return StatusCode::OK.into_response();
+    }
+    // The session first: a token rotated from this one meanwhile ends too.
+    if let Some(id) = session
+        && let Err(e) = refresh_store.end_session(&id).await
+    {
+        return refresh_store_unavailable("session end", &e);
+    }
+    if current.is_some()
+        && let Err(e) = refresh_store.take(token).await
+    {
+        return refresh_store_unavailable("delete", &e);
+    }
+    info!(
+        "audit oidc_session outcome=ended reason=revoked client_id={}",
+        client.client_id
+    );
+    StatusCode::OK.into_response()
+}
+
+/// Derive the upstream IdP from a subject prefix. Used only for refresh
+/// records written before `idp` was stored. Only `arkavo:…` is a passkey
+/// session; anything else (`apple:…`, `google:…`, unknown) is not, and the
+/// refresh grant refuses it.
 fn idp_from_subject(subject: &str) -> &'static str {
-    if subject.starts_with("apple:") {
+    if subject.starts_with("arkavo:") {
+        "webauthn"
+    } else if subject.starts_with("apple:") {
         "apple"
     } else if subject.starts_with("google:") {
         "google"
     } else {
-        "webauthn"
+        "unknown"
     }
-}
-
-fn generate_refresh_token() -> String {
-    let part1 = Uuid::new_v4();
-    let part2 = Uuid::new_v4();
-    let mut bytes = Vec::with_capacity(32);
-    bytes.extend_from_slice(part1.as_bytes());
-    bytes.extend_from_slice(part2.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 #[derive(Debug, Serialize)]
 struct UserInfoResponse<'a> {
     sub: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email_verified: Option<bool>,
     idp: &'a str,
     arkavo_account_id: &'a str,
     arkavo_roles: &'a [String],
@@ -2185,8 +2601,6 @@ pub async fn userinfo(
     }
 
     let sub = claims.sub.clone();
-    let email = claims.custom.email.clone();
-    let email_verified = claims.custom.email_verified;
     let idp = claims.custom.idp.clone().unwrap_or_default();
     let arkavo_account_id = claims.custom.arkavo_account_id.clone().unwrap_or_default();
     let arkavo_roles = claims.custom.arkavo_roles.clone().unwrap_or_default();
@@ -2198,8 +2612,6 @@ pub async fn userinfo(
 
     Json(UserInfoResponse {
         sub: &sub,
-        email: email.as_deref(),
-        email_verified,
         idp: &idp,
         arkavo_account_id: &arkavo_account_id,
         arkavo_roles: &arkavo_roles,
@@ -2216,22 +2628,8 @@ pub enum AuthorizeError {
     LoginRequired,
     #[error("invalid Arkavo JWT: {0}")]
     InvalidArkavoJwt(String),
-    #[error("invalid Apple id_token: {0}")]
-    InvalidAppleIdToken(String),
-    #[error(
-        "idp=apple requires the OIDC `nonce` query parameter (used as the Apple nonce). \
-         No nonce was supplied — refusing to validate Apple id_token."
-    )]
-    AppleNonceRequired,
-    #[error("apple_signin error: {0}")]
-    AppleSigninError(#[from] apple_signin::AppleSigninError),
     #[error("database error: {0}")]
     Database(String),
-    /// The upstream IdP authenticated the user, but no Arkavo account is
-    /// linked to that identity. Surfaced to the RP as a redirect, not as a
-    /// response on this origin — see [`identity_not_linked_redirect`].
-    #[error("{}", crate::constants::IDENTITY_NOT_LINKED)]
-    IdentityNotLinked,
     /// The passkey assertion behind the presented auth CWT is older than the
     /// request's `max_age`: the client must authenticate again.
     #[error("login_required: passkey assertion is older than max_age={0} s; authenticate again")]
@@ -2242,22 +2640,20 @@ impl IntoResponse for AuthorizeError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
             AuthorizeError::LoginRequired => (StatusCode::UNAUTHORIZED, "login_required"),
-            AuthorizeError::InvalidArkavoJwt(_) | AuthorizeError::InvalidAppleIdToken(_) => {
-                (StatusCode::UNAUTHORIZED, "invalid_token")
-            }
-            AuthorizeError::AppleNonceRequired => (StatusCode::BAD_REQUEST, "invalid_request"),
-            AuthorizeError::AppleSigninError(_) => (StatusCode::UNAUTHORIZED, "invalid_token"),
+            AuthorizeError::InvalidArkavoJwt(_) => (StatusCode::UNAUTHORIZED, "invalid_token"),
             AuthorizeError::Database(msg) if msg.starts_with("Table does not exist") => {
                 (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
             }
             AuthorizeError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
-            // Normally redirected to the RP before reaching here; this is the
-            // fallback shape if it ever isn't.
-            AuthorizeError::IdentityNotLinked => (StatusCode::FORBIDDEN, "access_denied"),
             // Same 401 `login_required` shape a missing credential gets — the
             // path Arkavo Creator already answers with a passkey ceremony.
             AuthorizeError::StaleAuthentication(_) => (StatusCode::UNAUTHORIZED, "login_required"),
         };
+        // The details are for the log, never for the caller.
+        if let AuthorizeError::Database(e) = &self {
+            error!("authorize: account lookup failed: {e}");
+            return oidc_error_response(status, code, "account lookup failed");
+        }
         oidc_error_response(status, code, &self.to_string())
     }
 }
@@ -2265,86 +2661,12 @@ impl IntoResponse for AuthorizeError {
 async fn resolve_user(
     app_state: &AppState,
     oidc: &OidcConfig,
-    apple: &apple_signin::AppleJwksCache,
     headers: &HeaderMap,
-    params: &AuthorizeQuery,
 ) -> Result<AuthenticatedUser, AuthorizeError> {
-    // Prefer explicit idp hint. Reject id_token in query parameters (URLs leak
-    // into proxy logs, browser history, and Referer headers); require the
-    // X-Apple-Id-Token header instead.
-    if params.id_token.is_some() {
-        return Err(AuthorizeError::InvalidAppleIdToken(
-            "id_token must be passed in the X-Apple-Id-Token header, not the query string".into(),
-        ));
+    match headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) {
+        Some(arkavo_cwt) => resolve_from_arkavo_jwt(app_state, oidc, arkavo_cwt).await,
+        None => Err(AuthorizeError::LoginRequired),
     }
-    if params.idp.as_deref() == Some("apple") || headers.get("X-Apple-Id-Token").is_some() {
-        let token = headers
-            .get("X-Apple-Id-Token")
-            .and_then(|h| h.to_str().ok().map(|s| s.to_string()))
-            .ok_or_else(|| {
-                AuthorizeError::InvalidAppleIdToken(
-                    "X-Apple-Id-Token header is required for idp=apple".into(),
-                )
-            })?;
-
-        let nonce = params
-            .nonce
-            .as_deref()
-            .ok_or(AuthorizeError::AppleNonceRequired)?;
-        if nonce.is_empty() {
-            return Err(AuthorizeError::AppleNonceRequired);
-        }
-
-        let apple_claims = apple_signin::verify_apple_id_token(apple, &token, nonce).await?;
-
-        // Resolve the linked user BEFORE burning the single-use replay marker
-        // so a transient DB outage or unlinked-account redirect does not burn
-        // the caller's Apple id_token.
-        let user = apple_signin::resolve_apple_user(&app_state.db_store, &apple_claims)
-            .await
-            .map_err(|e| match e {
-                crate::identity::IdentityResolveError::NotLinked => {
-                    AuthorizeError::IdentityNotLinked
-                }
-                other => AuthorizeError::Database(other.to_string()),
-            })?;
-
-        // Single-use anti-replay cache: record the SHA-256 of the verified
-        // Apple id_token for its remaining lifetime so it can never be
-        // replayed across clients or redirect URIs even if its nonce claim is
-        // decoded from the JWT.
-        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let now = Utc::now().timestamp();
-        let remaining_ttl =
-            (apple_claims.exp - now + crate::cwt::DEFAULT_SKEW_SECS).clamp(60, 86_400);
-        match app_state
-            .ephemeral_store
-            .mark_consumed_once("apple_authorize_idtoken", &token_hash, remaining_ttl)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(AuthorizeError::InvalidAppleIdToken(
-                    "Apple id_token has already been used".into(),
-                ));
-            }
-            Err(e) => {
-                error!("Failed to record Apple id_token replay guard: {}", e);
-                return Err(AuthorizeError::Database(
-                    "replay protection unavailable".into(),
-                ));
-            }
-        }
-
-        return Ok(user);
-    }
-
-    // Otherwise expect an Arkavo CWT (from WebAuthn flow).
-    if let Some(arkavo_cwt) = headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) {
-        return resolve_from_arkavo_jwt(app_state, oidc, arkavo_cwt).await;
-    }
-
-    Err(AuthorizeError::LoginRequired)
 }
 
 /// The WebAuthn assertion time behind an Arkavo CWT, but only for the
@@ -2360,7 +2682,6 @@ pub(crate) fn webauthn_auth_time(claims: &crate::cwt::ArkavoClaims) -> Option<i6
         .then(|| crate::cwt::passkey_assertion_time(claims))
 }
 
-/// Whether a space-separated OAuth scope string grants `want`.
 /// Whether `aud` names a registered OIDC client: what an access token's does
 /// (`[client_id, platform audience?]`).
 fn names_registered_client(aud: &crate::cwt::Audience, oidc: &OidcConfig) -> bool {
@@ -2370,6 +2691,7 @@ fn names_registered_client(aud: &crate::cwt::Audience, oidc: &OidcConfig) -> boo
     }
 }
 
+/// Whether a space-separated OAuth scope string grants `want`.
 pub(crate) fn has_scope(scope: &str, want: &str) -> bool {
     scope.split_whitespace().any(|s| s == want)
 }
@@ -2410,15 +2732,13 @@ pub(crate) async fn resolve_from_arkavo_jwt(
         .map_err(|_| AuthorizeError::InvalidArkavoJwt("sub is not a uuid".into()))?;
     // The row, not just the entitlements: a deleted account's tokens still
     // verify, and an empty entitlement list would otherwise pass (#88).
-    let entitlements = app_state
+    let account = app_state
         .db_store
         .get_user_by_id(&user_id)
         .await
         .map_err(|e| AuthorizeError::Database(e.to_string()))?
-        .ok_or_else(|| AuthorizeError::InvalidArkavoJwt("account does not exist".into()))?
-        .entitlements;
-    Ok(AuthenticatedUser::webauthn(user_id, entitlements)
-        .with_auth_time(webauthn_auth_time(&claims)))
+        .ok_or_else(|| AuthorizeError::InvalidArkavoJwt("account does not exist".into()))?;
+    Ok(AuthenticatedUser::person(&account).with_auth_time(webauthn_auth_time(&claims)))
 }
 
 /// Decode an `application/x-www-form-urlencoded` component per RFC 6749 §2.3.1
@@ -2462,7 +2782,8 @@ fn hex_val(b: u8) -> Option<u8> {
 
 fn extract_client_credentials_for(
     headers: &HeaderMap,
-    form: &TokenForm,
+    form_id: Option<String>,
+    form_secret: Option<String>,
     oidc: &OidcConfig,
 ) -> (Option<String>, Option<String>) {
     if let Some(basic) = headers
@@ -2486,7 +2807,7 @@ fn extract_client_credentials_for(
         }
         return (Some(form_url_decode(raw_id)), Some(form_url_decode(raw_secret)));
     }
-    (form.client_id.clone(), form.client_secret.clone())
+    (form_id, form_secret)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -2524,6 +2845,16 @@ pub fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
     constant_time_eq(&expected, challenge)
 }
 
+/// `arkavo_roles` of a person token: `user`, then `moderator` for an account
+/// that holds it (#182).
+pub(crate) fn person_roles(moderator: bool) -> Vec<String> {
+    let mut roles = vec![crate::constants::ROLE_USER.to_string()];
+    if moderator {
+        roles.push(crate::constants::ROLE_MODERATOR.to_string());
+    }
+    roles
+}
+
 /// The Arkavo custom claims for a user record — the single place a record
 /// becomes `arkavo_account_id` / `arkavo_roles` / `arkavo_entitlements` /
 /// `arkavo_patreon`. Used for the OIDC access token (code exchange) and the
@@ -2547,6 +2878,22 @@ pub(crate) async fn arkavo_user_claims(
     user: &AuthenticatedUser,
 ) -> crate::cwt::ArkavoUserClaims {
     user_claims(app_state, patreon, user, false).await
+}
+
+/// [`arkavo_user_claims`] without the derived publishing and online-play
+/// entitlements, for the registration token, which drops every derived one:
+/// deciding them would cost a row read and a wait on the market.
+pub(crate) async fn registration_user_claims(
+    app_state: &AppState,
+    patreon: &crate::patreon::PatreonState,
+    user: &AuthenticatedUser,
+) -> crate::cwt::ArkavoUserClaims {
+    let user_id = arkavo_user_uuid(user);
+    let snap = match user_id {
+        Some(id) => crate::patreon::materialize_for_user_bounded(app_state, patreon, id).await,
+        None => None,
+    };
+    assemble_user_claims(app_state, user, user_id, snap, Vec::new()).stored_only()
 }
 
 /// [`arkavo_user_claims`] for a mint the user asked for to pick up a change:
@@ -2581,7 +2928,7 @@ async fn user_claims(
                 None => None,
             }
         },
-        crate::publishing::load_sources(app_state, user_id, recheck),
+        crate::publishing::load_sources(app_state, user_id, user.publishing.as_ref(), recheck),
     );
     let publish = match sources {
         // What was granted stands even when the market could not answer: an
@@ -2607,14 +2954,19 @@ pub(crate) async fn try_arkavo_user_claims_from(
     snap: Option<crate::cwt::ArkavoPatreon>,
 ) -> Result<crate::cwt::ArkavoUserClaims, crate::publishing::DeriveError> {
     let user_id = arkavo_user_uuid(user);
-    let publish =
-        crate::publishing::try_derived_entitlements(app_state, user_id, snap.as_ref()).await?;
+    let publish = crate::publishing::try_derived_from(
+        app_state,
+        user_id,
+        snap.as_ref(),
+        user.publishing.as_ref(),
+    )
+    .await?;
     Ok(assemble_user_claims(
         app_state, user, user_id, snap, publish,
     ))
 }
 
-fn assemble_user_claims(
+pub(crate) fn assemble_user_claims(
     app_state: &AppState,
     user: &AuthenticatedUser,
     user_id: Option<Uuid>,
@@ -2688,6 +3040,27 @@ struct OidcErrorBody {
     error_description: String,
 }
 
+/// 503 for an access token the signer could not sign (#208): the grant
+/// itself is good, so never `invalid_grant`, on which a client throws its
+/// session away.
+/// The id_token could not be signed: 503 with `Retry-After`, as for the
+/// access token.
+pub(crate) fn id_token_signer_unavailable() -> Response {
+    crate::edge::signer_unavailable(oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the id token could not be signed; try again shortly",
+    ))
+}
+
+pub(crate) fn access_token_signer_unavailable() -> Response {
+    crate::edge::signer_unavailable(oidc_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+        "the access token could not be signed; try again shortly",
+    ))
+}
+
 pub(crate) fn oidc_error_response(status: StatusCode, code: &str, description: &str) -> Response {
     (
         status,
@@ -2703,8 +3076,6 @@ pub(crate) fn oidc_error_response(status: StatusCode, code: &str, description: &
 #[derive(Debug, Clone, Default)]
 pub struct AccessTokenExtras {
     pub idp: String,
-    pub email: Option<String>,
-    pub email_verified: Option<bool>,
     /// Per-user Arkavo custom claims (`arkavo_account_id`, `arkavo_roles`,
     /// `arkavo_entitlements`, `arkavo_patreon`), built by
     /// [`arkavo_user_claims`] for human users. The Patreon snapshot inside is
@@ -2731,7 +3102,7 @@ impl AccessTokenExtras {
 ///
 /// Returns a base64url-encoded CWT suitable for use as a Bearer token in the
 /// `access_token` field of an OAuth2 token response.
-pub fn mint_access_token(
+pub async fn mint_access_token(
     app_state: &AppState,
     sub: &str,
     audience: &str,
@@ -2755,9 +3126,6 @@ pub fn mint_access_token(
         if !e.idp.is_empty() {
             claims = claims.with_idp(&e.idp);
         }
-        if let Some(email) = e.email {
-            claims = claims.with_email(&email, e.email_verified.unwrap_or(false));
-        }
         if let Some(user) = &e.arkavo_user {
             claims = claims.with_arkavo_user(user);
         }
@@ -2771,7 +3139,7 @@ pub fn mint_access_token(
     if let Some(c) = cnf {
         claims = claims.with_cnf(c);
     }
-    let bytes = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)?;
+    let bytes = app_state.token_signers.mint_cwt(&claims).await?;
     Ok(crate::cwt::encode_for_header(&bytes))
 }
 
@@ -2787,7 +3155,7 @@ pub(crate) mod tests {
 
     /// #128: a patron's token carries at most 75 active memberships, each
     /// with a 64-byte name and a creator, and the campaign values derived
-    /// from the same 75; it stays well under the 64 KiB HTTP/2 header limit.
+    /// from the same 75; it stays well under the 128 KiB HTTP/2 header limit.
     #[tokio::test]
     async fn a_patron_token_is_capped_at_75_active_memberships() {
         use crate::cwt::{ArkavoPatreon, ArkavoPatreonMembership};
@@ -2858,12 +3226,13 @@ pub(crate) mod tests {
             Some(&claims),
             Some(cnf.clone()),
         )
+        .await
         .unwrap();
         assert!(token.len() < 48 * 1024, "{} bytes", token.len());
 
         // The worst creator: the same memberships and a 40-tier campaign with
         // 64-byte titles. The ladder lists 25; all 40 tiers keep their
-        // entitlement values; the token stays under the 64 KiB header limit
+        // entitlement values; the token stays under the 128 KiB header limit
         // with room for the other headers.
         let mut creator = snap_for_size;
         creator.role = "creator".into();
@@ -2894,8 +3263,46 @@ pub(crate) mod tests {
         assert_eq!(owned_tier_values, 80);
         let token =
             crate::authn::mint_auth_token(&app_state, &uid, false, Some(&claims), Some(cnf))
+                .await
                 .unwrap();
         assert!(token.len() < 60 * 1024, "{} bytes", token.len());
+
+        // The same creator enrolling a passkey whose key is the largest the
+        // server budgets for (`credential_key`, no such algorithm is accepted
+        // today). The registration token drops the derived entitlements but
+        // keeps the memberships and the ladder, and its `cnf` carries the
+        // whole key under the longest credential id. Only the size matters,
+        // so the key is opaque bytes.
+        let kid = vec![0x5au8; 1023];
+        let budget_cnf = crate::cwt::Cnf {
+            cose_key: coset::CoseKey {
+                kty: coset::KeyType::Assigned(coset::iana::KeyType::OKP),
+                key_id: kid.clone(),
+                params: vec![(
+                    coset::Label::Int(-2),
+                    ciborium::value::Value::Bytes(vec![
+                        0xa5u8;
+                        crate::credential_key::BUDGET_PUBLIC_KEY_BYTES
+                    ]),
+                )],
+                ..Default::default()
+            },
+            kid,
+        };
+        let token = crate::authn::mint_registration_token(
+            &app_state,
+            &uid,
+            Some(&claims),
+            Some(true),
+            budget_cnf,
+        )
+        .await
+        .unwrap();
+        // About 34 KiB of the 128 KiB header list. A size for this fixture, not
+        // a bound: it holds one tier per membership, as a patron normally
+        // does, and the tiers within one membership are not capped.
+        assert!(token.len() < 48 * 1024, "{} bytes", token.len());
+        assert!(48 * 1024 < crate::MAX_REQUEST_HEADER_LIST_BYTES as usize);
     }
 
     fn test_jwk() -> Jwk {
@@ -2905,13 +3312,28 @@ pub(crate) mod tests {
         ec_public_key_to_jwk(&pub_key).unwrap()
     }
 
+    /// A client-credentials grant for `test-client` / `test-secret`.
+    pub(crate) async fn client_credentials(state: AppState, oidc: Arc<OidcConfig>) -> Response {
+        let form = TokenForm {
+            grant_type: "client_credentials".to_string(),
+            code: None,
+            redirect_uri: None,
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: None,
+            scope: None,
+            resource: None,
+        };
+        handle_client_credentials_grant(state, oidc, HeaderMap::new(), form).await
+    }
+
     pub(crate) fn test_oidc_config() -> Arc<OidcConfig> {
         let jwk = test_jwk();
-        let signing_kid = jwk.kid.clone();
         Arc::new(OidcConfig {
             issuer: "https://identity.arkavo.net".to_string(),
             clients: HashMap::new(),
-            signing_kid,
+            id_token_alg: "ES256",
             jwks: vec![jwk],
         })
     }
@@ -2920,11 +3342,12 @@ pub(crate) mod tests {
     fn test_jwk_serialization_shape() {
         let jwk = test_jwk();
         assert_eq!(jwk.kty, "EC");
-        assert_eq!(jwk.crv, "P-256");
+        assert_eq!(jwk.crv.as_deref(), Some("P-256"));
         assert_eq!(jwk.alg, "ES256");
         assert_eq!(jwk.use_, "sig");
-        assert!(!jwk.x.is_empty());
-        assert!(!jwk.y.is_empty());
+        assert!(!jwk.x.as_deref().unwrap_or_default().is_empty());
+        assert!(!jwk.y.as_deref().unwrap_or_default().is_empty());
+        assert!(jwk.pub_.is_none());
         assert!(!jwk.kid.is_empty());
 
         let json = serde_json::to_string(&jwk).unwrap();
@@ -2938,30 +3361,6 @@ pub(crate) mod tests {
         let a = test_jwk();
         let b = test_jwk();
         assert_eq!(a.kid, b.kid);
-    }
-
-    #[test]
-    fn identity_not_linked_redirect_is_access_denied_with_the_shared_marker() {
-        let resp = identity_not_linked_redirect("https://rp.example/cb", Some("xyz"));
-
-        // Standard OAuth2 code so existing RP handlers keep working...
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let location = resp
-            .headers()
-            .get(axum::http::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .expect("refusal must go back to the RP, not render on this origin");
-        assert!(location.starts_with("https://rp.example/cb?"));
-        assert!(location.contains("error=access_denied"));
-        // ...plus the marker that lets the client route to registration.
-        assert!(location.contains("error_description=identity_not_linked"));
-        assert!(location.contains("state=xyz"));
-    }
-
-    #[test]
-    fn test_authorize_error_apple_nonce_required_is_400() {
-        let resp = AuthorizeError::AppleNonceRequired.into_response();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -3166,14 +3565,11 @@ pub(crate) mod tests {
         let service = AuthenticatedUser {
             subject: "client:arkavo-moderation".into(),
             arkavo_account_id: "client:arkavo-moderation".into(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "client_credentials".into(),
             roles: vec!["service-account".into()],
             entitlements: vec![ENTITLEMENT_TDF_CREATE.to_string()],
             auth_time: None,
-            upstream_subject: None,
+            publishing: None,
         };
         let claims = arkavo_user_claims(&app_state, &test_patreon_state(), &service).await;
         assert!(claims.derived_entitlements.is_empty());
@@ -3186,14 +3582,11 @@ pub(crate) mod tests {
         let user = AuthenticatedUser {
             subject: "apple:123".into(),
             arkavo_account_id: "uuid".into(),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
             idp: "apple".into(),
             roles: vec!["user".into()],
             entitlements: vec![ENTITLEMENT_TDF_CREATE.to_string()],
             auth_time: None,
-            upstream_subject: None,
+            publishing: None,
         };
         let record = AuthorizationCodeRecord {
             client_id: "opentdf".into(),
@@ -3218,14 +3611,11 @@ pub(crate) mod tests {
         let user = AuthenticatedUser {
             subject: "apple:123".into(),
             arkavo_account_id: "uuid".into(),
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "apple".into(),
             roles: vec![],
             entitlements: vec![],
             auth_time: None,
-            upstream_subject: None,
+            publishing: None,
         };
         let record = AuthorizationCodeRecord {
             client_id: "opentdf".into(),
@@ -3251,14 +3641,11 @@ pub(crate) mod tests {
             client_id: "opentdf".into(),
             scopes: "openid offline_access".into(),
             idp: Some("apple".into()),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
             auth_time: None,
-            upstream_subject: None,
             expires_at: Utc::now().timestamp() + 600,
             created_at: Utc::now().timestamp(),
             session_created_at: Some(Utc::now().timestamp()),
+            session_id: None,
         };
         store.insert(token, record).await.unwrap();
         let taken = store.take(token).await.unwrap();
@@ -3496,9 +3883,8 @@ pub(crate) mod tests {
             vec![b64.encode(&current_kid), b64.encode(&retired_kid)]
         );
         assert_eq!(
-            oidc.signing_kid,
-            b64.encode(&current_kid),
-            "id_tokens name the current key"
+            oidc.id_token_alg, "ES256",
+            "id_tokens are the current key's"
         );
 
         let claims =
@@ -3527,9 +3913,6 @@ pub(crate) mod tests {
             iat: 0,
             auth_time: None,
             nonce: None,
-            email: None,
-            email_verified: None,
-            name: None,
             idp: "apple".into(),
             arkavo_account_id: "uuid".into(),
             arkavo_roles: vec!["user".into()],
@@ -3604,9 +3987,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             ),
-            signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
+            signing_key: Some(Arc::new(p256::ecdsa::SigningKey::from(&secret))),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -3622,6 +4009,7 @@ pub(crate) mod tests {
             agent_delegate_client_ids: Arc::new(vec!["arkavo-edge".into()]),
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
+            moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
             entity_client_ids: Arc::new(Vec::new()),
             publisher: Arc::new(None),
             app_store: Arc::new(None),
@@ -3629,14 +4017,24 @@ pub(crate) mod tests {
             game: Arc::default(),
             activity: Arc::default(),
             owner_kas_mints: Arc::default(),
-            apple_unlinks: Arc::default(),
+            apple_unlinks: Arc::new(crate::edge::AccountLimiter::new(5)),
+            patreon_links: Arc::new(crate::edge::AccountLimiter::new(5)),
+            refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::REFRESH_SESSIONS_PER_HOUR,
+            )),
             owner_kas_relay_client_ids: Arc::new(vec![]),
             activity_owner_client_ids: Arc::new(vec![]),
+            device_key_client_ids: Arc::new(vec![]),
+            moderator_push_client_ids: Arc::new(vec![]),
+            device_key_lookups: Arc::default(),
+            app_attest_key_policy: crate::app_attest_policy::Mode::Log,
+            agent_owner_proof: crate::agent_owner::Mode::Log,
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
             geo_ip: Arc::new(None),
             facts_sealer: Arc::new(None),
+            reserved_names: Arc::new(Default::default()),
         };
 
         let mut oidc = (*test_oidc_config()).clone();
@@ -3650,20 +4048,7 @@ pub(crate) mod tests {
         );
         let oidc = Arc::new(oidc);
 
-        let form = TokenForm {
-            grant_type: "client_credentials".to_string(),
-            code: None,
-            redirect_uri: None,
-            client_id: Some("test-client".to_string()),
-            client_secret: Some("test-secret".to_string()),
-            code_verifier: None,
-            refresh_token: None,
-            scope: None,
-            resource: None,
-        };
-
-        let headers = HeaderMap::new();
-        let resp = handle_client_credentials_grant(app_state, oidc, headers, form).await;
+        let resp = client_credentials(app_state, oidc).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
@@ -3675,12 +4060,13 @@ pub(crate) mod tests {
         assert_eq!(body["scope"].as_str().unwrap(), "openid");
     }
 
-    /// A refresh of an Apple session ends with its link (`DELETE
-    /// /oauth/apple/link`). A record naming its Apple ID fails once that link
-    /// is gone. One from before records named it fails once the account has
-    /// unlinked Apple. A passkey session is unaffected. DynamoDB Local only.
+    /// Passkey sign-in only (0.48.0): a refresh record of an Apple or Google
+    /// session, written by 0.47 with its email and upstream `sub`, is refused
+    /// and stays consumed; so is one from before `idp` was stored whose
+    /// subject is not `arkavo:`. A passkey session refreshes. DynamoDB Local
+    /// only.
     #[tokio::test]
-    async fn a_refresh_ends_with_the_apple_link() {
+    async fn a_refresh_is_granted_only_for_a_passkey_session() {
         let Some(store) = crate::db::tests::local_store() else {
             return;
         };
@@ -3708,25 +4094,27 @@ pub(crate) mod tests {
         );
         let oidc = Arc::new(oidc);
         let refresh_store = RefreshTokenStore::new(test_redis());
-        // A fresh refresh token for a session of `idp`, naming `upstream`.
-        let issue = |idp: &str, upstream: Option<&str>| {
+        // A refresh record as 0.47 wrote it: `subject`, `idp` and the
+        // identity fields it carried then.
+        let issue = |subject: String, idp: Option<&str>| {
             let now = Utc::now().timestamp();
             let token = format!("rt-{}", Uuid::new_v4().simple());
-            let record = RefreshTokenRecord {
-                subject: format!("arkavo:{uid}"),
-                arkavo_account_id: uid.to_string(),
-                client_id: "test-client".into(),
-                scopes: "openid offline_access".into(),
-                idp: Some(idp.into()),
-                email: None,
-                email_verified: None,
-                name: None,
-                auth_time: None,
-                upstream_subject: upstream.map(Into::into),
-                expires_at: now + 3600,
-                created_at: now,
-                session_created_at: Some(now),
-            };
+            let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+                "subject": subject,
+                "arkavo_account_id": uid.to_string(),
+                "client_id": "test-client",
+                "scopes": "openid offline_access",
+                "idp": idp,
+                "email": "someone@privaterelay.appleid.com",
+                "email_verified": true,
+                "name": "Someone",
+                "upstream_subject": sub.clone(),
+                "expires_at": now + 3600,
+                "created_at": now,
+                "session_created_at": now,
+                "auth_time": now,
+            }))
+            .expect("a 0.47 refresh record still decodes");
             let store = refresh_store.clone();
             async move {
                 store.insert(&token, record).await.unwrap();
@@ -3759,44 +4147,371 @@ pub(crate) mod tests {
             }
         };
 
-        // Linked: every kind of session refreshes.
-        for (idp, upstream) in [
-            ("apple", Some(sub.as_str())),
-            ("apple", None),
-            ("webauthn", None),
+        for (subject, idp) in [
+            (format!("arkavo:{uid}"), Some("apple")),
+            (format!("arkavo:{uid}"), Some("google")),
+            (format!("apple:{sub}"), None),
+            (format!("google:{sub}"), None),
+            (format!("other:{uid}"), None),
         ] {
-            let (status, body) = refresh(issue(idp, upstream).await).await;
-            assert_eq!(status, StatusCode::OK, "{idp} {upstream:?}: {body}");
+            let token = issue(subject.clone(), idp).await;
+            let (status, body) = refresh(token.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{subject} {idp:?}: {body}");
+            assert!(body.contains("invalid_grant"), "{body}");
+            assert!(body.contains(PASSKEY_ONLY), "{body}");
+            // Consumed: a retry finds no record.
+            assert!(refresh_store.take(&token).await.unwrap().is_none());
         }
 
-        // The link goes (another path, so `apple_unlinked_at` is not set yet):
-        // the session naming it ends; a pre-field record cannot tell yet.
-        store
-            .delete_apple_link(&crate::apple_tokens::apple_link_key(&sub), &uid)
+        // A passkey session refreshes, and its new record holds no identity
+        // claims however the old one was written.
+        for idp in [Some("webauthn"), None] {
+            let (status, body) = refresh(issue(format!("arkavo:{uid}"), idp).await).await;
+            assert_eq!(status, StatusCode::OK, "{idp:?}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let next = refresh_store
+                .take(json["refresh_token"].as_str().unwrap())
+                .await
+                .unwrap()
+                .expect("rotated");
+            let stored = serde_json::to_value(&next).unwrap();
+            for field in ["email", "email_verified", "name", "upstream_subject"] {
+                assert!(stored.get(field).is_none(), "{field} in {stored}");
+            }
+            let id_token = json["id_token"].as_str().unwrap();
+            let payload = id_token.split('.').nth(1).unwrap();
+            let claims: serde_json::Value = serde_json::from_slice(
+                &base64::Engine::decode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    payload,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(claims.get("email").is_none(), "{claims}");
+            assert_eq!(claims["idp"], "webauthn");
+        }
+    }
+
+    /// #182: the refresh grant re-reads the role from the row, so a grant
+    /// and a removal reach the next access and id token; the code exchange
+    /// does the same for a code parked before either.
+    #[tokio::test]
+    async fn the_moderator_role_follows_the_row_on_refresh_and_exchange() {
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let uid = store
+            .create_user(
+                &format!("md-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkmoderatorrefresh",
+            )
+            .await
+            .unwrap()
+            .user_id;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "test-client".to_string(),
+            OidcClient {
+                client_id: "test-client".to_string(),
+                client_secret: Some("test-secret".to_string()),
+                redirect_uris: vec!["https://rp.example/cb".to_string()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let refresh_store = RefreshTokenStore::new(test_redis());
+        let roles_of = |body: &str| {
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            let bytes =
+                crate::cwt::decode_from_header(json["access_token"].as_str().unwrap()).unwrap();
+            let opts = crate::cwt::VerifyOptions {
+                expected_iss: Some(&state.issuer),
+                expected_aud: None,
+                now: Utc::now().timestamp(),
+                skew_secs: crate::cwt::DEFAULT_SKEW_SECS,
+            };
+            let access = crate::cwt::verify(&bytes, &state.cwt_keys, &opts).unwrap();
+            let payload = json["id_token"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .nth(1)
+                .unwrap();
+            let id: serde_json::Value = serde_json::from_slice(
+                &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, payload)
+                    .unwrap(),
+            )
+            .unwrap();
+            let id_roles: Vec<String> = serde_json::from_value(id["arkavo_roles"].clone()).unwrap();
+            let access_roles = access.custom.arkavo_roles.unwrap();
+            assert_eq!(access_roles, id_roles, "access and id token agree");
+            access_roles
+        };
+        let refresh = || {
+            let (state, oidc, store) = (state.clone(), oidc.clone(), refresh_store.clone());
+            async move {
+                let now = Utc::now().timestamp();
+                let token = format!("rt-{}", Uuid::new_v4().simple());
+                let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+                    "subject": format!("arkavo:{uid}"),
+                    "arkavo_account_id": uid.to_string(),
+                    "client_id": "test-client",
+                    "scopes": "openid offline_access",
+                    "idp": "webauthn",
+                    "expires_at": now + 3600,
+                    "created_at": now,
+                    "session_created_at": now,
+                    "auth_time": now,
+                }))
+                .unwrap();
+                store.insert(&token, record).await.unwrap();
+                let form = TokenForm {
+                    grant_type: "refresh_token".to_string(),
+                    code: None,
+                    redirect_uri: None,
+                    client_id: Some("test-client".to_string()),
+                    client_secret: Some("test-secret".to_string()),
+                    code_verifier: None,
+                    refresh_token: Some(token),
+                    scope: None,
+                    resource: None,
+                };
+                let patreon = crate::account_tests::patreon_off();
+                let resp =
+                    handle_refresh_token_grant(state, oidc, store, patreon, HeaderMap::new(), form)
+                        .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+        let grant = crate::db::ModeratorRecord {
+            reason: "test".into(),
+            granted_by: "client:moderator-admin".into(),
+            granted_at: Utc::now().timestamp(),
+            removed_by: None,
+            removed_at: None,
+            removal_reason: None,
+        };
+
+        assert_eq!(roles_of(&refresh().await), vec!["user"]);
+        store.grant_moderator(&uid, &grant).await.unwrap();
+        assert_eq!(roles_of(&refresh().await), vec!["user", "moderator"]);
+
+        // A code parked as a moderator's, exchanged after the removal,
+        // mints tokens without the role.
+        let code_store = AuthorizationCodeStore::new(test_redis());
+        let code = format!("code-{}", Uuid::new_v4().simple());
+        let parked = AuthenticatedUser::webauthn(uid, vec![]).with_moderator(true);
+        assert_eq!(parked.roles, vec!["user", "moderator"]);
+        code_store
+            .insert(
+                code.clone(),
+                AuthorizationCodeRecord {
+                    client_id: "test-client".to_string(),
+                    redirect_uri: "https://rp.example/cb".to_string(),
+                    scope: "openid".to_string(),
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    user: parked,
+                    expires_at: Utc::now().timestamp() + 300,
+                },
+            )
             .await
             .unwrap();
-        let (status, body) = refresh(issue("apple", Some(&sub)).await).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("invalid_grant"), "{body}");
-        let (status, body) = refresh(issue("apple", None).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-
-        // Once the account has unlinked Apple, a pre-field Apple record ends
-        // too; a passkey session does not.
         store
-            .mark_apple_unlinked(&uid, Utc::now().timestamp())
+            .remove_moderator(
+                &uid,
+                "client:moderator-admin",
+                Utc::now().timestamp(),
+                "test",
+            )
             .await
             .unwrap();
-        let (status, body) = refresh(issue("apple", None).await).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("invalid_grant"), "{body}");
-        let (status, body) = refresh(issue("webauthn", None).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let form = TokenForm {
+            grant_type: "authorization_code".to_string(),
+            code: Some(code),
+            redirect_uri: Some("https://rp.example/cb".to_string()),
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: None,
+            scope: None,
+            resource: None,
+        };
+        let resp = handle_authorization_code_grant(
+            state.clone(),
+            oidc.clone(),
+            code_store,
+            refresh_store.clone(),
+            crate::account_tests::patreon_off(),
+            HeaderMap::new(),
+            form,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(roles_of(&String::from_utf8_lossy(&bytes)), vec!["user"]);
+        assert_eq!(roles_of(&refresh().await), vec!["user"]);
+    }
 
-        // Linking the same Apple ID again revives a session that names it.
-        store.link_identity(uid, "apple", &sub).await.unwrap();
-        let (status, body) = refresh(issue("apple", Some(&sub)).await).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+    /// A token the ML-DSA-87 canary key cannot sign (#208) is 503
+    /// `temporarily_unavailable` with `Retry-After` at every grant, and
+    /// spends nothing: the same code and refresh token work once it signs.
+    #[tokio::test]
+    async fn a_signer_failure_at_the_token_endpoint_is_503_and_spends_nothing() {
+        use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let uid = store
+            .create_user(
+                &format!("cn-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                "did:key:z6Mkcanarytokenendpoint",
+            )
+            .await
+            .unwrap()
+            .user_id;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "test-client".to_string(),
+            OidcClient {
+                client_id: "test-client".to_string(),
+                client_secret: Some("test-secret".to_string()),
+                redirect_uris: vec!["https://rp.example/cb".to_string()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let (down, _) = with_canary(state.clone(), &[uid], &["test-client"], Canary::Down);
+        let (up, kid) = with_canary(state, &[uid], &["test-client"], Canary::Up);
+        let form = |grant: &str, code: Option<String>, refresh: Option<String>| TokenForm {
+            grant_type: grant.to_string(),
+            code,
+            redirect_uri: Some("https://rp.example/cb".to_string()),
+            client_id: Some("test-client".to_string()),
+            client_secret: Some("test-secret".to_string()),
+            code_verifier: None,
+            refresh_token: refresh,
+            scope: None,
+            resource: None,
+        };
+        let unavailable = |resp: Response, what: &str| {
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            assert_eq!(
+                resp.headers()[http::header::RETRY_AFTER],
+                crate::edge::SIGNER_RETRY_AFTER_SECONDS.to_string(),
+                "{what}"
+            );
+            resp
+        };
+        let granted = |resp: Response, what: &'static str| {
+            let kid = kid.clone();
+            async move {
+                assert_eq!(resp.status(), StatusCode::OK, "{what}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    alg_and_kid(json["access_token"].as_str().unwrap()),
+                    (ML_DSA_87, kid),
+                    "{what}"
+                );
+            }
+        };
+        let error_of = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"].clone()
+        };
+
+        // The code exchange: the code goes back, and redeems once it signs.
+        let code_store = AuthorizationCodeStore::new(test_redis());
+        let refresh_store = RefreshTokenStore::new(test_redis());
+        let code = format!("code-{}", Uuid::new_v4().simple());
+        code_store
+            .insert(
+                code.clone(),
+                AuthorizationCodeRecord {
+                    client_id: "test-client".to_string(),
+                    redirect_uri: "https://rp.example/cb".to_string(),
+                    scope: "openid".to_string(),
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    user: AuthenticatedUser::webauthn(uid, vec![]),
+                    expires_at: Utc::now().timestamp() + 300,
+                },
+            )
+            .await
+            .unwrap();
+        let exchange = |state: AppState| {
+            handle_authorization_code_grant(
+                state,
+                oidc.clone(),
+                code_store.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("authorization_code", Some(code.clone()), None),
+            )
+        };
+        let resp = unavailable(exchange(down.clone()).await, "code exchange");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(exchange(up.clone()).await, "code exchange").await;
+
+        // The refresh: the token is kept.
+        let now = Utc::now().timestamp();
+        let token = format!("rt-{}", Uuid::new_v4().simple());
+        let record: RefreshTokenRecord = serde_json::from_value(serde_json::json!({
+            "subject": format!("arkavo:{uid}"),
+            "arkavo_account_id": uid.to_string(),
+            "client_id": "test-client",
+            "scopes": "openid offline_access",
+            "idp": "webauthn",
+            "expires_at": now + 3600,
+            "created_at": now,
+            "session_created_at": now,
+            "auth_time": now,
+        }))
+        .unwrap();
+        refresh_store.insert(&token, record).await.unwrap();
+        let refresh = |state: AppState| {
+            handle_refresh_token_grant(
+                state,
+                oidc.clone(),
+                refresh_store.clone(),
+                crate::account_tests::patreon_off(),
+                HeaderMap::new(),
+                form("refresh_token", None, Some(token.clone())),
+            )
+        };
+        let resp = unavailable(refresh(down.clone()).await, "refresh");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(refresh(up.clone()).await, "refresh").await;
+
+        // A service token for a canary client.
+        let service = |state: AppState| {
+            handle_client_credentials_grant(
+                state,
+                oidc.clone(),
+                HeaderMap::new(),
+                form("client_credentials", None, None),
+            )
+        };
+        let resp = unavailable(service(down).await, "client_credentials");
+        assert_eq!(error_of(resp).await, "temporarily_unavailable");
+        granted(service(up).await, "client_credentials").await;
     }
 
     #[tokio::test]
@@ -3806,9 +4521,8 @@ pub(crate) mod tests {
             std::env::set_var("AWS_REGION", "us-east-1");
             std::env::set_var("AWS_ACCESS_KEY_ID", "fake_access_key");
             std::env::set_var("AWS_SECRET_ACCESS_KEY", "fake_secret_key");
-            // Force the DynamoDB client to a closed local port so the
-            // Apple-subject entitlement lookup below (which now runs for
-            // real, see arkavo_account_id on the refresh record) fails fast
+            // Force the DynamoDB client to a closed local port so any
+            // entitlement lookup fails fast
             // and deterministically instead of depending on real network
             // reachability to AWS.
             std::env::set_var("AWS_ENDPOINT_URL_DYNAMODB", "http://127.0.0.1:1");
@@ -3863,9 +4577,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             ),
-            signing_key: Arc::new(p256::ecdsa::SigningKey::from(&secret)),
+            signing_key: Some(Arc::new(p256::ecdsa::SigningKey::from(&secret))),
             encoding_key: Arc::new(encoding_key),
             decoding_key: Arc::new(jsonwebtoken::DecodingKey::from_secret(&[])),
+            token_signers: Arc::new(authnz_rs::token_signer::TokenSigners::es256(
+                Arc::new(cwt_signing_key.clone()),
+                cwt_kid.clone(),
+            )),
             cwt_signing_key: Arc::new(cwt_signing_key),
             cwt_keys: Arc::new(crate::keys::KeySet::new(cwt_verifying_key, cwt_kid.clone())),
             cwt_kid: Arc::new(cwt_kid),
@@ -3881,6 +4599,7 @@ pub(crate) mod tests {
             agent_delegate_client_ids: Arc::new(vec!["arkavo-edge".into()]),
             agent_status_client_ids: Arc::new(vec!["platform-status".into()]),
             moderation_client_ids: Arc::new(vec!["moderation".into()]),
+            moderator_admin_client_ids: Arc::new(vec!["moderator-admin".into()]),
             entity_client_ids: Arc::new(Vec::new()),
             publisher: Arc::new(None),
             app_store: Arc::new(None),
@@ -3888,14 +4607,24 @@ pub(crate) mod tests {
             game: Arc::default(),
             activity: Arc::default(),
             owner_kas_mints: Arc::default(),
-            apple_unlinks: Arc::default(),
+            apple_unlinks: Arc::new(crate::edge::AccountLimiter::new(5)),
+            patreon_links: Arc::new(crate::edge::AccountLimiter::new(5)),
+            refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::REFRESH_SESSIONS_PER_HOUR,
+            )),
             owner_kas_relay_client_ids: Arc::new(vec![]),
             activity_owner_client_ids: Arc::new(vec![]),
+            device_key_client_ids: Arc::new(vec![]),
+            moderator_push_client_ids: Arc::new(vec![]),
+            device_key_lookups: Arc::default(),
+            app_attest_key_policy: crate::app_attest_policy::Mode::Log,
+            agent_owner_proof: crate::agent_owner::Mode::Log,
             appraisal: crate::agent_state::AppraisalConfig::default(),
             app_attest_app_id: Arc::new(Vec::new()),
             ephemeral_store: crate::ephemeral::EphemeralStore::new(test_redis()),
             geo_ip: Arc::new(None),
             facts_sealer: Arc::new(None),
+            reserved_names: Arc::new(Default::default()),
         };
 
         let mut oidc = (*test_oidc_config()).clone();
@@ -3918,19 +4647,16 @@ pub(crate) mod tests {
         // needs a real store; its failure mode is covered by
         // `test_refresh_token_grant_entitlement_lookup_failure_is_503`.
         let record = RefreshTokenRecord {
-            subject: "apple:123".into(),
+            subject: "arkavo:legacy-record-without-uuid".into(),
             arkavo_account_id: "legacy-record-without-uuid".into(),
             client_id: "test-client".into(),
             scopes: "openid offline_access agents:delegate".into(),
-            idp: Some("apple".into()),
-            email: Some("a@b".into()),
-            email_verified: Some(true),
-            name: None,
+            idp: Some("webauthn".into()),
             auth_time: Some(1_790_000_000),
-            upstream_subject: None,
             expires_at: Utc::now().timestamp() + 3600,
             created_at: Utc::now().timestamp(),
             session_created_at: Some(Utc::now().timestamp()),
+            session_id: None,
         };
         refresh_store.insert(token, record).await.unwrap();
 
@@ -3967,9 +4693,7 @@ pub(crate) mod tests {
         let rotated = body["refresh_token"].as_str().unwrap().to_string();
         assert!(!rotated.is_empty());
 
-        // Identity claims captured at issuance must survive refresh: the
-        // platform keys policy on the access token's `email`, and a
-        // refreshed id_token should look like the original to the RP.
+        // The refreshed tokens keep the session's identity.
         {
             use coset::CborSerializable;
             let raw =
@@ -3977,13 +4701,10 @@ pub(crate) mod tests {
             let inner = crate::cwt::strip_cwt_tag(&raw).unwrap();
             let sign1 = coset::CoseSign1::from_slice(inner).unwrap();
             let claims = crate::cwt::claims_from_cbor(sign1.payload.as_ref().unwrap()).unwrap();
-            assert_eq!(claims.custom.idp.as_deref(), Some("apple"));
-            assert_eq!(claims.custom.email.as_deref(), Some("a@b"));
-            assert_eq!(claims.custom.email_verified, Some(true));
+            assert_eq!(claims.custom.idp.as_deref(), Some("webauthn"));
+            assert_eq!(claims.custom.email, None);
             // `arkavo_account_id` must be the record's account id, NOT the
-            // subject: OpenTDF resolves the caller from this claim, so a
-            // refresh that swapped in `apple:123` would silently change the
-            // caller's identity mid-session.
+            // subject: OpenTDF resolves the caller from this claim.
             assert_eq!(
                 claims.custom.arkavo_account_id.as_deref(),
                 Some("legacy-record-without-uuid")
@@ -4002,27 +4723,507 @@ pub(crate) mod tests {
                 .decode(payload)
                 .unwrap();
             let claims: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(claims["idp"], "apple");
-            assert_eq!(claims["email"], "a@b");
-            assert_eq!(claims["email_verified"], true);
+            assert_eq!(claims["idp"], "webauthn");
             assert_eq!(claims["arkavo_account_id"], "legacy-record-without-uuid");
-            assert!(claims.get("name").is_none(), "no name ⇒ claim omitted");
+            assert!(claims.get("email").is_none());
+            assert!(claims.get("name").is_none());
         }
 
         // Verification of rotation: original token must be gone, and the
-        // rotated record carries the identity claims forward.
+        // rotated record carries the session forward.
         assert!(refresh_store.take(token).await.unwrap().is_none());
         let next = refresh_store.take(&rotated).await.unwrap().unwrap();
-        assert_eq!(next.idp.as_deref(), Some("apple"));
-        assert_eq!(next.email.as_deref(), Some("a@b"));
-        assert_eq!(next.email_verified, Some(true));
+        assert_eq!(next.idp.as_deref(), Some("webauthn"));
         assert_eq!(next.auth_time, Some(1_790_000_000));
+    }
+
+    /// The refresh grant and `/oauth/revoke` with no database: the records
+    /// name an account that is not a UUID, so nothing is looked up.
+    struct RefreshGrant {
+        state: AppState,
+        oidc: Arc<OidcConfig>,
+        store: RefreshTokenStore,
+    }
+
+    impl RefreshGrant {
+        async fn new() -> Self {
+            Self::over(test_redis()).await
+        }
+
+        async fn over(redis: fred::clients::RedisClient) -> Self {
+            let state = crate::test_helpers::build_test_app_state().await;
+            let mut oidc = OidcConfig::from_env(&state.cwt_keys).unwrap();
+            for (id, secret) in [("rp", Some("rp-secret")), ("other", Some("other-secret"))] {
+                oidc.clients.insert(
+                    id.into(),
+                    OidcClient {
+                        client_id: id.into(),
+                        client_secret: secret.map(Into::into),
+                        redirect_uris: vec![],
+                    },
+                );
+            }
+            Self {
+                state,
+                oidc: Arc::new(oidc),
+                store: RefreshTokenStore::new(redis),
+            }
+        }
+
+        fn record(session_age: i64) -> RefreshTokenRecord {
+            let now = Utc::now().timestamp();
+            RefreshTokenRecord {
+                subject: "arkavo:no-uuid".into(),
+                arkavo_account_id: "no-uuid".into(),
+                client_id: "rp".into(),
+                scopes: "openid offline_access".into(),
+                idp: Some("webauthn".into()),
+                auth_time: Some(now - session_age),
+                expires_at: now + 3600,
+                created_at: now,
+                session_created_at: Some(now - session_age),
+                session_id: Some(Uuid::new_v4()),
+            }
+        }
+
+        async fn issue(&self, session_age: i64) -> String {
+            let record = Self::record(session_age);
+            let id = record.session_id.unwrap();
+            let mut session = RefreshSession::of(&record);
+            let token = session.issue(&id);
+            session.current = self.store.hash_token(&token);
+            self.store.open_session(&id, &session).await.unwrap();
+            self.store.insert(&token, record).await.unwrap();
+            token
+        }
+
+        async fn session(&self, token: &str) -> Option<RefreshSession> {
+            self.store.session(&session_id(token)).await.unwrap()
+        }
+
+        /// As if every rotation so far was longer ago than the grace.
+        async fn let_the_grace_pass(&self, token: &str) {
+            let mut session = self.session(token).await.unwrap();
+            for (_, at) in &mut session.recent {
+                *at -= REFRESH_REUSE_GRACE_SECONDS + 1;
+            }
+            let id = session_id(token);
+            assert!(self.store.rotate_session(&id, &session).await.unwrap());
+        }
+
+        /// The new refresh token, or the status and OAuth error.
+        async fn refresh(&self, token: &str) -> Result<String, (StatusCode, String)> {
+            let form = TokenForm {
+                grant_type: "refresh_token".into(),
+                code: None,
+                redirect_uri: None,
+                client_id: Some("rp".into()),
+                client_secret: Some("rp-secret".into()),
+                code_verifier: None,
+                refresh_token: Some(token.into()),
+                scope: None,
+                resource: None,
+            };
+            let resp = handle_refresh_token_grant(
+                self.state.clone(),
+                self.oidc.clone(),
+                self.store.clone(),
+                test_patreon_state(),
+                HeaderMap::new(),
+                form,
+            )
+            .await;
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            match body["refresh_token"].as_str() {
+                Some(token) => Ok(token.to_string()),
+                None => Err((status, body["error"].as_str().unwrap().to_string())),
+            }
+        }
+
+        async fn revoke(&self, client: &str, secret: Option<&str>, token: &str) -> StatusCode {
+            revoke(
+                Extension(self.oidc.clone()),
+                Extension(self.store.clone()),
+                HeaderMap::new(),
+                Form(RevokeForm {
+                    token: Some(token.into()),
+                    token_type_hint: None,
+                    client_id: Some(client.into()),
+                    client_secret: secret.map(Into::into),
+                }),
+            )
+            .await
+            .status()
+        }
+    }
+
+    fn session_id(token: &str) -> Uuid {
+        refresh_token_parts(token).unwrap().0
+    }
+
+    fn invalid_grant<T>() -> Result<T, (StatusCode, String)> {
+        Err((StatusCode::BAD_REQUEST, "invalid_grant".into()))
+    }
+
+    /// Two processes with one token file, or a retry after a lost reply,
+    /// use a spent token right away: refused, and the session goes on. A use
+    /// after the grace ends the session.
+    #[tokio::test]
+    async fn a_reused_refresh_token_ends_the_session_after_the_grace() {
+        let g = RefreshGrant::new().await;
+        let first = g.issue(0).await;
+        let second = g.refresh(&first).await.unwrap();
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        let third = g.refresh(&second).await.unwrap();
+
+        // The same, once `first` was spent longer ago than the grace.
+        g.let_the_grace_pass(&first).await;
+        // Another client presenting it changes nothing.
+        let _ = refuse_spent_token(&g.store, &first, "other").await;
+        let fourth = g.refresh(&third).await.unwrap();
+
+        // A rotation forgets those past the grace, so the record stays small.
+        assert_eq!(g.session(&first).await.unwrap().recent.len(), 1);
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert!(g.session(&first).await.is_none());
+        assert!(g.store.lock_local().is_empty(), "its token went with it");
+        assert_eq!(g.refresh(&fourth).await, invalid_grant());
+
+        // Another session is untouched.
+        let other = g.issue(0).await;
+        assert!(g.refresh(&other).await.is_ok());
+    }
+
+    /// The refresh session over a real Redis, whose access rule in
+    /// production allows only `GET`, `SET`, `GETDEL` and `DEL` on the
+    /// `authnz:`, `oidc:` and `patreon:` prefixes. Skipped unless
+    /// `AUTHNZ_TEST_REDIS_URL` names one.
+    #[tokio::test]
+    async fn a_refresh_session_over_redis() {
+        let Ok(url) = std::env::var("AUTHNZ_TEST_REDIS_URL") else {
+            eprintln!("skipping: AUTHNZ_TEST_REDIS_URL not set");
+            return;
+        };
+        let config = fred::types::RedisConfig::from_url(&url).unwrap();
+        let redis = fred::clients::RedisClient::new(config, None, None, None);
+        redis.connect();
+        redis.wait_for_connect().await.unwrap();
+        let mut g = RefreshGrant::over(redis.clone()).await;
+        g.store = g.store.redis_configured(true);
+
+        let first = g.issue(0).await;
+        assert!(g.store.lock_local().is_empty(), "stored in Redis");
+        let (a, b) = tokio::join!(g.refresh(&first), g.refresh(&first));
+        let second = match (a, b) {
+            (Ok(token), Err(refused)) | (Err(refused), Ok(token)) => {
+                assert_eq!(Err::<(), _>(refused), invalid_grant());
+                token
+            }
+            both => panic!("one refresh must win: {both:?}"),
+        };
+        let current = g.session(&second).await.unwrap().current;
+        assert_eq!(current, g.store.hash_token(&second), "the winner's token");
+        g.let_the_grace_pass(&first).await;
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert_eq!(g.refresh(&second).await, invalid_grant());
+
+        let revoked = g.issue(0).await;
+        assert_eq!(
+            g.revoke("rp", Some("rp-secret"), &revoked).await,
+            StatusCode::OK
+        );
+        assert_eq!(g.refresh(&revoked).await, invalid_grant());
+
+        // The other keys this code writes.
+        let cache = crate::patreon::PatreonState::new(None, None, redis.clone()).cache;
+        let user = Uuid::new_v4();
+        cache.mark_unlinked(user).await;
+        assert!(cache.is_unlinked(user).await);
+        cache.invalidate(user).await;
+        assert!(!cache.is_unlinked(user).await);
+
+        // Put back only where it is gone.
+        let kept = g.issue(0).await;
+        let hash = g.store.hash_token(&kept);
+        let mut record = g.store.take(&kept).await.unwrap().unwrap();
+        g.store.put_back(&hash, &record).await.unwrap();
+        record.scopes = "changed".into();
+        g.store.put_back(&hash, &record).await.unwrap();
+        let stored = g.store.peek(&kept).await.unwrap().unwrap();
+        assert_eq!(stored.scopes, "openid offline_access");
+        assert!(g.refresh(&kept).await.is_ok());
+
+        // An outage is 503, and so is a token held here whose session was
+        // ended in Redis.
+        let kept = g.issue(0).await;
+        let held = g.issue(0).await;
+        let record = g.store.take(&held).await.unwrap().unwrap();
+        g.store.insert_local(g.store.hash_token(&held), record);
+
+        // Without `REDIS_URL`, a session opened while Redis was offline goes
+        // on where it is.
+        let offline = RefreshGrant::new().await;
+        let dev = RefreshGrant::over(redis.clone()).await;
+        let mut token = offline.issue(0).await;
+        let session = offline.session(&token).await.unwrap();
+        let id = session_id(&token).to_string();
+        dev.store
+            .sessions
+            .hold_locally(EPH_NS_REFRESH_SESSION, &id, &session);
+        let record = offline.store.peek(&token).await.unwrap().unwrap();
+        dev.store.insert_local(dev.store.hash_token(&token), record);
+        for _ in 0..2 {
+            token = dev.refresh(&token).await.unwrap();
+        }
+        dev.store.end_session(&session_id(&token)).await.unwrap();
+        assert_eq!(dev.refresh(&token).await, invalid_grant());
+
+        redis.quit().await.unwrap();
+        assert_eq!(
+            g.refresh(&held).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            g.refresh(&kept).await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A session from before 0.60.0 that no passkey sign-in opened ends at
+    /// its next refresh.
+    #[tokio::test]
+    async fn a_session_without_a_passkey_sign_in_is_not_renewed() {
+        let g = RefreshGrant::new().await;
+        let mut record = RefreshGrant::record(0);
+        record.auth_time = None;
+        record.session_id = None;
+        g.store.insert("old", record).await.unwrap();
+        assert_eq!(g.refresh("old").await, invalid_grant());
+        assert!(g.store.peek("old").await.unwrap().is_none());
+    }
+
+    /// However often its token rotates, a session is one token and one
+    /// record; ended, it is nothing. A rotation never brings one back.
+    #[tokio::test]
+    async fn a_session_keeps_no_more_than_its_current_token() {
+        let g = RefreshGrant::new().await;
+        let mut token = g.issue(0).await;
+        for _ in 0..5 {
+            token = g.refresh(&token).await.unwrap();
+        }
+        assert_eq!(g.store.lock_local().len(), 1);
+        let id = session_id(&token);
+        let session = g.session(&token).await.unwrap();
+        assert_eq!(session.current, g.store.hash_token(&token));
+
+        g.store.end_session(&id).await.unwrap();
+        assert!(g.store.lock_local().is_empty());
+        assert!(!g.store.rotate_session(&id, &session).await.unwrap());
+        assert!(g.session(&token).await.is_none());
+    }
+
+    /// Uses of spent tokens within the grace leave the session as it is.
+    #[tokio::test]
+    async fn a_use_within_the_grace_does_not_touch_the_session() {
+        let g = RefreshGrant::new().await;
+        let first = g.issue(0).await;
+        let mut token = first.clone();
+        let mut spent = Vec::new();
+        for _ in 0..3 {
+            spent.push(token.clone());
+            token = g.refresh(&token).await.unwrap();
+        }
+        let session = g.session(&token).await.unwrap();
+        assert_eq!(session.current, g.store.hash_token(&token));
+        for old in &spent {
+            assert_eq!(g.refresh(old).await, invalid_grant());
+        }
+        assert_eq!(
+            serde_json::to_value(g.session(&token).await.unwrap()).unwrap(),
+            serde_json::to_value(session).unwrap()
+        );
+        g.refresh(&token).await.expect("the session goes on");
+    }
+
+    /// A stored token is good only while its session says so: one put back
+    /// after another request rotated it is not, and the token of a rotation
+    /// whose last write failed is.
+    #[tokio::test]
+    async fn a_stored_token_is_good_only_while_its_session_accepts_it() {
+        let g = RefreshGrant::new().await;
+        let first = g.issue(0).await;
+        let record = g.store.peek(&first).await.unwrap().unwrap();
+        let second = g.refresh(&first).await.unwrap();
+        g.store.insert(&first, record.clone()).await.unwrap();
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert!(g.store.peek(&first).await.unwrap().is_none());
+        let third = g.refresh(&second).await.expect("the session goes on");
+
+        let mut unfinished = g.session(&third).await.unwrap();
+        unfinished.current = g.store.hash_token(&second);
+        let id = session_id(&third);
+        assert!(g.store.rotate_session(&id, &unfinished).await.unwrap());
+        let fourth = g.refresh(&third).await.expect("the new token is good");
+
+        // Named current by a duplicate request, long ago: the token given
+        // after it is good until its own rotation is finished.
+        let mut overtaken = g.session(&fourth).await.unwrap();
+        let (spent, good) = (g.store.hash_token(&third), g.store.hash_token(&fourth));
+        overtaken.current = spent.clone();
+        overtaken.recent = vec![(spent, 0)];
+        overtaken.note_spent(good.clone());
+        assert!(overtaken.accepts(&good));
+
+        // Long after the rotation it is reuse, and ends the session.
+        g.let_the_grace_pass(&fourth).await;
+        g.store.insert(&first, record).await.unwrap();
+        assert_eq!(g.refresh(&first).await, invalid_grant());
+        assert_eq!(g.refresh(&fourth).await, invalid_grant());
+    }
+
+    /// Only a token its session issued says anything about it: one that
+    /// merely names the session ends nothing.
+    #[tokio::test]
+    async fn a_token_nobody_issued_ends_no_session() {
+        let g = RefreshGrant::new().await;
+        let token = g.issue(0).await;
+        let (id, mut bytes) = refresh_token_parts(&token).unwrap();
+        bytes[20] ^= 1;
+        let altered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let elsewhere = RefreshSession::of(&RefreshGrant::record(0)).issue(&id);
+        for forged in [&altered, &elsewhere] {
+            assert_eq!(g.refresh(forged).await, invalid_grant());
+            let revoked = g.revoke("rp", Some("rp-secret"), forged).await;
+            assert_eq!(revoked, StatusCode::OK);
+        }
+        g.refresh(&token).await.expect("the session goes on");
+    }
+
+    /// Of concurrent uses of one token, one gets a new token, and the loser
+    /// leaves no second one behind.
+    #[tokio::test]
+    async fn concurrent_refreshes_yield_one_token() {
+        let g = RefreshGrant::new().await;
+        let token = g.issue(0).await;
+        let (a, b, c) = tokio::join!(g.refresh(&token), g.refresh(&token), g.refresh(&token));
+        assert_eq!([&a, &b, &c].iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(g.store.lock_local().len(), 1);
+    }
+
+    /// Rotation never outlives the session: a new token ends with it, and
+    /// past its end none is issued.
+    #[tokio::test]
+    async fn a_refresh_session_ends_whatever_its_rotations() {
+        let g = RefreshGrant::new().await;
+        let near_end = g.issue(REFRESH_SESSION_MAX_SECONDS - 600).await;
+        let next = g.refresh(&near_end).await.unwrap();
+        let next = g.store.peek(&next).await.unwrap().unwrap();
+        assert!(next.expires_at <= Utc::now().timestamp() + 600);
+
+        let over = g.issue(REFRESH_SESSION_MAX_SECONDS + 1).await;
+        assert_eq!(g.refresh(&over).await, invalid_grant());
+        assert!(g.store.peek(&over).await.unwrap().is_none());
+
+        // A record from before session ids keeps one from its first
+        // rotation on.
+        let old = "a-token-from-before-0.60.0";
+        let mut record = RefreshGrant::record(0);
+        record.session_id = None;
+        g.store.insert(old, record).await.unwrap();
+        let next = g.refresh(old).await.unwrap();
+        let record = g.store.peek(&next).await.unwrap().unwrap();
+        assert_eq!(record.session_id, Some(session_id(&next)));
+        assert!(g.session(&next).await.is_some());
+    }
+
+    /// With a Redis that is configured and offline, a token this process
+    /// does not hold may be there: 503, never `invalid_grant`, on which the
+    /// client would throw a good token away.
+    #[tokio::test]
+    async fn an_offline_redis_is_not_an_invalid_token() {
+        let mut g = RefreshGrant::new().await;
+        g.store = g.store.redis_configured(true);
+        assert_eq!(
+            g.refresh("rt-unknown").await,
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable".into()
+            ))
+        );
+        // Nothing is kept here instead: another process would not find it.
+        let record = RefreshGrant::record(0);
+        let (id, session) = (Uuid::new_v4(), RefreshSession::of(&record));
+        assert!(g.store.open_session(&id, &session).await.is_err());
+        assert!(g.store.insert("new", record).await.is_err());
+        assert!(g.store.lock_local().is_empty());
+
+        let code = || AuthorizationCodeRecord {
+            client_id: "rp".into(),
+            redirect_uri: "https://rp/cb".into(),
+            scope: "openid".into(),
+            nonce: None,
+            code_challenge: None,
+            code_challenge_method: None,
+            user: AuthenticatedUser::webauthn(Uuid::new_v4(), vec![]),
+            expires_at: Utc::now().timestamp() + 60,
+        };
+        let codes = AuthorizationCodeStore::new(test_redis());
+        assert!(codes.take("unknown").await.unwrap().is_none());
+        codes.insert("held".into(), code()).await.unwrap();
+        assert!(codes.take("held").await.unwrap().is_some());
+        let codes = codes.redis_configured(true);
+        assert!(codes.take("unknown").await.is_err());
+        assert!(codes.insert("new".into(), code()).await.is_err());
+    }
+
+    /// RFC 7009: revoking any token of a session, spent or current, ends it;
+    /// only its own authenticated client can, and an unknown token is 200.
+    #[tokio::test]
+    async fn revocation_ends_the_session() {
+        let g = RefreshGrant::new().await;
+        let current = g.issue(0).await;
+        assert_eq!(
+            g.revoke("rp", None, &current).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            g.revoke("rp", Some("wrong"), &current).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            g.revoke("other", Some("other-secret"), &current).await,
+            StatusCode::OK
+        );
+        let current = g.refresh(&current).await.expect("still good");
+
+        assert_eq!(
+            g.revoke("rp", Some("rp-secret"), &current).await,
+            StatusCode::OK
+        );
+        assert_eq!(g.refresh(&current).await, invalid_grant());
+
+        let spent = g.issue(0).await;
+        let next = g.refresh(&spent).await.unwrap();
+        assert_eq!(
+            g.revoke("rp", Some("rp-secret"), &spent).await,
+            StatusCode::OK
+        );
+        assert_eq!(g.refresh(&next).await, invalid_grant());
+
+        assert_eq!(
+            g.revoke("rp", Some("rp-secret"), "rt-unknown").await,
+            StatusCode::OK
+        );
     }
 
     #[test]
     fn test_refresh_record_without_identity_fields_still_deserializes() {
-        // Records written before idp/email/name existed must keep working
-        // for their remaining lifetime (30 days) after deploy.
+        // Records written before idp existed must still decode; the refresh
+        // grant then reads the session's sign-in from the subject.
         let legacy = serde_json::json!({
             "subject": "google:42",
             "arkavo_account_id": "x",
@@ -4033,11 +5234,93 @@ pub(crate) mod tests {
         });
         let rec: RefreshTokenRecord = serde_json::from_value(legacy).unwrap();
         assert!(rec.idp.is_none());
-        assert!(rec.email.is_none());
         assert!(rec.auth_time.is_none());
         assert_eq!(idp_from_subject(&rec.subject), "google");
         assert_eq!(idp_from_subject("apple:1"), "apple");
         assert_eq!(idp_from_subject("arkavo:1"), "webauthn");
+        // Anything else is not a passkey session.
+        assert_eq!(idp_from_subject("client:1"), "unknown");
+        assert_eq!(idp_from_subject("1"), "unknown");
+    }
+
+    /// Passkey sign-in only (0.48.0): a code an Apple or Google sign-in
+    /// parked under 0.47 (its user record still holding the email) is
+    /// refused at the exchange, before any account lookup, and stays
+    /// consumed.
+    #[tokio::test]
+    async fn a_parked_federated_code_is_refused_at_the_exchange() {
+        unsafe {
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
+        }
+        let app_state = crate::test_helpers::build_test_app_state().await;
+        let mut oidc = (*test_oidc_config()).clone();
+        oidc.clients.insert(
+            "rp".to_string(),
+            OidcClient {
+                client_id: "rp".to_string(),
+                client_secret: Some("rp-secret".to_string()),
+                redirect_uris: vec!["https://rp/cb".into()],
+            },
+        );
+        let oidc = Arc::new(oidc);
+        let codes = AuthorizationCodeStore::new(test_redis());
+        for idp in ["apple", "google"] {
+            let uid = Uuid::new_v4();
+            let record: AuthorizationCodeRecord = serde_json::from_value(serde_json::json!({
+                "client_id": "rp",
+                "redirect_uri": "https://rp/cb",
+                "scope": "openid offline_access",
+                "nonce": null,
+                "code_challenge": null,
+                "code_challenge_method": null,
+                "user": {
+                    "subject": format!("arkavo:{uid}"),
+                    "arkavo_account_id": uid.to_string(),
+                    "email": "someone@example.com",
+                    "email_verified": true,
+                    "name": "Someone",
+                    "idp": idp,
+                    "roles": ["user"],
+                    "entitlements": [],
+                    "upstream_subject": "001234.abc",
+                },
+                "expires_at": Utc::now().timestamp() + 600,
+            }))
+            .expect("a 0.47 code record still decodes");
+            let code = format!("code-{idp}");
+            codes.insert(code.clone(), record).await.unwrap();
+            let form = TokenForm {
+                grant_type: "authorization_code".into(),
+                code: Some(code.clone()),
+                redirect_uri: Some("https://rp/cb".into()),
+                client_id: Some("rp".into()),
+                client_secret: Some("rp-secret".into()),
+                code_verifier: None,
+                refresh_token: None,
+                scope: None,
+                resource: None,
+            };
+            let resp = handle_authorization_code_grant(
+                app_state.clone(),
+                oidc.clone(),
+                codes.clone(),
+                RefreshTokenStore::new(test_redis()),
+                test_patreon_state(),
+                HeaderMap::new(),
+                form,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{idp}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], "invalid_grant", "{idp}");
+            assert_eq!(body["error_description"], PASSKEY_ONLY, "{idp}");
+            assert!(codes.take(&code).await.unwrap().is_none(), "{idp}: consumed");
+        }
     }
 
     #[test]
@@ -4098,40 +5381,56 @@ pub(crate) mod tests {
         );
     }
 
-    fn closurekb_oidc_config() -> Arc<OidcConfig> {
+    fn public_client_oidc_config() -> Arc<OidcConfig> {
         let mut cfg = (*test_oidc_config()).clone();
         cfg.clients.insert(
-            "closurekb-android".into(),
+            "public-app".into(),
             OidcClient {
-                client_id: "closurekb-android".into(),
+                client_id: "public-app".into(),
                 client_secret: None,
-                redirect_uris: vec!["com.closurekb:/oauth2redirect".into()],
+                redirect_uris: vec!["com.example.app:/oauth2redirect".into()],
             },
         );
         Arc::new(cfg)
     }
 
-    fn closurekb_authorize_query() -> AuthorizeQuery {
+    fn public_client_query() -> AuthorizeQuery {
         AuthorizeQuery {
             response_type: "code".into(),
-            client_id: "closurekb-android".into(),
-            redirect_uri: "com.closurekb:/oauth2redirect".into(),
-            scope: Some("openid email profile offline_access".into()),
+            client_id: "public-app".into(),
+            redirect_uri: "com.example.app:/oauth2redirect".into(),
+            scope: Some("openid offline_access".into()),
             state: Some("rp-state".into()),
             nonce: Some("rp-nonce".into()),
             code_challenge: Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into()),
             code_challenge_method: Some("S256".into()),
-            idp: Some("google".into()),
+            idp: None,
             id_token: None,
             resource: Some("https://platform.arkavo.net".into()),
             max_age: None,
         }
     }
 
-    /// The exact request the ClosureKB Android app sends (see
-    /// docs/google-signin.md): idp=google + resource must land on Google.
+    async fn authorize_public(
+        app_state: &AppState,
+        headers: HeaderMap,
+        query: AuthorizeQuery,
+    ) -> Response {
+        authorize(
+            Extension(app_state.clone()),
+            Extension(public_client_oidc_config()),
+            Extension(AuthorizationCodeStore::new(test_redis())),
+            headers,
+            Query(query),
+        )
+        .await
+    }
+
+    /// Passkey sign-in only (0.48.0): every other way in is refused on the
+    /// client's redirect URI, before any account lookup, even alongside a
+    /// passkey CWT, so none falls through to the passkey path.
     #[tokio::test]
-    async fn test_authorize_idp_google_redirects_to_google() {
+    async fn authorize_refuses_every_sign_in_but_a_passkey() {
         unsafe {
             std::env::set_var("AWS_REGION", "us-east-1");
             std::env::set_var("AWS_ACCESS_KEY_ID", "test");
@@ -4139,93 +5438,103 @@ pub(crate) mod tests {
         }
         let mut app_state = crate::test_helpers::build_test_app_state().await;
         app_state.platform_audience = Arc::new(Some("https://platform.arkavo.net".into()));
-        let google = Arc::new(crate::google_signin::GoogleSignin::new(
-            Some(crate::google_signin::GoogleConfig {
-                client_id: "gid".into(),
-                client_secret: "gsecret".into(),
-                redirect_uri: "https://identity.arkavo.net/oauth/google/callback".into(),
-                authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-                token_url: "https://oauth2.googleapis.com/token".into(),
-                jwks_url: "https://www.googleapis.com/oauth2/v3/certs".into(),
-            }),
-            test_redis(),
-            std::time::Duration::from_secs(1),
-        ));
+        let passkey = crate::test_helpers::auth_cwt_aged(&app_state, Uuid::new_v4(), 10);
 
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        let with = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let idp = |v: &str| AuthorizeQuery {
+            idp: Some(v.into()),
+            ..public_client_query()
+        };
+        let cases: Vec<(&str, HeaderMap, AuthorizeQuery)> = vec![
+            ("idp=google", HeaderMap::new(), idp("google")),
+            (
+                "idp=google with a passkey",
+                with(&[("X-Auth-Token", &passkey)]),
+                idp("google"),
+            ),
+            (
+                "idp=apple with an id_token header",
+                with(&[("X-Apple-Id-Token", "eyJ.e30.sig")]),
+                idp("apple"),
+            ),
+            (
+                "an id_token header with a passkey",
+                with(&[("X-Apple-Id-Token", "eyJ.e30.sig"), ("X-Auth-Token", &passkey)]),
+                public_client_query(),
+            ),
+            (
+                "an id_token parameter with a passkey",
+                with(&[("X-Auth-Token", &passkey)]),
+                AuthorizeQuery {
+                    id_token: Some("eyJ.e30.sig".into()),
+                    ..public_client_query()
+                },
+            ),
+            ("an unknown idp", HeaderMap::new(), idp("github")),
+        ];
+        for (name, headers, query) in cases {
+            let resp = authorize_public(&app_state, headers, query).await;
+            assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT, "{name}");
+            let loc = resp.headers()["location"].to_str().unwrap().to_string();
+            assert!(loc.starts_with("com.example.app:/oauth2redirect?"), "{name}: {loc}");
+            assert!(loc.contains("error=invalid_request"), "{name}: {loc}");
+            assert!(loc.contains("only+passkey+sign-in"), "{name}: {loc}");
+            assert!(loc.contains("state=rp-state"), "{name}: {loc}");
+            assert!(!loc.contains("code="), "{name}: {loc}");
+        }
+
+        // `idp=webauthn`, or none, is the passkey path: with no credential
+        // it asks for a sign-in.
+        for query in [idp("webauthn"), public_client_query()] {
+            let resp = authorize_public(&app_state, HeaderMap::new(), query).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Unknown resource: the error rides the client's redirect URI.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(closurekb_authorize_query()),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
-        let loc = url::Url::parse(resp.headers()["location"].to_str().unwrap()).unwrap();
-        assert_eq!(loc.host_str(), Some("accounts.google.com"));
-        let q: HashMap<_, _> = loc.query_pairs().into_owned().collect();
-        assert_eq!(q["client_id"], "gid");
-        assert_eq!(
-            q["redirect_uri"],
-            "https://identity.arkavo.net/oauth/google/callback"
-        );
-
-        assert_eq!(q["prompt"], "select_account");
-
-        // Unknown resource is refused before anything is parked, and since
-        // the client is already validated the error rides its redirect URI.
-        let mut bad = closurekb_authorize_query();
-        bad.resource = Some("https://not-ours.example".into());
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
-            HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                resource: Some("https://not-ours.example".into()),
+                ..public_client_query()
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
         let loc = resp.headers()["location"].to_str().unwrap().to_string();
-        assert!(loc.starts_with("com.closurekb:/oauth2redirect?"), "{loc}");
         assert!(loc.contains("error=invalid_target"), "{loc}");
         assert!(loc.contains("state=rp-state"), "{loc}");
 
-        // A public client without PKCE is stopped here, not after the Google
-        // round trip.
-        let mut bad = closurekb_authorize_query();
-        bad.code_challenge = None;
-        bad.code_challenge_method = None;
-        let resp = authorize(
-            Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google.clone()),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        // A public client without PKCE is stopped before sign-in.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                code_challenge: None,
+                code_challenge_method: None,
+                ..public_client_query()
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
         let loc = resp.headers()["location"].to_str().unwrap().to_string();
-        assert!(loc.starts_with("com.closurekb:/oauth2redirect?"), "{loc}");
         assert!(loc.contains("error=invalid_request"), "{loc}");
         assert!(loc.contains("PKCE"), "{loc}");
 
-        // Unregistered redirect_uri never reaches Google either.
-        let mut bad = closurekb_authorize_query();
-        bad.redirect_uri = "com.closurekb:/other".into();
-        let resp = authorize(
-            Extension(app_state),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(google),
-            Extension(AuthorizationCodeStore::new(test_redis())),
+        // An unregistered redirect_uri gets no redirect at all.
+        let resp = authorize_public(
+            &app_state,
             HeaderMap::new(),
-            Query(bad),
+            AuthorizeQuery {
+                redirect_uri: "com.example.app:/other".into(),
+                ..idp("google")
+            },
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -4263,19 +5572,16 @@ pub(crate) mod tests {
             .insert(
                 token,
                 RefreshTokenRecord {
-                    subject: "apple:123".into(),
+                    subject: "arkavo:db-down".into(),
                     arkavo_account_id: Uuid::new_v4().to_string(),
                     client_id: "test-client".into(),
                     scopes: "openid offline_access".into(),
                     idp: None,
-                    email: None,
-                    email_verified: None,
-                    name: None,
-                    auth_time: None,
-                    upstream_subject: None,
+                    auth_time: Some(Utc::now().timestamp()),
                     expires_at: Utc::now().timestamp() + 3600,
                     created_at: Utc::now().timestamp(),
                     session_created_at: Some(Utc::now().timestamp()),
+                    session_id: None,
                 },
             )
             .await
@@ -4336,6 +5642,7 @@ pub(crate) mod tests {
             Some(extras),
             None,
         )
+        .await
         .expect("mint");
 
         // CWT bytes start as base64url-encoded CBOR-tag-61(COSE_Sign1).
@@ -4362,6 +5669,7 @@ pub(crate) mod tests {
 
         let token =
             crate::oidc::mint_access_token(&app_state, "arkavo:test", "opentdf", None, None)
+                .await
                 .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -4383,6 +5691,7 @@ pub(crate) mod tests {
             None,
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -4415,6 +5724,7 @@ pub(crate) mod tests {
             Some(crate::oidc::AccessTokenExtras::default().with_idp("apple")),
             None,
         )
+        .await
         .expect("mint");
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let inner = crate::cwt::strip_cwt_tag(&raw).expect("CWT tag");
@@ -4450,7 +5760,7 @@ pub(crate) mod tests {
 
         let oidc = OidcConfig {
             issuer: "https://identity.arkavo.net".into(),
-            signing_kid: "test".into(),
+            id_token_alg: "ES256",
             clients: std::collections::HashMap::new(),
             jwks: vec![test_jwk()],
         };
@@ -4480,11 +5790,12 @@ pub(crate) mod tests {
         let app_state = crate::test_helpers::build_test_app_state().await;
         let user_id = uuid::Uuid::new_v4();
         let token = crate::authn::mint_auth_token(&app_state, &user_id, false, None, None)
+            .await
             .expect("mint cwt");
 
         let oidc = OidcConfig {
             issuer: "https://identity.arkavo.net".into(),
-            signing_kid: "test".into(),
+            id_token_alg: "ES256",
             clients: std::collections::HashMap::new(),
             jwks: vec![test_jwk()],
         };
@@ -4555,6 +5866,7 @@ pub(crate) mod tests {
             }),
             None,
         )
+        .await
         .unwrap();
         let raw = crate::cwt::decode_from_header(&token).unwrap();
         let sign1 = coset::CoseSign1::from_slice(crate::cwt::strip_cwt_tag(&raw).unwrap()).unwrap();
@@ -4567,7 +5879,7 @@ pub(crate) mod tests {
     }
 
     fn edge_oidc_config() -> Arc<OidcConfig> {
-        let mut cfg = (*closurekb_oidc_config()).clone();
+        let mut cfg = (*public_client_oidc_config()).clone();
         cfg.clients.insert(
             "arkavo-edge".into(),
             OidcClient {
@@ -4605,12 +5917,6 @@ pub(crate) mod tests {
         authorize(
             Extension(app_state.clone()),
             Extension(edge_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(Arc::new(crate::google_signin::GoogleSignin::new(
-                None,
-                test_redis(),
-                std::time::Duration::from_secs(1),
-            ))),
             Extension(codes.clone()),
             headers,
             Query(query),
@@ -4632,6 +5938,53 @@ pub(crate) mod tests {
             .map(|(_, v)| v.into_owned())
     }
 
+    /// Sign-ins that open a refresh session are limited per account; others
+    /// are not, and neither is another account.
+    #[tokio::test]
+    async fn authorize_limits_the_refresh_sessions_of_an_account() {
+        let Some(store) = crate::db::tests::local_store() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let app_state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let codes = AuthorizationCodeStore::new(test_redis());
+        let sign_in = async |headers: &HeaderMap, scope: &str| {
+            let mut query = edge_delegate_query();
+            query.scope = Some(scope.into());
+            call_authorize(&app_state, headers.clone(), query, &codes).await
+        };
+        let mut accounts = Vec::new();
+        for _ in 0..2 {
+            let name = format!("rs-{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let user = store.create_user(&name, "did:key:z6Mkrs").await.unwrap();
+            let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+                .await
+                .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("X-Auth-Token", auth.parse().unwrap());
+            accounts.push(headers);
+        }
+        let redirects = |resp: &Response| resp.headers().contains_key("location");
+
+        for _ in 0..crate::constants::REFRESH_SESSIONS_PER_HOUR {
+            assert!(redirects(
+                &sign_in(&accounts[0], "openid offline_access").await
+            ));
+        }
+        let refused = sign_in(&accounts[0], "openid offline_access").await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let after: u64 = refused.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((3590..=3600).contains(&after), "{after}");
+        assert!(redirects(&sign_in(&accounts[0], "openid").await));
+        assert!(redirects(
+            &sign_in(&accounts[1], "openid offline_access").await
+        ));
+    }
+
     #[tokio::test]
     async fn authorize_refuses_agents_delegate_for_an_unlisted_client() {
         unsafe {
@@ -4648,10 +6001,9 @@ pub(crate) mod tests {
         let codes = AuthorizationCodeStore::new(test_redis());
 
         // An RP that is not on AGENT_DELEGATE_CLIENT_IDS cannot obtain the
-        // scope, even over a genuine passkey sign-in: idp is unset (so the
-        // federated-idp check can't be what refuses it) and the credential
-        // is a real 1-hour auth CWT (so resolve_user succeeds and auth_time
-        // is set). Only the allowlist check can produce this refusal.
+        // scope, even over a genuine passkey sign-in: the credential is a
+        // real 1-hour auth CWT (so resolve_user succeeds and auth_time is
+        // set). Only the allowlist check can produce this refusal.
         let user = store
             .create_user(
                 &format!("ul-{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -4659,9 +6011,10 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
-        let mut unlisted = closurekb_authorize_query();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
+        let mut unlisted = public_client_query();
         unlisted.scope = Some("openid agents:delegate".into());
         unlisted.idp = None;
         // build_test_app_state_with_store has no platform audience, so drop
@@ -4672,13 +6025,7 @@ pub(crate) mod tests {
         headers.insert("X-Auth-Token", auth.parse().unwrap());
         let resp = authorize(
             Extension(app_state.clone()),
-            Extension(closurekb_oidc_config()),
-            Extension(Arc::new(apple_signin::AppleJwksCache::new())),
-            Extension(Arc::new(crate::google_signin::GoogleSignin::new(
-                None,
-                test_redis(),
-                std::time::Duration::from_secs(1),
-            ))),
+            Extension(public_client_oidc_config()),
             Extension(codes.clone()),
             headers,
             Query(unlisted),
@@ -4692,8 +6039,8 @@ pub(crate) mod tests {
     }
 
     /// Unlike the unlisted-client case above, this needs no DynamoDB Local
-    /// backend: the `idp=google` branch returns before `resolve_user` is
-    /// ever called, so it must run (not skip) in a plain `cargo test`.
+    /// backend: a federated `idp` is refused before `resolve_user` is ever
+    /// called, so it must run (not skip) in a plain `cargo test`.
     #[tokio::test]
     async fn authorize_refuses_agents_delegate_through_a_federated_provider() {
         unsafe {
@@ -4709,10 +6056,10 @@ pub(crate) mod tests {
         let mut google = edge_delegate_query();
         google.idp = Some("google".into());
         let resp = call_authorize(&app_state, HeaderMap::new(), google, &codes).await;
-        assert_eq!(redirect_error(&resp).as_deref(), Some("invalid_scope"));
+        assert_eq!(redirect_error(&resp).as_deref(), Some("invalid_request"));
         assert_eq!(
             redirect_error_description(&resp).as_deref(),
-            Some("agents:delegate requires a passkey sign-in")
+            Some(PASSKEY_ONLY)
         );
     }
 
@@ -4736,15 +6083,24 @@ pub(crate) mod tests {
         let cnf = crate::cwt::cnf_from_ed25519(&[7u8; 32], b"kid");
         let registration =
             crate::authn::mint_registration_token(&app_state, &user.user_id, None, None, cnf)
+                .await
                 .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", registration.parse().unwrap());
         let resp = call_authorize(&app_state, headers, edge_delegate_query(), &codes).await;
         assert_eq!(redirect_error(&resp).as_deref(), Some("invalid_scope"));
+        // Nor does it sign anybody in, whatever the scope.
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Auth-Token", registration.parse().unwrap());
+        let mut plain = edge_delegate_query();
+        plain.scope = Some("openid offline_access".into());
+        let resp = call_authorize(&app_state, headers, plain, &codes).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // The 1-hour auth CWT from POST /authenticate is.
-        let auth =
-            crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None).unwrap();
+        let auth = crate::authn::mint_auth_token(&app_state, &user.user_id, false, None, None)
+            .await
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("X-Auth-Token", auth.parse().unwrap());
         let resp = call_authorize(&app_state, headers, edge_delegate_query(), &codes).await;
@@ -4932,7 +6288,9 @@ pub(crate) mod tests {
                     nonce: None,
                     code_challenge: None,
                     code_challenge_method: None,
-                    user: f.webauthn_user(),
+                    user: f
+                        .webauthn_user()
+                        .with_auth_time(Some(Utc::now().timestamp())),
                     expires_at: Utc::now().timestamp() + 600,
                 },
             )

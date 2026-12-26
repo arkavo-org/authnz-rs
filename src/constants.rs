@@ -16,13 +16,17 @@ pub const AUTH_TOKEN_HOURS: i64 = 1;
 /// (#108 rollout order); DeviceCheck keeps [`AUTH_TOKEN_HOURS`].
 pub const PASSKEY_SESSION_TOKEN_SECONDS: i64 = 3600;
 
-/// A session ends when no renewal arrives for this long (#108; NIST SP
-/// 800-63B-4 AAL2 inactivity timeout).
-pub const SESSION_IDLE_SECONDS: i64 = 3600;
-
 /// A session ends this long after the passkey assertion that opened it, however
 /// often it is renewed (#108; AAL2 overall reauthentication timeout).
 pub const SESSION_MAX_SECONDS: i64 = 86_400;
+
+/// A session ends when no renewal arrives for this long. Equal to
+/// [`SESSION_MAX_SECONDS`]: **no idle limit** (owner decision 2026-12-06,
+/// #183: a passkey sign-in once a day, a fresh one only for elevated actions).
+/// A renewal is never earlier than the assertion, so the idle check cannot
+/// end a session before its deadline. This leaves the NIST SP 800-63B-4 AAL2
+/// inactivity timeout (1 h before 0.52.0) on purpose; the 24 h limit stays.
+pub const SESSION_IDLE_SECONDS: i64 = SESSION_MAX_SECONDS;
 
 /// How old the passkey assertion behind `POST /session`'s token may be.
 pub const SESSION_OPEN_MAX_AUTH_AGE_SECONDS: i64 = 300;
@@ -34,8 +38,8 @@ pub const SESSION_RENEWAL_GRACE_SECONDS: i64 = 300;
 
 /// The idle limit enforced: [`SESSION_IDLE_SECONDS`], but never before the
 /// last token has expired and the skew and grace have passed. A renewal is
-/// the server's only sign of activity, so while the token lasts 1 h the
-/// session outlives it (3960 s); at 15 min this is [`SESSION_IDLE_SECONDS`].
+/// the server's only sign of activity, so a session must outlive its last
+/// token. With no idle limit this is [`SESSION_MAX_SECONDS`].
 pub const SESSION_IDLE_LIMIT_SECONDS: i64 = {
     let after_token = PASSKEY_SESSION_TOKEN_SECONDS
         + crate::cwt::DEFAULT_SKEW_SECS
@@ -53,7 +57,7 @@ const _: () = assert!(
     PASSKEY_SESSION_TOKEN_SECONDS + crate::cwt::DEFAULT_SKEW_SECS + SESSION_RENEWAL_GRACE_SECONDS
         <= SESSION_IDLE_LIMIT_SECONDS
 );
-const _: () = assert!(SESSION_IDLE_LIMIT_SECONDS < SESSION_MAX_SECONDS);
+const _: () = assert!(SESSION_IDLE_LIMIT_SECONDS <= SESSION_MAX_SECONDS);
 
 /// `aud` of Arkavo-issued passkey auth and registration CWTs. Reserved: it
 /// may not be an OIDC client_id or the platform audience, because an access
@@ -92,7 +96,7 @@ pub const AUTHORIZATION_CODE_LIFETIME_SECONDS: i64 = 600;
 pub const APPLE_JWKS_CACHE_TTL_SECONDS: i64 = 3600;
 
 /// Total HTTP timeout (seconds) for fetching Apple's JWKS. Bounds the
-/// unauthenticated `/oauth/apple/*` and `idp=apple` paths so a stalled or
+/// unauthenticated `/oauth/apple/*` paths so a stalled or
 /// blackholed `appleid.apple.com` cannot hang inbound requests (a `kid`-miss
 /// force-refresh makes the fetch attacker-triggerable). Override with the
 /// `APPLE_JWKS_HTTP_TIMEOUT_SECS` env var.
@@ -126,31 +130,22 @@ pub const APPLE_CLIENT_SECRET_LIFETIME_SECONDS: i64 = 300;
 /// deleted meanwhile it revokes the token and deletes the link.
 pub const APPLE_TOKEN_HTTP_TIMEOUT_SECS: u64 = 10;
 
-/// Google JWKS cache TTL in seconds (1 hour).
-pub const GOOGLE_JWKS_CACHE_TTL_SECONDS: i64 = 3600;
-
-/// Total HTTP timeout (seconds) for Google's token and JWKS endpoints.
-/// Override with the `GOOGLE_HTTP_TIMEOUT_SECS` env var.
-pub const GOOGLE_HTTP_TIMEOUT_SECS: u64 = 10;
-
-/// Google OAuth 2.0 authorization endpoint (browser is redirected here).
-pub const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-
-/// Google OAuth 2.0 token endpoint (server-side code exchange).
-pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-
-/// Google JWKS URL (signing keys for Google id_tokens).
-pub const GOOGLE_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
-
-/// Accepted `iss` values on Google id_tokens. Google documents both forms.
-pub const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
-
-/// Lifetime (seconds) of a pending `idp=google` authorize request parked
-/// while the browser is at Google (10 minutes).
-pub const GOOGLE_PENDING_AUTHORIZE_TTL_SECONDS: i64 = 600;
-
 /// OIDC refresh token lifetime in seconds (30 days)
 pub const REFRESH_TOKEN_LIFETIME_SECONDS: i64 = 2592000;
+
+/// How long an OIDC refresh session lasts from the code exchange that opened
+/// it, however often its token is rotated (30 days). Then the person signs
+/// in again.
+pub const REFRESH_SESSION_MAX_SECONDS: i64 = 2592000;
+
+/// How long after a refresh token was rotated a second use of it is taken
+/// for the client's own (two processes sharing one token file, or a retry
+/// after a lost reply): refused, and the session goes on. A later one ends
+/// the session (RFC 9700 §4.14.2).
+pub const REFRESH_REUSE_GRACE_SECONDS: i64 = 60;
+
+/// Refresh sessions one account may open in an hour, over every client.
+pub const REFRESH_SESSIONS_PER_HOUR: u32 = 10;
 
 /// Patreon OAuth2 authorize endpoint.
 ///
@@ -206,6 +201,8 @@ pub const PATREON_MATERIALIZE_DEADLINE_SECONDS: u64 = 3;
 /// so a recovered Patreon is picked up quickly, but long enough that a
 /// creator with a dead refresh token does not pay the Patreon round-trips on
 /// every mint. Holds no memberships, so nothing derived from it qualifies.
+/// A patron has no fallback; that nothing could be produced is remembered
+/// for as long, so its mints do not wait for the same failure one by one.
 pub const PATREON_FAILURE_CACHE_TTL_SECONDS: i64 = 60;
 
 // market.arkavo.com lifetime membership (#141)
@@ -228,6 +225,42 @@ pub const MARKET_FETCH_DEADLINE_SECONDS: u64 = 3;
 
 /// Largest claim response body read. A claim is a few hundred bytes.
 pub const MARKET_CLAIM_MAX_BYTES: usize = 16 * 1024;
+
+// The market's account deletion signal (owner decision 2026-12-24)
+
+/// How long after an account's deletion the market is first told: longer
+/// than any token that can still create the market's record for the account
+/// (an agent token lives at most 900 s), plus the market's request deadline
+/// and clock difference.
+pub const MARKET_DELETION_SIGNAL_DELAY_SECONDS: i64 = 20 * 60;
+
+/// The longest gap between two tries, which start at a minute and double.
+pub const MARKET_DELETION_SIGNAL_MAX_GAP_SECONDS: i64 = 3600;
+
+/// How long after the deletion identity stops trying and logs an error, so
+/// it never tries for ever.
+pub const MARKET_DELETION_SIGNAL_GIVE_UP_SECONDS: i64 = 7 * 86400;
+
+/// The timeout of one `DELETE`: the market expires checkout sessions and
+/// turns off a payment link with Stripe before it answers.
+pub const MARKET_DELETION_DEADLINE_SECONDS: u64 = 30;
+
+/// The least time between two deletion signals from this process: at most
+/// four a second, well inside the market's per-network allowance (20 a
+/// second, bursts of 60), which identity's subscription lookups share.
+pub const MARKET_DELETION_PACE_MILLIS: u64 = 250;
+
+/// How long every deletion signal waits after a `429` whose `Retry-After`
+/// is missing or not a number of seconds.
+pub const MARKET_DELETION_RETRY_AFTER_DEFAULT_SECONDS: u64 = 5;
+
+/// How many `429`s in a row the startup backlog takes for one account
+/// before it stops, as for any failure every call would meet (a limit that
+/// never lifts, such as a block in front of the market).
+pub const MARKET_DELETION_MAX_CONSECUTIVE_429: u32 = 10;
+
+/// The longest `Retry-After` the deletion signal honours.
+pub const MARKET_DELETION_RETRY_AFTER_MAX_SECONDS: u64 = 300;
 
 /// `POST /market/link` fetches the claim fresh, for an id the caller chose,
 /// and the market rate-limits identity as one client (20 req/s, bursts of
@@ -252,6 +285,10 @@ pub const OWNER_KAS_MINTS_PER_MINUTE: u32 = 30;
 /// able to make identity scan without bound. A person unlinks once.
 pub const APPLE_UNLINKS_PER_MINUTE: u32 = 5;
 
+/// Patreon links per account per minute, per process. Each makes several
+/// Patreon and KMS calls.
+pub const PATREON_LINKS_PER_MINUTE: u32 = 5;
+
 /// `POST /game/token` (#151): mints per account per minute (429 beyond it,
 /// in process). A client mints when its token is about to expire and, after
 /// a purchase, every 20 s for a minute and a half, on each of its devices.
@@ -266,10 +303,9 @@ pub const GAME_TOKEN_PROOF_SKEW_SECONDS: i64 = 60;
 /// can still mint game tokens: 30 days, with no idle limit. Counted from the
 /// assertion, never from the open, so opening again cannot extend it.
 ///
-/// This is outside the AAL2 limits the passkey session keeps
-/// ([`SESSION_IDLE_SECONDS`], [`SESSION_MAX_SECONDS`]) by owner decision
-/// (2026-11-10): a game session can only mint a game token, which carries
-/// online play and nothing else.
+/// This is outside the 24 h limit the passkey session keeps
+/// ([`SESSION_MAX_SECONDS`]) by owner decision (2026-11-10): a game session
+/// can only mint a game token, which carries online play and nothing else.
 pub const GAME_SESSION_SECONDS: i64 = 30 * 86_400;
 
 // Agent delegation (PE → agent NPE) constants
@@ -337,6 +373,15 @@ pub const GUARDIAN_APPRAISAL_MAX_SECONDS: i64 = 15 * 60;
 /// token that has not expired yet.
 pub const RECOVERY_TOKEN_MAX_AGE_SECONDS: i64 = 300;
 
+/// Allowed distance (seconds) between now and the time in a signature by which
+/// an agent's key agrees to an owner or asks who claims it (`agent_owner`).
+/// The agent signs right before it sends, so this only absorbs clocks.
+pub const AGENT_OWNER_PROOF_MAX_AGE_SECONDS: u64 = 300;
+
+/// Maximum age (seconds) of the passkey assertion that enrolls a Guardian,
+/// which outlives the token that enrolled it.
+pub const GUARDIAN_ENROLL_TOKEN_MAX_AGE_SECONDS: i64 = 300;
+
 /// Allowed clock difference (seconds) on an `X-Guardian-Signature` timestamp.
 pub const GUARDIAN_SIGNATURE_SKEW_SECONDS: u64 = 60;
 
@@ -369,21 +414,44 @@ pub const DEFAULT_USER_ENTITLEMENTS: &[&str] = &[
     "https://arkavo.ai/attr/action/value/delegate",
 ];
 
+/// ATProto-handle-safe username validation. The username becomes the leftmost
+/// label of the `<username>.arkavo.social` handle and flows into the derived
+/// did:web id, the `at://` URI, and the prod-handles key — so it must be a valid
+/// ATProto handle label: 1–63 chars of **lowercase** ASCII alphanumerics and
+/// internal hyphens, no leading/trailing hyphen. Lowercase-only matches ATProto
+/// (handles are case-insensitive, normalized to lowercase) and removes the
+/// `Alice` vs `alice` case-folding collision on the shared handle key. Blocks
+/// `.`, `:`, `/`, `#`, whitespace, uppercase, control, and non-ASCII.
+pub fn is_valid_username(username: &str) -> bool {
+    let len = username.len();
+    if len == 0 || len > 63 {
+        return false;
+    }
+    let bytes = username.as_bytes();
+    if bytes[0] == b'-' || bytes[len - 1] == b'-' {
+        return false;
+    }
+    username
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Every handle is `<username>` followed by this suffix
+/// (`db::handle_for_new_account`).
+pub const HANDLE_SUFFIX: &str = ".arkavo.social";
+
 /// Username prefixes reserved for IdP-provisioned account rows.
 ///
-/// SECURITY (load-bearing): `apple_signin::map_apple_user` and
-/// `google_signin::map_google_user` provision accounts as
-/// `apple-<sanitized_sub>` / `google-<sanitized_sub>` with an EMPTY
-/// credential list. `authn::start_register` waives its `X-Auth-Token`
+/// SECURITY (load-bearing): before link-only sign-in, Apple and Google
+/// sign-in provisioned accounts as `apple-<sanitized_sub>` /
+/// `google-<sanitized_sub>` with an EMPTY credential list, and such rows may
+/// still exist. `authn::start_register` waives its `X-Auth-Token`
 /// requirement for accounts that hold zero credentials (so an interrupted
 /// first registration can be retried), which would otherwise let anyone who
 /// knows the IdP `sub` — it is published as the OIDC `sub` in every
 /// `id_token` — enroll their own passkey onto a federated account and
 /// receive a registration token for it. These prefixes are therefore
 /// rejected outright as registration usernames.
-///
-/// If the synthetic-username scheme in `apple_signin.rs` / `google_signin.rs`
-/// ever changes, this list must change with it.
 pub const RESERVED_USERNAME_PREFIXES: &[&str] = &["apple-", "google-"];
 
 /// Maximum age (seconds) of the `X-Auth-Token` CWT accepted by
@@ -504,6 +572,26 @@ pub const ACTIVITY_TOKEN_MINTS_PER_MINUTE: u32 = 30;
 /// how long one can still be written after the account is deleted.
 pub const ACTIVITY_OWNER_CACHE_SECONDS: i64 = 3600;
 
+/// The purchase attribute (#189): `<this>value/<creator account id>`. Content
+/// a creator sells is sealed to it, and the OpenTDF platform grants it to a
+/// buyer after asking identity whether the buyer holds an unexpired purchase
+/// of that creator (`GET /accounts/:buyer/purchases/:creator`). Identity
+/// states the purchase and never emits, stores or delegates this attribute:
+/// the platform decides.
+pub const PURCHASE_ATTRIBUTE: &str = "https://arkavo.net/attr/purchase/";
+
+/// The official attribute (#191): `<this>value/<account id>`. Content an
+/// operator's own account publishes for every signed-in person is sealed to
+/// it, and the OpenTDF platform grants it from its own fixed source (read to
+/// every person, publish to that account). Identity never emits, stores or
+/// delegates it: the platform decides.
+pub const OFFICIAL_ATTRIBUTE: &str = "https://arkavo.net/attr/official/";
+
+/// How long the buyer's own read (`GET /creator-access/purchases`, #189)
+/// keeps listing a creator whose subscription lapsed, so the app can offer to
+/// renew it.
+pub const CREATOR_ACCESS_LISTED_SECONDS: i64 = 90 * 86_400;
+
 /// The market attribute: `<this>value/<what an agent may do at the market>`.
 /// Reserved: no value of it is ever stored on an account.
 pub const MARKET_ATTRIBUTE: &str = "https://arkavo.net/attr/market/";
@@ -551,7 +639,11 @@ fn normalize_fqn_for_check(fqn: &str) -> Option<String> {
     // Percent-decode path segments so `%63reator` normalizes to `creator`.
     let raw_path = parsed.path();
     let decoded_path = percent_decode_ascii(raw_path);
-    Some(format!("https://{}{}", host.to_ascii_lowercase(), decoded_path))
+    Some(format!(
+        "https://{}{}",
+        host.to_ascii_lowercase(),
+        decoded_path
+    ))
 }
 
 fn percent_decode_ascii(input: &str) -> String {
@@ -596,10 +688,13 @@ fn fqn_starts_with(fqn: &str, prefix: &str) -> bool {
 }
 
 /// Whether `fqn` is a value of an attribute no account may store although
-/// it is not derived at mint ([`MARKET_ATTRIBUTE`]). ASCII case-insensitive
-/// and URL-normalization-aware, like [`is_derived_only`].
+/// it is not derived at mint ([`MARKET_ATTRIBUTE`], [`PURCHASE_ATTRIBUTE`],
+/// [`OFFICIAL_ATTRIBUTE`]). ASCII case-insensitive and
+/// URL-normalization-aware, like [`is_derived_only`].
 pub fn is_never_stored(fqn: &str) -> bool {
     fqn_starts_with(fqn, MARKET_ATTRIBUTE)
+        || fqn_starts_with(fqn, PURCHASE_ATTRIBUTE)
+        || fqn_starts_with(fqn, OFFICIAL_ATTRIBUTE)
 }
 
 /// Whether `fqn` may only be derived at mint, never stored or delegated.
@@ -628,6 +723,15 @@ pub const PATREON_CAMPAIGNS_SCOPE: &str = "campaigns";
 /// `reason` and `reportId`. `reportId` is also restricted to
 /// `[A-Za-z0-9._:-]` because it is written into audit log lines.
 pub const SUSPENSION_REASON_MAX_LEN: usize = 1024;
+
+/// The role every person token carries in `arkavo_roles`, first.
+pub const ROLE_USER: &str = "user";
+/// The moderator role (#182), after [`ROLE_USER`] on a person token whose
+/// account holds it. Only short-lived person tokens carry it; see
+/// `docs/moderator-role.md`.
+pub const ROLE_MODERATOR: &str = "moderator";
+/// Bound on the operator's reason for a moderator grant or removal.
+pub const MODERATOR_REASON_MAX_LEN: usize = 1024;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

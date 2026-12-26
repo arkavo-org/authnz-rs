@@ -618,7 +618,14 @@ mod tests {
         store.link_identity(uid, "apple", &plain).await.unwrap();
         store.link_identity(uid, "google", &google).await.unwrap();
 
-        assert_eq!(store.delete_identity_links_of(&uid).await.unwrap(), 2);
+        assert_eq!(
+            store
+                .clear_identity_links_of(&uid, 1)
+                .await
+                .unwrap()
+                .deleted,
+            2
+        );
         assert_eq!(
             store.get_identity_link("apple", &plain).await.unwrap(),
             None
@@ -705,7 +712,7 @@ mod tests {
             "Debug leaks the Apple sub"
         );
         // Nor does the link step delete it.
-        store.delete_identity_links_of(&uid).await.unwrap();
+        store.clear_identity_links_of(&uid, 1).await.unwrap();
         assert_eq!(
             store.apple_tokens_of(&uid).await.unwrap().unreadable,
             vec![key]

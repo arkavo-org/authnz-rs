@@ -70,7 +70,7 @@ pub async fn get_entity(
     let rep = match parse_entity_id(&id)? {
         EntityId::Person(uid) => {
             let u = db
-                .get_user_by_id(&uid)
+                .get_user_for_mint(&uid)
                 .await
                 .map_err(|e| EntityError::Database(Box::new(e)))?
                 .ok_or(EntityError::NotFound)?;
@@ -84,7 +84,7 @@ pub async fn get_entity(
                 Materialized::Unavailable => return Err(EntityError::PatreonUnavailable),
                 outcome => outcome.snapshot(),
             };
-            let user = crate::oidc::AuthenticatedUser::webauthn(u.user_id, u.entitlements);
+            let user = crate::oidc::AuthenticatedUser::person(&u);
             let claims = crate::oidc::try_arkavo_user_claims_from(&app_state, &user, snap)
                 .await
                 .map_err(|e| match e {
@@ -110,10 +110,12 @@ pub async fn get_entity(
             }
         }
         EntityId::Agent(did) => {
+            // A claim that waits for the agent's key is nobody's agent yet.
             let d = db
                 .get_agent_delegation(&did)
                 .await
                 .map_err(|e| EntityError::Database(Box::new(e)))?
+                .filter(|d| !d.trust.pending())
                 .ok_or(EntityError::NotFound)?;
             let owner_live = db
                 .is_account_live(&d.root_user_id)
@@ -233,7 +235,11 @@ impl IntoResponse for EntityError {
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Service setup incomplete: {} table not configured", table),
                 ),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),
+                // The details are for the log, never for the caller.
+                e => {
+                    log::error!("storage failure: {e}");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Database error".into())
+                }
             },
         };
         (status, body).into_response()

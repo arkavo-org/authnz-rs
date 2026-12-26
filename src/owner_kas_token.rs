@@ -28,7 +28,6 @@
 use crate::cwt::CwtError;
 use crate::purpose_token::{self, Claims, Profile};
 use base64::Engine;
-use p256::ecdsa::SigningKey;
 #[cfg(test)]
 use {crate::cwt::CWT_TAG_PREFIX, ciborium::value::Value, coset::CborSerializable};
 
@@ -52,6 +51,7 @@ pub const PROFILE: Profile = Profile {
     bound: true,
     handle: true,
     may_entitle: None,
+    pseudonymous: false,
 };
 
 /// Crockford base-32 in canonical (uppercase) form: no I, L, O or U.
@@ -117,7 +117,11 @@ impl OwnerKasToken {
 }
 
 /// Sign `t` with `key` under `kid`: the tag-61 CWT bytes.
-pub fn mint(t: &OwnerKasToken, key: &SigningKey, kid: &[u8]) -> Result<Vec<u8>, CwtError> {
+pub fn mint(
+    t: &OwnerKasToken,
+    key: &impl crate::signer::CoseSigner,
+    kid: &[u8],
+) -> Result<Vec<u8>, CwtError> {
     purpose_token::mint(&PROFILE, &t.claims(), key, kid)
 }
 
@@ -155,6 +159,7 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::ecdsa::SigningKey;
     use p256::elliptic_curve::Generate;
 
     const KID: &[u8] = b"owner-kas-test-kid";

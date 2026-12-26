@@ -8,6 +8,7 @@ use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::AttributeValue;
 use log::{info, warn};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,40 @@ impl Guardian {
             revoked_at: None,
         }
     }
+}
+
+fn guardian_from_item(item: &HashMap<String, AttributeValue>) -> Result<Guardian, DynamoDBError> {
+    let text = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .ok_or_else(|| DynamoDBError::Internal(format!("guardian row missing {k}")))
+    };
+    let opt_number = |k: &str| -> Result<Option<i64>, DynamoDBError> {
+        match item.get(k) {
+            None => Ok(None),
+            Some(v) => v
+                .as_n()
+                .ok()
+                .and_then(|n| n.parse::<i64>().ok())
+                .map(Some)
+                .ok_or_else(|| DynamoDBError::Internal(format!("guardian row has malformed {k}"))),
+        }
+    };
+    let public_key = item
+        .get("public_key")
+        .and_then(|v| v.as_b().ok())
+        .and_then(|b| <[u8; 32]>::try_from(b.as_ref()).ok())
+        .ok_or_else(|| DynamoDBError::Internal("guardian row has no 32-byte key".into()))?;
+    Ok(Guardian {
+        guardian_id: text("guardian_id")?,
+        owner: Uuid::parse_str(&text("owner")?)?,
+        name: text("name")?,
+        public_key,
+        created_at: opt_number("created_at")?
+            .ok_or_else(|| DynamoDBError::Internal("guardian row missing created_at".into()))?,
+        revoked_at: opt_number("revoked_at")?,
+    })
 }
 
 impl DynamoDBStore {
@@ -85,42 +120,39 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|e| classify(e, &self.guardians_table))?;
-        let Some(item) = out.item else {
-            return Ok(None);
-        };
-        let text = |k: &str| {
-            item.get(k)
-                .and_then(|v| v.as_s().ok())
-                .cloned()
-                .ok_or_else(|| DynamoDBError::Internal(format!("guardian row missing {k}")))
-        };
-        let opt_number = |k: &str| -> Result<Option<i64>, DynamoDBError> {
-            match item.get(k) {
-                None => Ok(None),
-                Some(v) => v
-                    .as_n()
-                    .ok()
-                    .and_then(|n| n.parse::<i64>().ok())
-                    .map(Some)
-                    .ok_or_else(|| {
-                        DynamoDBError::Internal(format!("guardian row has malformed {k}"))
-                    }),
+        out.item.as_ref().map(guardian_from_item).transpose()
+    }
+
+    /// Every Guardian `owner` enrolled, revoked ones included, oldest first.
+    /// A scan: the table has no owner index, holds a row per Guardian, and
+    /// this is read by a person looking at their settings.
+    pub async fn list_guardians_of(&self, owner: &Uuid) -> Result<Vec<Guardian>, DynamoDBError> {
+        let table = &self.guardians_table;
+        let mut found = Vec::new();
+        let mut start = None;
+        loop {
+            let page = self
+                .client
+                .scan()
+                .table_name(table)
+                .filter_expression("#o = :owner")
+                .expression_attribute_names("#o", "owner")
+                .expression_attribute_values(":owner", s(&owner.to_string()))
+                .consistent_read(true)
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|e| classify(e, table))?;
+            for item in page.items() {
+                found.push(guardian_from_item(item)?);
             }
-        };
-        let public_key = item
-            .get("public_key")
-            .and_then(|v| v.as_b().ok())
-            .and_then(|b| <[u8; 32]>::try_from(b.as_ref()).ok())
-            .ok_or_else(|| DynamoDBError::Internal("guardian row has no 32-byte key".into()))?;
-        Ok(Some(Guardian {
-            guardian_id: text("guardian_id")?,
-            owner: Uuid::parse_str(&text("owner")?)?,
-            name: text("name")?,
-            public_key,
-            created_at: opt_number("created_at")?
-                .ok_or_else(|| DynamoDBError::Internal("guardian row missing created_at".into()))?,
-            revoked_at: opt_number("revoked_at")?,
-        }))
+            match page.last_evaluated_key {
+                Some(k) => start = Some(k),
+                None => break,
+            }
+        }
+        found.sort_by(|a, b| (a.created_at, &a.guardian_id).cmp(&(b.created_at, &b.guardian_id)));
+        Ok(found)
     }
 
     /// Record `timestamp` as this Guardian's last accepted signature time,

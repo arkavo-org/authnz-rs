@@ -33,10 +33,16 @@ Every error body is `{"error": "<token>", "error_description": "…"}`:
 | 409 | `credential_conflict` | The credential is already indexed to another account |
 | 422 | `unsupported_key_type` | Not a P-256 (ES256) key, e.g. an RS256 passkey, which registration also admits. Catalog v2 verifies ES256 only |
 | 500 | `server_error` | Storage failure; retry |
+| 503 | `signing_unavailable` | The attestation key could not sign, or identity could not yet check the token sent (#208); retry after `Retry-After` |
 
 An account with several passkeys asks once per credential, whenever it
 likes. Each call signs a fresh attestation with a new `iat`; any of them is
 valid.
+
+**Ask again at every publish; never keep one across publishes.** An
+attestation carries what identity states at its `iat` (since 0.55.0 the
+handle, see [The handle](#the-handle-label-15)), so a copy kept from an
+earlier publish goes on publishing an older statement.
 
 ## The attestation
 
@@ -50,8 +56,12 @@ or untagged. It is **never** tagged 61 (CWT). External AAD: empty.
 | 1 (`alg`) | -7 (ES256) |
 | 4 (`kid`) | the kid of a key in `/.well-known/cose-keys` (the CWT signing key current when it was minted) |
 | 3 (`content type`) | text `"application/arkavo-passkey-credential+cbor"` |
+| 15 (CWT Claims, RFC 9597) | since 0.55.0: a map with one text key, `arkavo_handle`, the account's permanent handle. See [The handle](#the-handle-label-15) |
 
-No `crit`. Nothing unprotected.
+No `crit`. Nothing unprotected. The header is encoded deterministically
+(RFC 8949 §4.2.1): labels in the order 1, 3, 4, 15, every item
+definite-length. The whole attestation is at most **4,096 bytes**; identity
+never mints a longer one, and verifiers refuse one.
 
 **Payload:** a CBOR map with text-string keys, exactly these seven, no others:
 
@@ -70,6 +80,51 @@ There is **no `exp`**. It states that the credential belonged to `sub` at
 verifies. Whether the credential is still good is the status route's
 question.
 
+### The handle (label 15)
+
+Since 0.55.0 the protected header carries the account's permanent handle,
+so a viewer can show who published a catalog from something identity
+signed, without asking anyone:
+
+```
+15: { "arkavo_handle": "alice.arkavo.social" }
+```
+
+- The value is the handle issued at registration and never changed:
+  `<username>.arkavo.social`, the username 1 to 63 lowercase ASCII letters,
+  digits and inner hyphens. Display the username (the part before
+  `.arkavo.social`).
+- It is in the protected header, never the payload: released verifiers
+  require exactly the seven payload keys and ignore unknown protected
+  labels, and the signature covers the protected header.
+- Absent on attestations minted before 0.55.0, and when the account's
+  handle does not have that shape. Absent means "no name", never an error.
+- Only what never changes rides here, because the attestation has no
+  expiry. A changeable display name will never be put in it.
+
+**Reading it** (what `credential_attestation::verify` does, and what
+ArkavoKit reads): label 15 is a map; the text key `arkavo_handle` appears in
+it exactly once; its value is text of the shape above. Anything else (not a
+map, the key missing or repeated, another type, another shape) is no handle,
+and the attestation still verifies. Other keys in the map are ignored, and
+so are other unknown protected labels.
+
+**Rules for anything added to the protected header later.** Released
+verifiers parse the whole protected header strictly and refuse the entire
+attestation, whatever is inside label 15 or any other label, when it has:
+
+- a label that appears twice, label 15 included;
+- an indefinite-length item;
+- nesting deeper than 16 levels below the header map;
+- text that is not valid UTF-8, or that starts with U+FEFF;
+- a one-byte simple value below 32;
+- a total attestation over 4,096 bytes.
+
+So a new claim goes into the label-15 map as another text key, encoded
+deterministically, with no tags, floats or indefinite forms, and is never
+listed in `crit`. A new payload key, or a new `typ`, would break every
+released verifier.
+
 **Never a token.** It has no `aud`, `exp` or `scope`. Every CWT verifier
 must refuse it; authnz-rs's own (`cwt::verify`) refuses three ways: no tag 61,
 a protected `content type` (no CWT here carries one), a `typ` claim (no CWT
@@ -85,6 +140,7 @@ too.
 3. Parse the payload strictly: exactly the seven keys, each once, with the
    types above; `typ` as given; `iss` = `https://identity.arkavo.net`;
    `rpId` = `identity.arkavo.net`; `publicKey` a valid P-256 point.
+   Read the handle from label 15 as described above, if present.
 4. Then the caller's own binding (catalog v2: `sub == pointer.owner`,
    `credentialId == assertion.credentialId`), and verify the WebAuthn
    assertion against `publicKey`.
@@ -118,17 +174,24 @@ canonical form as above.
 - `200 {"sub": "<uuid>", "revoked": true, "revokedAt": <unix secs>}` (`revokedAt`
   omitted when the time is not known)
 - `404 {"error": "unknown_credential", …}`: no attestation was ever issued for
-  this credential (so no pointer can cite it).
+  this credential (so no pointer can cite it), or the account it belonged to
+  is deleted. A 404 names no account.
 - `400 {"error": "invalid_credential_id", …}`
+- `429 {"error": "rate_limited"}` with `Retry-After` (seconds): the caller's
+  address made more than 300 requests at once or more than 10 a second after
+  that. It says nothing about the credential: ask again after `Retry-After`.
 - `Cache-Control: no-store` on every answer: the node checks it on write to
   refuse a revoked passkey, which a cache would defeat.
 
-A credential is revoked when its index row is marked revoked, when the
-account has been deleted (reported from the moment of deletion, with
-`revokedAt` = the deletion time, before and after the deletion sweep), or
-when the account no longer holds it. There is no passkey-removal route yet;
-account deletion is today's only removal. A route added later must mark the
-row revoked, never delete it.
+A credential is revoked when its index row is marked revoked or when the
+account no longer holds it. A deleted account's credential is not reported
+as revoked: it answers 404 from the moment of deletion, before and after the
+deletion sweep, so the route never publishes a deleted account's id beside
+its passkey (0.61.2; before, `200` with the `sub`, `revoked: true` and
+`revokedAt` = the deletion time). The node and arks already treat a 404 as
+gone. There is no passkey-removal route yet; account deletion is today's
+only removal. A route added later must mark the row revoked, never delete
+it.
 
 The node refuses a publish on 404 or `revoked: true`, and an unreachable IdP
 is its 502.
@@ -146,4 +209,4 @@ registered before #104 get their row on their first attestation.
 Account deletion's sweep leaves these rows in place (the identity-link
 deletion skips `provider = passkey`) and sets `revoked_at` to the deletion
 time if it is not set. No sign-in path reads them: federated sign-in
-resolves only `apple` and `google` rows.
+resolves only `apple` rows.

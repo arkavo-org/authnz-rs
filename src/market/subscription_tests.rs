@@ -1028,7 +1028,7 @@ async fn a_renewal_sees_a_term_paid_since_the_last_mint() {
                 .entitlements
         }
     };
-    let load = |recheck| crate::publishing::load_sources(&f.state, Some(account), recheck);
+    let load = |recheck| crate::publishing::load_sources(&f.state, Some(account), None, recheck);
     assert!(pass(load(false).await.unwrap()).await.is_empty());
     f.subscribe(&account);
     // An ordinary mint within the cache window still says no.
@@ -1053,6 +1053,7 @@ async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
         bundle_id: "com.example.game".into(),
         app_apple_id: 4_242,
         products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
         environments: [Environment::Production].into(),
     });
     f.state.app_store = Arc::new(Some(cfg));
@@ -1073,6 +1074,7 @@ async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
                 grace_expires_at: None,
                 revoked_at: None,
                 last_signed_at: now,
+                will_renew: None,
             },
             GraceUpdate::Keep,
         )

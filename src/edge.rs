@@ -3,7 +3,8 @@
 //!
 //! - connections: a total under the open-file limit, which the process
 //!   raises at boot, and a peer's share of it ([`tcp_connection_cap`]);
-//! - time: TLS handshake, request header and whole-request deadlines;
+//! - time: TLS handshake, request header and whole-request deadlines, and
+//!   how long a connection may sit idle ([`ConnectionActivity`]);
 //! - memory: request body caps ([`MAX_REQUEST_BODY_BYTES`]);
 //! - rate: per-peer token buckets on the unauthenticated routes that make the
 //!   server hold state or sign ([`PeerRateLimiter`]);
@@ -29,6 +30,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// WebAuthn registrations with an attestation chain, StoreKit JWS.
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
+// The WebAuthn finish routes read a credential's key and signatures from
+// this body. It must hold the largest the server budgets for
+// (`credential_key`), so a larger credential algorithm is never refused by
+// the edge before the ceremony can judge it.
+const _: () =
+    assert!(crate::credential_key::BUDGET_CEREMONY_BODY_BYTES <= MAX_REQUEST_BODY_BYTES / 2);
+
 /// `POST /app-store/notifications`: Apple's `signedPayload` nests the
 /// transaction and renewal JWS, each with its own certificate chain.
 pub const MAX_APP_STORE_NOTIFICATION_BYTES: usize = 256 * 1024;
@@ -52,6 +60,13 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// few seconds (hyper's default, which applied only with a timer).
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A connection with no request in progress for this long is closed, on every
+/// protocol. HTTP/1.1 closes sooner ([`HEADER_READ_TIMEOUT`]); this is for
+/// an HTTP/2 or HTTP/3 connection, which a client can keep alive with pings
+/// and never use. Above the idle time after which common clients (Go, hyper)
+/// drop a pooled connection themselves (90 s).
+pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// HTTP/2 and HTTP/3 streams open at once on one connection.
 pub const MAX_CONCURRENT_STREAMS: u32 = 64;
 
@@ -69,7 +84,7 @@ pub const MAX_CONNECTIONS: usize = 1024;
 pub const MAX_CONNECTIONS_PER_PEER: u32 = 128;
 
 /// File descriptors kept free of inbound connections, for outbound calls
-/// (DynamoDB, KMS, Redis, Apple, Google, Patreon, the market) and files.
+/// (DynamoDB, KMS, Redis, Apple, Patreon, the market) and files.
 /// Without them, a full listener makes every request fail downstream.
 const FD_RESERVE: u64 = 128;
 
@@ -106,13 +121,22 @@ pub struct RateLimit {
 /// Unauthenticated ceremonies that make the server hold state or sign:
 /// WebAuthn registration and sign-in (options and verify), the App Attest
 /// registration preflight, DeviceCheck and agent challenges, and the Apple
-/// and Google nonces. A sign-in takes 2 requests, a registration 4.
+/// nonce. A sign-in takes 2 requests, a registration 4.
 pub const CEREMONY_LIMIT: RateLimit = RateLimit {
     burst: 30,
     refill: Duration::from_secs(2),
 };
 
-/// `GET /oauth/authorize` and `POST /oauth/token`. A relying party's
+/// `GET /register/available/:username` (#193): reads only, but answers
+/// whether a name is held, so it is bounded; its own group so that checking
+/// names while the user types never spends the registration's ceremony
+/// budget.
+pub const NAME_CHECK_LIMIT: RateLimit = RateLimit {
+    burst: 60,
+    refill: Duration::from_secs(1),
+};
+
+/// `GET /oauth/authorize`, `POST /oauth/token` and `POST /oauth/revoke`. A relying party's
 /// backend exchanges and refreshes for all its users from one address, so
 /// this is the most generous.
 pub const OAUTH_LIMIT: RateLimit = RateLimit {
@@ -121,11 +145,139 @@ pub const OAUTH_LIMIT: RateLimit = RateLimit {
 };
 
 /// Token mints a device or an agent asks for: `POST /game/token` and
-/// `POST /agents/token`. Per-account limits sit behind this one.
+/// `POST /agents/token`, and the two calls an agent makes before its first
+/// one (`POST /agents/claim`, `POST /agents/confirm`). Per-account limits sit
+/// behind this one.
 pub const MINT_LIMIT: RateLimit = RateLimit {
     burst: 60,
     refill: Duration::from_secs(1),
 };
+
+/// Public reads that need no token: the DID documents and logs, and a
+/// passkey's status. Most arrive through a CDN or from a node, so many
+/// people can share one peer.
+pub const PUBLIC_READ_LIMIT: RateLimit = RateLimit {
+    burst: 300,
+    refill: Duration::from_millis(100),
+};
+
+/// `POST /app-store/notifications`: anybody can post one, and each costs a
+/// certificate-chain check. Apple sends from few addresses, in bursts, and
+/// repeats a refused one hours later.
+pub const NOTIFICATION_LIMIT: RateLimit = RateLimit {
+    burst: 300,
+    refill: Duration::from_millis(100),
+};
+
+/// Signed-in requests that cost far more than they ask:
+/// `POST /oauth/patreon/link` (several Patreon and KMS calls; behind it,
+/// [`AccountLimiter`] bounds one account from many addresses) and
+/// `GET /guardians` (a table scan).
+pub const COSTLY_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    refill: Duration::from_secs(6),
+};
+
+/// Text a caller chose, fit for a log line: control characters escaped, so
+/// it cannot forge another line, and cut to a length that names it.
+pub fn loggable(text: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let mut shown: String = text.chars().take(MAX_CHARS).collect();
+    let cut = shown.len() < text.len();
+    shown = shown.escape_debug().to_string();
+    if cut {
+        shown.push('…');
+    }
+    shown
+}
+
+/// Calls per account in the current minute or hour, in process.
+pub struct AccountLimiter {
+    limit: u32,
+    window: i64,
+    windows: Mutex<HashMap<uuid::Uuid, (i64, u32)>>,
+}
+
+/// Accounts an [`AccountLimiter`] holds before it looks for ended windows.
+const ACCOUNT_WINDOWS_SWEEP: usize = 1024;
+
+impl AccountLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        Self {
+            limit: per_minute,
+            window: 60,
+            windows: Mutex::default(),
+        }
+    }
+
+    pub fn per_hour(limit: u32) -> Self {
+        Self {
+            limit,
+            window: 3600,
+            windows: Mutex::default(),
+        }
+    }
+
+    /// Count a call for `user_id` at `now`, or the seconds until the next.
+    pub fn admit(&self, user_id: &uuid::Uuid, now: i64) -> Result<(), u64> {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        // Only when the map would grow, so a sweep is paid for by as many
+        // calls that did not sweep.
+        if map.len() >= ACCOUNT_WINDOWS_SWEEP && map.len() == map.capacity() {
+            map.retain(|_, (start, _)| now - *start < self.window);
+        }
+        let (start, count) = map.entry(*user_id).or_insert((now, 0));
+        if now - *start >= self.window {
+            (*start, *count) = (now, 0);
+        }
+        if *count >= self.limit {
+            return Err((*start + self.window - now).max(1) as u64);
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+/// The requests in progress on one connection, to tell when it is idle.
+pub struct ConnectionActivity(Mutex<(usize, tokio::time::Instant)>);
+
+impl ConnectionActivity {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new((0, tokio::time::Instant::now()))))
+    }
+
+    /// A request in progress until the guard is dropped.
+    pub fn begin(self: &Arc<Self>) -> ActiveRequest {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        ActiveRequest(self.clone())
+    }
+
+    /// Resolves once no request has been in progress for `limit`.
+    pub async fn idle_for(&self, limit: Duration) {
+        loop {
+            let now = tokio::time::Instant::now();
+            let due = {
+                let (open, since) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if open > 0 { now + limit } else { since + limit }
+            };
+            if due <= now {
+                return;
+            }
+            tokio::time::sleep_until(due).await;
+        }
+    }
+}
+
+/// See [`ConnectionActivity::begin`].
+pub struct ActiveRequest(Arc<ConnectionActivity>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 -= 1;
+        state.1 = tokio::time::Instant::now();
+    }
+}
 
 struct Bucket {
     tokens: f64,
@@ -193,10 +345,7 @@ impl PeerRateLimiter {
         }
         if !bucket.logged {
             bucket.logged = true;
-            warn!(
-                "audit rate_limit group={} outcome=refused peer={peer}",
-                self.group
-            );
+            warn!("audit rate_limit group={} outcome=refused", self.group);
         }
         Err(((1.0 - bucket.tokens) * refill).ceil().max(1.0) as u64)
     }
@@ -236,7 +385,12 @@ pub async fn limit_peer(
 /// just as when the client goes away.
 pub async fn request_timeout(request: Request, next: Next) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    // The route, never the path: a deletion id in one is a bearer secret.
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("(no route)", |p| p.as_str())
+        .to_owned();
     match tokio::time::timeout(REQUEST_TIMEOUT, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
@@ -480,8 +634,73 @@ pub async fn accept_failed(err: &std::io::Error) {
     tokio::time::sleep(ACCEPT_BACKOFF).await;
 }
 
+/// How long a client waits before it asks again for a token the signer
+/// could not sign (#208).
+pub(crate) const SIGNER_RETRY_AFTER_SECONDS: u32 = 5;
+
+/// The answer to a mint whose signer failed (the canary's KMS key down or
+/// refusing, `CwtError::SignerUnavailable`): `body` as 503 with
+/// `Retry-After`. Never 401 or 400: the caller's credentials were good, and
+/// a client that reads 401 as a refused session signs the person out.
+pub(crate) fn signer_unavailable(body: impl IntoResponse) -> Response {
+    let mut response = body.into_response();
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(SIGNER_RETRY_AFTER_SECONDS),
+    );
+    response
+}
+
+/// While the ML-DSA-87 KMS key is unread (#208,
+/// [`authnz_rs::keys::KeySet::expect_late_key`]), a request whose
+/// `X-Auth-Token` or `Authorization: Bearer` token may be that key's gets 503
+/// `signing_unavailable` with `Retry-After`, before any route reads it: a
+/// route's own answer for a key it does not know is 401, on which a client
+/// signs the person out. Every other request, and every request once the key
+/// is read, passes untouched.
+pub(crate) async fn late_key_tokens(
+    State(keys): State<Arc<authnz_rs::keys::KeySet>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if keys.awaits_late_key() {
+        let headers = request.headers();
+        let tokens = [
+            headers.get("X-Auth-Token").and_then(|v| v.to_str().ok()),
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer ")),
+        ];
+        let late = tokens.into_iter().flatten().any(|token| {
+            authnz_rs::cwt::decode_from_header(token)
+                .is_ok_and(|bytes| keys.token_may_be_late_keys(&bytes))
+        });
+        if late {
+            return signer_unavailable(axum::Json(serde_json::json!({
+                "error": "signing_unavailable",
+                "message": "The token could not be checked; try again shortly",
+            })));
+        }
+    }
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn logged_input_stays_on_one_short_line() {
+        assert_eq!(super::loggable("did:key:z6Mk"), "did:key:z6Mk");
+        assert_eq!(
+            super::loggable("a\naudit account_deletion"),
+            "a\\naudit account_deletion"
+        );
+        let long = super::loggable(&"é".repeat(60_000));
+        assert_eq!(long.chars().count(), 101);
+        assert!(long.ends_with('…'));
+    }
+
     use super::*;
     use axum::Router;
     use axum::body::Body;
@@ -708,6 +927,20 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_past_the_deadline_is_503_timeout() {
+        // The log line names the route by its template.
+        let template = |request: Request, next: Next| async move {
+            let route = request.extensions().get::<axum::extract::MatchedPath>();
+            assert_eq!(route.unwrap().as_str(), "/:speed");
+            next.run(request).await
+        };
+        let app = Router::new()
+            .route("/:speed", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(template));
+        let fast = axum::http::Request::get("/fast")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(fast).await.unwrap().status(), StatusCode::OK);
+
         let app = Router::new()
             .route(
                 "/slow",

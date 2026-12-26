@@ -102,8 +102,9 @@ impl Harness {
             )
             .await
             .unwrap();
-        let cwt =
-            crate::authn::mint_auth_token(&self.state, &u.user_id, false, None, None).unwrap();
+        let cwt = crate::authn::mint_auth_token(&self.state, &u.user_id, false, None, None)
+            .await
+            .unwrap();
         (u.user_id, cwt)
     }
 
@@ -1117,7 +1118,9 @@ async fn a_stored_token_without_revocation_configured_is_kept() {
         StatusCode::OK
     );
     let off = Harness::build_with(crate::db::tests::local_store().unwrap(), Tokens::Off).await;
-    let cwt_off = crate::authn::mint_auth_token(&off.state, &uid, false, None, None).unwrap();
+    let cwt_off = crate::authn::mint_auth_token(&off.state, &uid, false, None, None)
+        .await
+        .unwrap();
 
     let (status, body, _) = off.unlink(Some(&cwt_off)).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");

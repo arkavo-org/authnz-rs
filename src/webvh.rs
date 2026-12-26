@@ -38,6 +38,7 @@
 //! production build (`production/build.sh`) enables `--features webvh`, making
 //! did:webvh canonical in prod.
 
+use crate::credential_key::CredentialKey;
 use axum::extract::{Extension, Path};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
@@ -47,7 +48,7 @@ use serde_json::json;
 use std::env;
 use thiserror::Error;
 use uuid::Uuid;
-use webauthn_rs::prelude::{COSEKeyType, ECDSACurve, Passkey};
+use webauthn_rs::prelude::Passkey;
 
 /// Multicodec prefix for a `p256-pub` key (0x1200), unsigned-varint encoded.
 /// Every P-256 `did:key` therefore base58btc-renders with a `zDn` prefix.
@@ -146,13 +147,16 @@ pub fn cose_p256_to_did_key(x: &[u8], y: &[u8]) -> Result<String, WebvhError> {
 }
 
 /// Extract the P-256 (x, y) from a WebAuthn passkey's credential public key.
-/// Mirrors [`crate::cwt::cnf_from_passkey`]'s EC2 handling.
 fn passkey_xy(passkey: &Passkey) -> Result<(Vec<u8>, Vec<u8>), WebvhError> {
-    match &passkey.get_public_key().key {
-        COSEKeyType::EC_EC2(ec2) if ec2.curve == ECDSACurve::SECP256R1 => {
-            Ok((ec2.x.as_ref().to_vec(), ec2.y.as_ref().to_vec()))
-        }
-        _ => Err(WebvhError::UnsupportedKeyType),
+    did_key_coordinates(CredentialKey::of(passkey))
+}
+
+/// The key a passport's `did:key` is made from. Only a P-256 point has a
+/// multicodec here; a new variant must add its own before it gets a DID.
+fn did_key_coordinates(key: CredentialKey<'_>) -> Result<(Vec<u8>, Vec<u8>), WebvhError> {
+    match key {
+        CredentialKey::P256 { x, y } => Ok((x.to_vec(), y.to_vec())),
+        CredentialKey::Unbound(_) => Err(WebvhError::UnsupportedKeyType),
     }
 }
 
@@ -421,16 +425,14 @@ async fn log_for_path(
         return Ok(None);
     }
     if let Ok(uid) = Uuid::parse_str(id)
-        && store.get_user_by_id(&uid).await?.is_some()
-        && let Some(log) = store.get_webvh_log(&uid).await?
+        && let Some(log) = store.get_live_webvh_log(&uid).await?
         && did_path(&latest_document(&log)?) == Some(id)
     {
         return Ok(Some(log));
     }
     let handle = format!("{id}.arkavo.social");
     if let Some((uid, did)) = store.get_handle_owner(&handle).await?
-        && store.get_user_by_id(&uid).await?.is_some()
-        && let Some(log) = store.get_webvh_log(&uid).await?
+        && let Some(log) = store.get_live_webvh_log(&uid).await?
     {
         let doc = latest_document(&log)?;
         if doc["id"].as_str() == Some(&did) && did_path(&doc) == Some(id) {
@@ -470,10 +472,17 @@ fn web_document(mut doc: serde_json::Value, id: &str) -> serde_json::Value {
     doc
 }
 
+/// Short, so an account's deletion shows within a minute (the edge's own TTL
+/// is 60 s too, `docs/did-handle-binding.md`). A 404 carries none.
+const DOCUMENT_CACHE_CONTROL: &str = "public, max-age=60";
+
 fn json_document(doc: serde_json::Value) -> axum::response::Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/did+json")],
+        [
+            (header::CONTENT_TYPE, "application/did+json"),
+            (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
+        ],
         doc.to_string(),
     )
         .into_response()
@@ -501,7 +510,11 @@ pub async fn well_known_did_jsonl(
 ) -> axum::response::Response {
     match log_for_path(&app_state.db_store, &id).await {
         Ok(Some(log)) => {
-            (StatusCode::OK, [(header::CONTENT_TYPE, "text/jsonl")], log).into_response()
+            let headers = [
+                (header::CONTENT_TYPE, "text/jsonl"),
+                (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
+            ];
+            (StatusCode::OK, headers, log).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "unknown identity").into_response(),
         Err(e) => resolution_error(e),
@@ -530,10 +543,7 @@ pub async fn handle_did_json(
         let Some((uid, did)) = store.get_handle_owner(&handle).await? else {
             return Ok(None);
         };
-        if store.get_user_by_id(&uid).await?.is_none() {
-            return Ok(None);
-        }
-        let Some(log) = store.get_webvh_log(&uid).await? else {
+        let Some(log) = store.get_live_webvh_log(&uid).await? else {
             return Ok(None);
         };
         let doc = latest_document(&log)?;
@@ -746,6 +756,80 @@ mod log_emit {
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    /// Every algorithm registration accepts becomes a `did:key`: a real key
+    /// of each, generated here, goes through the whole conversion.
+    #[test]
+    fn every_algorithm_registration_accepts_becomes_a_did_key() {
+        use crate::credential_key::CredentialKey;
+        use authnz_rs::credential_key::{CredentialAlgorithm, REGISTRATION_ACCEPTS};
+        use p256::elliptic_curve::Generate;
+        use webauthn_rs::prelude::{COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
+        for algorithm in REGISTRATION_ACCEPTS {
+            // A newly accepted algorithm needs its own real key here.
+            assert_eq!(*algorithm, CredentialAlgorithm::Es256);
+            let secret = p256::ecdsa::SigningKey::generate();
+            let point = secret.verifying_key().to_sec1_point(false);
+            let key = COSEKey {
+                type_: COSEAlgorithm::ES256,
+                key: COSEKeyType::EC_EC2(COSEEC2Key {
+                        curve: ECDSACurve::SECP256R1,
+                        x: point.x().expect("x").to_vec().into(),
+                        y: point.y().expect("y").to_vec().into(),
+                }),
+            };
+            let (x, y) = super::did_key_coordinates(CredentialKey::from_cose(&key)).expect("xy");
+            let did = super::cose_p256_to_did_key(&x, &y).expect("a did:key");
+            assert!(did.starts_with("did:key:z"), "{did}");
+        }
+    }
+
+    /// Only a P-256 passkey becomes a `did:key`. Any other is logged and
+    /// skipped by `on_passkey_registered`, never fatal to registration. The
+    /// coordinates here are not a point: this test stops at the choice of key.
+    #[test]
+    fn only_a_p256_key_becomes_a_did_key() {
+        use crate::credential_key::CredentialKey;
+        use webauthn_rs::prelude::{
+            COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, COSERSAKey, ECDSACurve,
+        };
+        let p256 = COSEKey {
+            type_: COSEAlgorithm::ES256,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP256R1,
+                x: vec![7u8; 32].into(),
+                y: vec![9u8; 32].into(),
+            }),
+        };
+        assert_eq!(
+            super::did_key_coordinates(CredentialKey::from_cose(&p256)).ok(),
+            Some((vec![7u8; 32], vec![9u8; 32]))
+        );
+        let p384 = COSEKey {
+            type_: COSEAlgorithm::ES384,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP384R1,
+                x: vec![7u8; 48].into(),
+                y: vec![9u8; 48].into(),
+            }),
+        };
+        let rsa = COSEKey {
+            type_: COSEAlgorithm::RS256,
+            key: COSEKeyType::RSA(COSERSAKey {
+                n: vec![7u8; 256].into(),
+                e: [1, 0, 1],
+            }),
+        };
+        for key in [&p384, &rsa] {
+            assert!(
+                matches!(
+                    super::did_key_coordinates(CredentialKey::from_cose(key)),
+                    Err(super::WebvhError::UnsupportedKeyType)
+                ),
+                "{key:?}"
+            );
+        }
+    }
+
     /// 600 and the service layout (root-owned, 440 with the server's own
     /// group) pass; another group's read, any group write, or any access by
     /// others is flagged.

@@ -10,15 +10,16 @@
 //! - `POST /session/signout`: the device key ends the session.
 //!
 //! A session lasts at most [`SESSION_MAX_SECONDS`] after its passkey
-//! assertion and ends after [`SESSION_IDLE_LIMIT_SECONDS`] without a renewal. A
-//! renewed token carries `auth_time` = that assertion, so it never passes
+//! assertion, with no idle limit ([`SESSION_IDLE_LIMIT_SECONDS`] equals it,
+//! #183). A renewed token carries `auth_time` = that assertion, so it never passes
 //! for a fresh sign-in ([`crate::cwt::passkey_assertion_time`]).
 //!
 //! Contract: [docs/session-renewal.md](../docs/session-renewal.md).
 
 use crate::AppState;
 use crate::constants::{
-    SESSION_IDLE_LIMIT_SECONDS, SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
+    PASSKEY_SESSION_TOKEN_SECONDS, REGISTRATION_TOKEN_WEEKS, SESSION_IDLE_LIMIT_SECONDS,
+    SESSION_MAX_SECONDS, SESSION_OPEN_MAX_AUTH_AGE_SECONDS,
 };
 use crate::db::{DynamoDBError, Session, SessionOpened};
 use axum::extract::ConnectInfo;
@@ -90,6 +91,9 @@ pub enum SessionError {
     Ended(Ended),
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for SessionError {
@@ -103,12 +107,17 @@ impl IntoResponse for SessionError {
             Self::SessionExists => (StatusCode::CONFLICT, "session_exists"),
             Self::Ended(_) => (StatusCode::UNAUTHORIZED, "session_ended"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
         let mut body = serde_json::json!({ "error": code, "error_description": self.to_string() });
         if let Self::Ended(why) = &self {
             body["reason"] = why.reason().into();
         }
-        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        let response = (status, [(header::CACHE_CONTROL, "no-store")], Json(body));
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -215,6 +224,18 @@ pub struct OpenResponse {
     pub idle_timeout_seconds: i64,
 }
 
+/// Whether a verified `aud` `arkavo` token may open a session: a passkey auth
+/// CWT (at most an hour) or, since #183, a registration CWT (owner decision
+/// 2026-12-06: a new account needs no second passkey prompt). Both follow a
+/// passkey ceremony, and `open_session` accepts either only within
+/// [`SESSION_OPEN_MAX_AUTH_AGE_SECONDS`] of it, so a registration token
+/// captured later opens nothing.
+fn opens_a_session(claims: &crate::cwt::ArkavoClaims) -> bool {
+    let lifetime = claims.exp.saturating_sub(claims.iat);
+    lifetime <= PASSKEY_SESSION_TOKEN_SECONDS + crate::cwt::DEFAULT_SKEW_SECS
+        || lifetime == REGISTRATION_TOKEN_WEEKS * 7 * 86_400
+}
+
 /// `POST /session`.
 pub async fn open_session(
     Extension(app_state): Extension<AppState>,
@@ -222,11 +243,14 @@ pub async fn open_session(
     Json(req): Json<OpenRequest>,
 ) -> Result<(StatusCode, Json<OpenResponse>), SessionError> {
     let refuse = |why: &str| SessionError::PasskeyAssertionRequired(why.to_string());
-    let (user_id, claims) = crate::agent::verify_passkey_auth_claims(&app_state, &headers)
-        .map_err(|e| {
+    let (user_id, claims) =
+        crate::agent::verify_passkey_or_registration_claims(&app_state, &headers).map_err(|e| {
             warn!("Refused session open: {e}");
             refuse("X-Auth-Token must be a passkey auth CWT")
         })?;
+    if !opens_a_session(&claims) {
+        return Err(refuse("X-Auth-Token must be a passkey auth CWT"));
+    }
     // A renewed token opening sessions would only multiply rows: its
     // assertion is no fresher than the session it came from.
     if claims.custom.auth_time.is_some() {
@@ -390,11 +414,15 @@ pub async fn refresh_session(
     if now >= session.last_renewed_at + SESSION_IDLE_LIMIT_SECONDS {
         return Err(end(&app_state, &session, Ended::Idle).await?);
     }
-    let Some(record) = app_state.db_store.get_user_by_id(&session.user_id).await? else {
+    let Some(record) = app_state
+        .db_store
+        .get_user_for_mint(&session.user_id)
+        .await?
+    else {
         return Err(end(&app_state, &session, Ended::AccountDeleted).await?);
     };
 
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = crate::oidc::AuthenticatedUser::person(&record);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
     let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
     mint_and_rotate(
@@ -459,10 +487,16 @@ pub(crate) async fn mint_and_rotate(
                 .with_arkavo_facts_id(&id)
                 .with_arkavo_age_shared(session.age_range_tdf.is_some());
         }
-        let token = crate::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+        let token = app_state
+            .token_signers
+            .mint_cwt(&claims)
+            .await
             .map_err(|e| {
                 error!("Session {} renewal mint failed: {e}", session.session_id);
-                SessionError::Internal
+                match e {
+                    authnz_rs::cwt::CwtError::SignerUnavailable => SessionError::SignerUnavailable,
+                    _ => SessionError::Internal,
+                }
             })?;
 
         let (credential, hash) = new_credential(generation + 1)?;

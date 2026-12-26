@@ -57,6 +57,7 @@ From 0.31.0 identity reads the route (#148, [owner-kas-routes.md](owner-kas-rout
 | 404 | `{"error":"unknown_route"}` | from 0.31.0: the route was never registered ([owner-kas-routes.md](owner-kas-routes.md)) |
 | 410 | `{"error":"route_retired"}` | from 0.31.0: the owner turned sharing off, or its account is not live |
 | 500 | `{"error":"server_error"}` | the account, the route or the route owner's account could not be read, the stored bundle could not be parsed, or signing failed |
+| 503 | `{"error":"signing_unavailable"}`, `Retry-After` | the token key could not sign, or identity could not yet check the token sent (#208); send again after `Retry-After` |
 
 Every response is `Cache-Control: no-store`. The 400s are decided before the
 account is read. The rate limit is per account and in process. The app mints

@@ -24,14 +24,18 @@ pub(crate) fn patreon_off() -> PatreonState {
 
 /// The agent plane's routes plus the deletion endpoints.
 fn router(p: &Plane) -> Router {
-    crate::agent_plane_tests::router(p.state.clone()).merge(
+    router_for(&p.state)
+}
+
+fn router_for(state: &crate::AppState) -> Router {
+    crate::agent_plane_tests::router(state.clone()).merge(
         Router::new()
             .route("/account", delete(crate::account::delete_account))
             .route(
                 "/account/deletions/:id",
                 get(crate::account::get_deletion_status),
             )
-            .layer(Extension(p.state.clone()))
+            .layer(Extension(state.clone()))
             .layer(Extension(patreon_off()))
             .layer(Extension(crate::apple_tokens::AppleTokens::disabled())),
     )
@@ -77,6 +81,8 @@ fn binding(device_id: &str, user_id: Uuid) -> DeviceBinding {
         counter: 0,
         app_id: "app".into(),
         app_env: Some(crate::device_check::AppEnv::Production),
+        key_policy_verified: false,
+        validation_category: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -268,6 +274,7 @@ async fn deletion_needs_a_fresh_passkey_auth_token() {
         None,
         crate::cwt::cnf_from_ed25519(&[7u8; 32], b"kid"),
     )
+    .await
     .unwrap();
     let (st, body) = delete_account(&app, &registration).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
@@ -280,8 +287,9 @@ async fn deletion_needs_a_fresh_passkey_auth_token() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // An account that never existed.
-    let ghost =
-        crate::authn::mint_auth_token(&p.state, &Uuid::new_v4(), false, None, None).unwrap();
+    let ghost = crate::authn::mint_auth_token(&p.state, &Uuid::new_v4(), false, None, None)
+        .await
+        .unwrap();
     let (st, body) = delete_account(&app, &ghost).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
 
@@ -466,6 +474,7 @@ async fn oidc_refuses_a_deleted_accounts_tokens() {
         }),
         None,
     )
+    .await
     .unwrap();
     let userinfo = |token: String| {
         let (state, oidc) = (p.state.clone(), oidc.clone());
@@ -592,6 +601,36 @@ async fn sweep_frees_the_subscription_for_another_account() {
     assert_eq!(p.store.app_store_link_owner(&otid).await.unwrap(), Some(b));
 }
 
+/// #195: a key is bound once. Neither the same account (a re-attest, which
+/// used to reset the counter) nor another account may bind it again, but an
+/// SDK retry of the same put is not refused.
+#[tokio::test]
+async fn a_bound_key_is_never_bound_again() {
+    let Some(p) = Plane::new().await else { return };
+    let (uid, _) = p.user(&[]).await;
+    let (other, _) = p.user(&[]).await;
+    let key = format!("dev-once-{}", Uuid::new_v4().simple());
+    let first = binding(&key, uid);
+    p.store.create_device_binding(&first).await.unwrap();
+    // The same item again: what a retry after a landed put sends.
+    p.store.create_device_binding(&first).await.unwrap();
+    p.store.update_device_counter(&key, 3, 0).await.unwrap();
+
+    let mut reattest = binding(&key, uid);
+    reattest.created_at = first.created_at + 1;
+    reattest.updated_at = reattest.created_at;
+    let mut elsewhere = binding(&key, other);
+    elsewhere.created_at = first.created_at;
+    for refused in [reattest, elsewhere] {
+        assert!(matches!(
+            p.store.create_device_binding(&refused).await,
+            Err(crate::db::DynamoDBError::DeviceBindingConflict)
+        ));
+    }
+    let stored = p.store.get_device_binding(&key).await.unwrap().unwrap();
+    assert_eq!((stored.user_id, stored.counter), (uid, 3));
+}
+
 /// #114: a binding stores its App Attest environment, and one written
 /// before it was stored (no `app_env` attribute) still reads, as `None`.
 #[tokio::test]
@@ -620,4 +659,361 @@ async fn a_device_binding_keeps_its_app_environment() {
     let read = p.store.get_device_binding(&legacy).await.unwrap().unwrap();
     assert_eq!(read.app_env, None);
     assert_eq!(read.app_id, "app");
+}
+
+/// The client goes away once the account is gone but before the answer: the
+/// handler is dropped, and the deletion still runs to its end.
+#[tokio::test]
+async fn a_client_that_disconnects_leaves_no_deletion_without_its_sweep() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[READ]).await;
+    let agent = fresh_agent();
+    let did = crate::agent_plane_tests::did_key(&agent);
+    let (st, body) = p
+        .authorize(("X-Auth-Token", &cwt), authorize_body(&agent, "", false))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    // `select!` drops the request as soon as the tombstone is there.
+    tokio::select! {
+        _ = delete_account(&app, &cwt) => {}
+        _ = async {
+            while p.store.get_account_deletion(&uid).await.unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+
+    let revoked = async {
+        loop {
+            let agent = p.store.get_agent_delegation(&did).await.unwrap().unwrap();
+            if agent.revoked_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), revoked)
+        .await
+        .expect("the deletion must go on without its client");
+    assert!(crate::account::sweep_is_scheduled(&uid));
+}
+
+/// The process that accepted the deletion stopped before its sweep: a
+/// retried request schedules it, and only one.
+#[tokio::test]
+async fn a_retried_deletion_schedules_a_sweep_that_was_lost() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[READ]).await;
+    let id = format!("{uid}.{}", "a".repeat(32));
+    p.store
+        .tombstone_account(&uid, &id, None, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    assert!(!crate::account::sweep_is_scheduled(&uid));
+
+    for _ in 0..2 {
+        let (st, body) = delete_account(&app, &cwt).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["deletion_id"], id);
+    }
+    assert!(crate::account::sweep_is_scheduled(&uid));
+
+    // A finished one is only reported.
+    let (done, cwt) = p.user(&[READ]).await;
+    p.store
+        .tombstone_account(&done, &format!("{done}.{}", "b".repeat(32)), None, 1)
+        .await
+        .unwrap();
+    p.store.complete_account_deletion(&done, 2).await.unwrap();
+    let (st, body) = delete_account(&app, &cwt).await;
+    assert_eq!(
+        (st, &body["status"]),
+        (StatusCode::ACCEPTED, &"completed".into())
+    );
+    assert!(!crate::account::sweep_is_scheduled(&done));
+}
+
+// --------- The market's deletion signal (owner decision 2026-12-24) ---------
+
+use crate::account::{SignalTiming, market_signal_is_scheduled, schedule_market_signal};
+use crate::db::MarketSignal;
+use crate::market::deletion::stand_in::{Market, token};
+use std::sync::Arc;
+
+/// Fast tries: none of the 20 minutes, 10 ms between tries.
+fn quick(give_up: i64) -> SignalTiming {
+    SignalTiming {
+        delay: 0,
+        gap: |_| std::time::Duration::from_millis(10),
+        give_up,
+    }
+}
+
+/// A live account tombstoned as if deleted at `deleted_at`.
+async fn tombstoned_at(p: &Plane, deleted_at: i64) -> crate::db::AccountDeletion {
+    let (uid, _) = p.user(&[]).await;
+    let id = format!("{uid}.{}", "0".repeat(32));
+    match p
+        .store
+        .tombstone_account(&uid, &id, None, deleted_at)
+        .await
+        .unwrap()
+    {
+        crate::db::Tombstoned::Created(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Wait for a signal task, failing rather than hanging if it never ends.
+async fn finished(task: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the signal task ended")
+        .unwrap();
+}
+
+async fn signal_of(p: &Plane, uid: &Uuid) -> Option<MarketSignal> {
+    p.store
+        .get_account_deletion(uid)
+        .await
+        .unwrap()
+        .unwrap()
+        .market_signal
+}
+
+#[tokio::test]
+async fn deleting_an_account_schedules_the_market_signal_when_it_is_on() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(204).await;
+    let mut on = p.state.clone();
+    on.market = Arc::new(Some(market.source(Some(&token()))));
+    let app = router_for(&on);
+
+    let (uid, cwt) = p.user(&[]).await;
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(market_signal_is_scheduled(&uid));
+    // Not before the 20 minutes: nothing sent, nothing recorded.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(market.calls_for(&uid), 0);
+    assert_eq!(signal_of(&p, &uid).await, None);
+    // A retried request finds it scheduled already.
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(market_signal_is_scheduled(&uid));
+
+    // Without its token the signal is off.
+    let mut off = p.state.clone();
+    off.market = Arc::new(Some(market.source(None)));
+    let (uid, cwt) = p.user(&[]).await;
+    let (st, _) = delete_account(&router_for(&off), &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert!(!market_signal_is_scheduled(&uid));
+}
+
+#[tokio::test]
+async fn the_market_is_told_until_it_answers_204() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(204).await;
+    market.then_answer(&[503, 401]);
+    let source = Arc::new(Some(market.source(Some(&token()))));
+    let d = tombstoned_at(&p, chrono::Utc::now().timestamp()).await;
+    let listed = |p: &Plane, uid: Uuid| {
+        let store = p.store.clone();
+        async move {
+            store
+                .list_unsignalled_deletions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.user_id == uid)
+        }
+    };
+    assert!(
+        listed(&p, d.user_id).await,
+        "a fresh tombstone is still to be told"
+    );
+
+    let task = schedule_market_signal(p.store.clone(), source.clone(), &d, quick(7 * 86400))
+        .expect("scheduled");
+    finished(task).await;
+    assert_eq!(market.calls_for(&d.user_id), 3);
+    assert_eq!(signal_of(&p, &d.user_id).await, Some(MarketSignal::Sent));
+    assert!(!market_signal_is_scheduled(&d.user_id));
+    assert!(!listed(&p, d.user_id).await, "told: not listed at startup");
+    // A second record (another instance) changes nothing.
+    p.store
+        .record_market_signal(&d.user_id, MarketSignal::Abandoned, 0)
+        .await
+        .unwrap();
+    assert_eq!(signal_of(&p, &d.user_id).await, Some(MarketSignal::Sent));
+
+    // Told once: never again.
+    let told = p
+        .store
+        .get_account_deletion(&d.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(schedule_market_signal(p.store.clone(), source, &told, quick(7 * 86400)).is_none());
+}
+
+#[tokio::test]
+async fn the_market_signal_gives_up_after_its_time_and_says_so() {
+    let Some(p) = Plane::new().await else { return };
+    let market = Market::answering(503).await;
+    let source = Arc::new(Some(market.source(Some(&token()))));
+    let now = chrono::Utc::now().timestamp();
+    let d = tombstoned_at(&p, now - 3600).await;
+
+    let task = schedule_market_signal(p.store.clone(), source, &d, quick(3600)).expect("scheduled");
+    finished(task).await;
+    assert_eq!(market.calls_for(&d.user_id), 1);
+    assert_eq!(
+        signal_of(&p, &d.user_id).await,
+        Some(MarketSignal::Abandoned)
+    );
+}
+
+#[tokio::test]
+async fn deletions_from_before_the_signal_get_one_call_each_in_turn() {
+    let Some(p) = Plane::new().await else { return };
+    let month_ago = chrono::Utc::now().timestamp() - 30 * 86400;
+    let (a, b) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    let market = Market::answering(503).await;
+
+    // The market is down: the first call fails and stops the rest; nothing
+    // is recorded, so the next startup tries again.
+    let source = Arc::new(market.source(Some(&token())));
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [a.clone(), b.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls().len(), 1);
+    assert_eq!(market.calls_for(&a.user_id), 1);
+    assert_eq!(signal_of(&p, &a.user_id).await, None);
+    assert_eq!(signal_of(&p, &b.user_id).await, None);
+
+    // Up again: one call each, both recorded.
+    market.always_answer(204);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [a.clone(), b.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&a.user_id), 2);
+    assert_eq!(market.calls_for(&b.user_id), 1);
+    assert_eq!(signal_of(&p, &a.user_id).await, Some(MarketSignal::Sent));
+    assert_eq!(signal_of(&p, &b.user_id).await, Some(MarketSignal::Sent));
+
+    // A 404 is that account's alone: skipped, unmarked, and the next goes on.
+    let (c, e) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[404]);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [c.clone(), e.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&c.user_id), 1);
+    assert_eq!(market.calls_for(&e.user_id), 1);
+    assert_eq!(signal_of(&p, &c.user_id).await, None);
+    assert_eq!(signal_of(&p, &e.user_id).await, Some(MarketSignal::Sent));
+
+    // A 429 is the market's limit: the same account goes again after its
+    // Retry-After, and the pass goes on.
+    let (f, g) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[429]);
+    let started = std::time::Instant::now();
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [f.clone(), g.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+    assert_eq!(market.calls_for(&f.user_id), 2);
+    assert_eq!(market.calls_for(&g.user_id), 1);
+    assert_eq!(signal_of(&p, &f.user_id).await, Some(MarketSignal::Sent));
+    assert_eq!(signal_of(&p, &g.user_id).await, Some(MarketSignal::Sent));
+    // A limit that never lifts stops the pass like an outage: ten 429s in a
+    // row, then the rest waits for the next start.
+    let (h, j) = (
+        tombstoned_at(&p, month_ago).await,
+        tombstoned_at(&p, month_ago).await,
+    );
+    market.then_answer(&[429; 10]);
+    finished(tokio::spawn({
+        let (store, source, due) = (p.store.clone(), source.clone(), [h.clone(), j.clone()]);
+        async move { crate::account::signal_earlier(&store, &source, &due).await }
+    }))
+    .await;
+    assert_eq!(market.calls_for(&h.user_id), 10);
+    assert_eq!(market.calls_for(&j.user_id), 0);
+    assert_eq!(signal_of(&p, &h.user_id).await, None);
+}
+
+/// The catalog node's deletion job (docs/account-deletion-lookup.md) reads
+/// `user_id` (S) and `deleted_at` (N) by `GetItem`. A contract: renaming
+/// either, retyping it, or leaving `deleted_at` off a deleted account fails
+/// here.
+#[tokio::test]
+async fn the_deletion_jobs_lookup_reads_two_attributes() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let (uid, cwt) = p.user(&[]).await;
+    let names =
+        |item: &std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>| {
+            let mut n: Vec<_> = item.keys().cloned().collect();
+            n.sort();
+            n
+        };
+
+    // Live: the row is found, without `deleted_at`.
+    let live = p.store.deletion_job_lookup(&uid).await.expect("a live row");
+    assert_eq!(names(&live), ["user_id"]);
+    assert_eq!(
+        live["user_id"].as_s().unwrap(),
+        &uid.hyphenated().to_string()
+    );
+
+    let before = chrono::Utc::now().timestamp();
+    let (st, body) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let after = chrono::Utc::now().timestamp();
+
+    // Deleted: `deleted_at` is there, a number, at once and after the sweep.
+    for step in ["accepted", "completed"] {
+        if step == "completed" {
+            p.store
+                .complete_account_deletion(&uid, after)
+                .await
+                .unwrap();
+        }
+        let gone = p
+            .store
+            .deletion_job_lookup(&uid)
+            .await
+            .expect("the tombstone");
+        assert_eq!(names(&gone), ["deleted_at", "user_id"], "{step}");
+        let id = gone["user_id"].as_s().unwrap();
+        assert_eq!(id, &uid.to_string(), "{step}");
+        assert_eq!(id, &id.to_lowercase(), "{step}: lowercase");
+        let at: i64 = gone["deleted_at"].as_n().unwrap().parse().unwrap();
+        assert!((before..=after).contains(&at), "{step}: {at}");
+    }
+
+    // Never an account: no item.
+    assert!(p.store.deletion_job_lookup(&Uuid::new_v4()).await.is_none());
 }

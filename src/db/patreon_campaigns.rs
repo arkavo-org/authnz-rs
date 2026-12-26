@@ -7,7 +7,7 @@
 //! campaign, removed when it no longer does. The conditional put keeps one
 //! account per campaign: a second account claiming it is refused (logged by
 //! the caller) and its patrons get no `creator_sub` for it. Account deletion
-//! removes it with the account's other links (`delete_identity_links_of`).
+//! removes it with the account's other links (`clear_identity_links_of`).
 //! No sign-in path reads it.
 
 use super::agent_state::{classify, n, s};
@@ -22,7 +22,7 @@ pub(crate) const PATREON_CAMPAIGN_PROVIDER: &str = "patreon-campaign";
 /// BatchGetItem's limit on keys per request.
 const BATCH_GET_MAX_KEYS: usize = 100;
 
-fn link_pk(campaign_id: &str) -> String {
+pub(super) fn campaign_link_pk(campaign_id: &str) -> String {
     format!("{PATREON_CAMPAIGN_PROVIDER}#{campaign_id}")
 }
 
@@ -40,7 +40,7 @@ impl DynamoDBStore {
             .client
             .update_item()
             .table_name(table)
-            .key("link_pk", s(&link_pk(campaign_id)))
+            .key("link_pk", s(&campaign_link_pk(campaign_id)))
             .update_expression(
                 "SET user_id = :uid, provider = :p, subject = :sub, \
                  linked_at = if_not_exists(linked_at, :now)",
@@ -73,7 +73,7 @@ impl DynamoDBStore {
             .client
             .delete_item()
             .table_name(table)
-            .key("link_pk", s(&link_pk(campaign_id)))
+            .key("link_pk", s(&campaign_link_pk(campaign_id)))
             .condition_expression("user_id = :uid")
             .expression_attribute_values(":uid", s(&user_id.to_string()))
             .send()
@@ -104,7 +104,10 @@ impl DynamoDBStore {
         for chunk in unique.chunks(BATCH_GET_MAX_KEYS) {
             let mut keys = KeysAndAttributes::builder();
             for cid in chunk {
-                keys = keys.keys(HashMap::from([("link_pk".to_string(), s(&link_pk(cid)))]));
+                keys = keys.keys(HashMap::from([(
+                    "link_pk".to_string(),
+                    s(&campaign_link_pk(cid)),
+                )]));
             }
             let mut request = HashMap::from([(
                 table.clone(),

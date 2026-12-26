@@ -21,7 +21,12 @@ struct Harness {
 }
 
 fn harness(r: &Registered) -> Harness {
-    let state = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    harness_with(crate::test_helpers::build_test_app_state_with_store(
+        r.ceremony.store.clone(),
+    ))
+}
+
+fn harness_with(state: AppState) -> Harness {
     let app = Router::new()
         .route(
             "/passkeys/credential-attestation",
@@ -122,6 +127,11 @@ async fn an_account_gets_an_attestation_of_its_own_passkey() {
         .unwrap();
     let (x, y) = coordinates(&user.credentials[0]);
     assert_eq!((a.x.to_vec(), a.y.to_vec()), (x, y), "the stored key");
+    assert_eq!(
+        a.handle.as_deref(),
+        Some(user.handle.as_str()),
+        "the account's permanent handle, in protected-header label 15"
+    );
 
     let (st, cache, body) = h.status(&id).await;
     assert_eq!(st, StatusCode::OK);
@@ -134,6 +144,37 @@ async fn an_account_gets_an_attestation_of_its_own_passkey() {
     // On demand, as often as asked.
     let (st, _) = h.attest(&h.auth_token(&r), &id).await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_canary_s_attestation_is_ml_dsa_87_and_a_failed_signature_is_503() {
+    use crate::test_helpers::{Canary, ML_DSA_87, alg_and_kid, with_canary};
+    let Some(r) = registered_account(&unique_name()).await else {
+        return;
+    };
+    let base = crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone());
+    let (up, kid) = with_canary(base.clone(), &[r.user_id], &[], Canary::Up);
+    let h = harness_with(up);
+    let (st, body) = h.attest(&h.auth_token(&r), &cred_b64(&r)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let attestation = body["attestation"].as_str().unwrap();
+    assert_eq!(alg_and_kid(attestation), (ML_DSA_87, kid));
+    let bytes = URL_SAFE_NO_PAD.decode(attestation).unwrap();
+    let a = credential_attestation::verify(&bytes, &h.state.cwt_keys).unwrap();
+    assert_eq!(a.sub, r.user_id.to_string());
+
+    let (down, _) = with_canary(
+        crate::test_helpers::build_test_app_state_with_store(r.ceremony.store.clone()),
+        &[r.user_id],
+        &[],
+        Canary::Down,
+    );
+    let h = harness_with(down);
+    let (st, body) = h.attest(&h.auth_token(&r), &cred_b64(&r)).await;
+    assert_eq!(
+        (st, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("signing_unavailable"))
+    );
 }
 
 #[tokio::test]
@@ -169,7 +210,7 @@ async fn only_a_passkey_auth_cwt_for_the_credential_s_own_account_is_accepted() 
 }
 
 #[tokio::test]
-async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
+async fn a_deleted_account_s_passkey_is_unknown_and_its_record_is_kept() {
     let Some(r) = registered_account(&unique_name()).await else {
         return;
     };
@@ -195,11 +236,11 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
         .unwrap()
         .deleted_at;
 
-    // Revoked from the tombstone on, before the sweep.
-    let revoked = json!({ "sub": r.user_id.to_string(), "revoked": true, "revokedAt": deleted_at });
+    // Unknown from the tombstone on, before the sweep: 404 names no account.
     let (st, _, body) = h.status(&id).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, revoked);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "unknown_credential");
+    assert!(body.get("sub").is_none());
     let (st, _) = h.attest(&h.auth_token(&r), &id).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
@@ -213,8 +254,8 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
     .await
     .unwrap();
     let (st, _, body) = h.status(&id).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, revoked);
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(body.get("sub").is_none());
     let row = r
         .ceremony
         .store
@@ -223,4 +264,5 @@ async fn deleting_the_account_revokes_its_passkeys_and_keeps_the_record() {
         .unwrap()
         .expect("the index row is kept");
     assert_eq!(row.revoked_at, Some(deleted_at));
+    assert!(row.revoked && row.account_deleted);
 }

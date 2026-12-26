@@ -193,7 +193,9 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
 
     // Passkey auth CWT.
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&auth), "auth CWT must carry it");
 
@@ -210,6 +212,7 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
             }),
             None,
         )
+        .await
         .unwrap(),
     );
     assert!(has_publish(&access), "access token must carry it");
@@ -229,11 +232,15 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
         counter: 1,
         app_id: "app".into(),
         app_env: Some(crate::device_check::AppEnv::Production),
+        key_policy_verified: false,
+        validation_category: None,
         created_at: now,
         updated_at: now,
     };
     let dc = decode(
-        &crate::device_check::mint_assertion_token(&f.state, &binding, Some(&user), now).unwrap(),
+        &crate::device_check::mint_assertion_token(&f.state, &binding, Some(&user), now)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&dc), "DeviceCheck CWT must carry it");
 
@@ -241,6 +248,7 @@ async fn qualifying_creator_gets_publish_on_auth_access_and_devicecheck_not_regi
     let cnf = crate::cwt::cnf_from_ed25519(&[5u8; 32], b"kid");
     let reg = decode(
         &crate::authn::mint_registration_token(&f.state, &f.user_id, Some(&user), None, cnf)
+            .await
             .unwrap(),
     );
     assert!(!has_publish(&reg), "registration token must not carry it");
@@ -265,7 +273,9 @@ async fn suspension_withholds_publish_until_lifted() {
     // Membership is still reported; only the derived entitlement is withheld.
     assert!(user.patreon.is_some());
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(!has_publish(&auth));
 
@@ -298,7 +308,9 @@ async fn the_publisher_campaign_owner_publishes_unless_suspended() {
         vec![ENTITLEMENT_CREATOR_PUBLISH.to_string()]
     );
     let auth = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
     assert!(has_publish(&auth), "auth CWT must carry it");
 
@@ -375,6 +387,7 @@ mod app_store_source {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: signed,
+            will_renew: None,
         }
     }
 
@@ -422,7 +435,9 @@ mod app_store_source {
                 .contains(&ENTITLEMENT_CREATOR_PUBLISH.to_string())
         );
         let auth = decode(
-            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+                .await
+                .unwrap(),
         );
         assert!(has_publish(&auth));
     }
@@ -582,6 +597,56 @@ mod app_store_source {
         assert!(f.derived().await.is_empty());
     }
 
+    /// A mint reads the account row once: what decides the derived
+    /// entitlements comes with it, and decides them as a second read would.
+    #[tokio::test]
+    async fn a_mint_reads_the_account_row_once() {
+        let Some(mut f) = Fixture::new().await else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        put(
+            &f,
+            &record(&unique_otid(), Environment::Production, now + 3600, now),
+            GraceUpdate::Keep,
+        )
+        .await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        f.state.db_store = Arc::new(f.store.counting_get_items(reads.clone()));
+        f.state.app_store = Arc::new(Some(AppStoreConfig::for_tests(Vec::new())));
+        f.state.publisher = Arc::new(None);
+        let person = async || {
+            let row = f.state.db_store.get_user_for_mint(&f.user_id).await;
+            AuthenticatedUser::person(&row.unwrap().unwrap())
+        };
+
+        let user = person().await;
+        let claims = crate::oidc::arkavo_user_claims(&f.state, &f.patreon, &user).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(claims, f.claims().await);
+        let publish = crate::constants::ENTITLEMENT_CREATOR_PUBLISH;
+        assert!(claims.derived_entitlements.iter().any(|e| e == publish));
+
+        // The registration token's claims decide nothing derived.
+        reads.store(0, Ordering::SeqCst);
+        let stored =
+            crate::oidc::registration_user_claims(&f.state, &f.patreon, &f.webauthn_user()).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(stored, claims.stored_only());
+
+        // A suspension is in the same row.
+        f.suspend().await;
+        let user = person().await;
+        let claims = crate::oidc::arkavo_user_claims(&f.state, &f.patreon, &user).await;
+        assert_eq!(claims, f.claims().await);
+        assert!(!claims.derived_entitlements.iter().any(|e| e == publish));
+
+        // What the row held is never stored with a code.
+        assert!(user.publishing.is_some());
+        let stored = serde_json::to_string(&user).unwrap();
+        assert!(!stored.contains("suspension"), "{stored}");
+    }
+
     #[tokio::test]
     async fn neither_source_configured_does_no_read() {
         let Some(mut f) = Fixture::new().await else {
@@ -704,7 +769,9 @@ async fn suspension_endpoint_auth_set_lift_and_audit_fields() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let user_cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None).unwrap();
+    let user_cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None)
+        .await
+        .unwrap();
     let (s, _) = send(
         &app,
         req("PUT", f.user_id, Some(&user_cwt), Some(body.clone())),
@@ -821,8 +888,9 @@ async fn publish_is_never_delegable_to_an_agent() {
     };
     // The owner's auth CWT does carry it...
     let user = f.claims().await;
-    let cwt =
-        crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+        .await
+        .unwrap();
     assert!(has_publish(&decode(&cwt)));
     // ...but authorize delegates from the stored list, which never holds it.
     let app = crate::agent_plane_tests::router(f.state.clone());
@@ -860,6 +928,12 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
     // Another account's creator value (#117): holding it would open that
     // creator's content.
     let others_creator = crate::constants::creator_entitlement(&Uuid::new_v4());
+    // The official value (#191): the platform grants it, never identity.
+    let official = format!(
+        "{}value/{}",
+        crate::constants::OFFICIAL_ATTRIBUTE,
+        f.user_id
+    );
     // A row written before validate_fqns refused the FQNs.
     f.store
         .put_user_entitlements(
@@ -869,6 +943,7 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
                 publish.clone(),
                 campaign.clone(),
                 others_creator.clone(),
+                official.clone(),
             ],
         )
         .await
@@ -913,28 +988,33 @@ async fn a_stored_copy_is_never_emitted_or_delegated() {
     );
 
     // And it cannot be delegated.
-    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None).unwrap();
+    let cwt = crate::authn::mint_auth_token(&f.state, &f.user_id, false, None, None)
+        .await
+        .unwrap();
     let app = crate::agent_plane_tests::router(f.state.clone());
-    let a = fresh_agent();
-    let mut body = authorize_body(&a, "", false);
-    body["entitlements"] = json!([publish]);
-    let (st, _) = send(
-        &app,
-        Request::post("/agents/authorize")
-            .header("X-Auth-Token", &cwt)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert!(
-        f.store
-            .get_agent_delegation(&did_key(&a))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    for fqn in [publish, official] {
+        let a = fresh_agent();
+        let mut body = authorize_body(&a, "", false);
+        body["entitlements"] = json!([fqn]);
+        let (st, _) = send(
+            &app,
+            Request::post("/agents/authorize")
+                .header("X-Auth-Token", &cwt)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{fqn}");
+        assert!(
+            f.store
+                .get_agent_delegation(&did_key(&a))
+                .await
+                .unwrap()
+                .is_none(),
+            "{fqn}"
+        );
+    }
 }
 
 /// `GET /entities` shows a person as a fresh mint would: the same
@@ -947,7 +1027,9 @@ async fn entities_person_is_the_fresh_mint_view() {
     };
     let user = f.claims().await;
     let token = decode(
-        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+        &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+            .await
+            .unwrap(),
     );
 
     let app = Router::new()
@@ -1058,6 +1140,7 @@ mod online_play_source {
             bundle_id: "com.example.game".into(),
             app_apple_id: 4_242,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production, Environment::Sandbox].into(),
         });
         cfg
@@ -1088,6 +1171,7 @@ mod online_play_source {
             grace_expires_at: None,
             revoked_at: None,
             last_signed_at: Utc::now().timestamp(),
+            will_renew: None,
         };
         let out = f
             .store
@@ -1209,7 +1293,9 @@ mod online_play_source {
 
         // The 1 h passkey auth CWT carries it.
         let auth = decode(
-            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None).unwrap(),
+            &crate::authn::mint_auth_token(&f.state, &f.user_id, false, Some(&user), None)
+                .await
+                .unwrap(),
         );
         assert!(has_pass(&auth));
         assert!(auth.exp - auth.iat <= 3600);
@@ -1218,6 +1304,7 @@ mod online_play_source {
         let cnf = crate::cwt::cnf_from_ed25519(&[5u8; 32], b"kid");
         let reg = decode(
             &crate::authn::mint_registration_token(&f.state, &f.user_id, Some(&user), None, cnf)
+                .await
                 .unwrap(),
         );
         assert!(!has_pass(&reg));
@@ -1294,6 +1381,7 @@ mod paths {
                     grace_expires_at: None,
                     revoked_at: None,
                     last_signed_at: now,
+                    will_renew: None,
                 })
                 .into_iter()
                 .collect(),
@@ -1312,6 +1400,7 @@ mod paths {
             bundle_id: "com.example.game".into(),
             app_apple_id: 4_242,
             products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+            creator_access_prefix: None,
             environments: [Environment::Production].into(),
         });
         app_state.app_store = Arc::new(Some(cfg));

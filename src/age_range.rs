@@ -147,6 +147,9 @@ pub enum AgeRangeError {
     ServiceUnavailable(String),
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for AgeRangeError {
@@ -157,12 +160,17 @@ impl IntoResponse for AgeRangeError {
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             Self::ServiceUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
         let body = serde_json::json!({
             "error": code,
             "error_description": self.to_string(),
         });
-        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+        let response = (status, [(header::CACHE_CONTROL, "no-store")], Json(body));
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -453,7 +461,7 @@ pub async fn submit_age_range(
     }
     // The last refusals before the writes: a deleted account or a sealing
     // failure spends no counter and stores nothing.
-    let Some(record) = app_state.db_store.get_user_by_id(&user_id).await? else {
+    let Some(record) = app_state.db_store.get_user_for_mint(&user_id).await? else {
         return Err(AgeRangeError::Unauthorized("account does not exist".into()));
     };
     let age_range_tdf = sealer
@@ -487,7 +495,7 @@ pub async fn submit_age_range(
         return Err(AgeRangeError::Forbidden("session not found".into()));
     }
 
-    let user = crate::oidc::AuthenticatedUser::webauthn(record.user_id, record.entitlements);
+    let user = crate::oidc::AuthenticatedUser::person(&record);
     let arkavo_user = crate::oidc::arkavo_user_claims_rechecking(&app_state, &patreon, &user).await;
     let location = app_state.lookup_location(peer.map(|ConnectInfo(a)| a));
     let asserted_at = authnz_rs::cwt::passkey_assertion_time(&caller_claims);
@@ -522,10 +530,16 @@ pub async fn submit_age_range(
             .with_arkavo_age_shared(true);
     }
 
-    let token_bytes = authnz_rs::cwt::mint(&claims, &app_state.cwt_signing_key, &app_state.cwt_kid)
+    let token_bytes = app_state
+        .token_signers
+        .mint_cwt(&claims)
+        .await
         .map_err(|e| {
             error!("Failed to mint passkey CWT after age-range update for {user_id}: {e}");
-            AgeRangeError::Internal
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => AgeRangeError::SignerUnavailable,
+                _ => AgeRangeError::Internal,
+            }
         })?;
 
     // Privacy: never log the age answer, bracket, declaration, or region.

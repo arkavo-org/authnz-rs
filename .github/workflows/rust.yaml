@@ -12,7 +12,7 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # The identity-link tests (src/db.rs, src/identity.rs, src/google_signin.rs)
+    # The identity-link tests (src/db.rs, src/identity.rs, src/oidc.rs)
     # exercise real DynamoDB writes and reads. Without an endpoint they skip
     # silently, so the link-only resolution path would go untested.
     services:

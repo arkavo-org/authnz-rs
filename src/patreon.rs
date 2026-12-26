@@ -560,7 +560,7 @@ pub async fn build_kms_sealer() -> Option<TokenSealer> {
     let key_id = env::var("PATREON_KMS_KEY_ID")
         .ok()
         .filter(|s| !s.is_empty())?;
-    let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let config = crate::db::aws_config().await;
     let client = aws_sdk_kms::Client::new(&config);
     Some(TokenSealer::Kms { client, key_id })
 }
@@ -630,6 +630,9 @@ pub enum PatreonError {
     Db(String),
     #[error("Patreon identity already linked to a different arkavo user")]
     LinkConflict,
+    /// Another link or unlink of the same account landed first.
+    #[error("the account's Patreon link changed meanwhile")]
+    Superseded,
     #[allow(dead_code)]
     #[error("Internal error: {0}")]
     Internal(String),
@@ -638,7 +641,9 @@ pub enum PatreonError {
 impl IntoResponse for PatreonError {
     fn into_response(self) -> Response {
         let status = match &self {
-            PatreonError::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
+            PatreonError::NotConfigured | PatreonError::Superseded => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             PatreonError::InvalidRedirectUri | PatreonError::InvalidGrant => {
                 StatusCode::BAD_REQUEST
             }
@@ -669,6 +674,7 @@ impl IntoResponse for PatreonError {
             PatreonError::LinkConflict => {
                 "Patreon identity already linked to a different arkavo user"
             }
+            PatreonError::Superseded => "the account's Patreon link changed meanwhile; link again",
             PatreonError::Api(_) => "upstream Patreon request failed",
             PatreonError::Unauthorized => "Patreon rejected the access token",
             PatreonError::Kms(_) | PatreonError::Crypto(_) | PatreonError::Db(_) => {
@@ -750,16 +756,17 @@ pub struct LinkResponse {
 /// - 200 on success (or idempotent re-link to the same user).
 /// - 409 if this Patreon account is already linked to a *different* arkavo
 ///   user (cross-account-hijack guard).
+/// - 429 with `Retry-After` after [`PATREON_LINKS_PER_MINUTE`] links of one
+///   account in a minute.
 /// - 502 if Patreon's token / identity endpoint rejects the exchange.
-/// - 503 if Patreon support is not configured on this deployment.
+/// - 503 if Patreon support is not configured on this deployment, or if the
+///   account's link changed meanwhile. The code is spent: start again.
 pub async fn patreon_link_handler(
     Extension(app_state): Extension<AppState>,
     Extension(state): Extension<PatreonState>,
     headers: HeaderMap,
     Json(req): Json<LinkRequest>,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
-
     let user_id = match extract_authenticated_user_id(&app_state, &headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -782,6 +789,16 @@ pub async fn patreon_link_handler(
     let Some(client) = oauth.client_for_redirect(&req.redirect_uri) else {
         return PatreonError::InvalidRedirectUri.into_response();
     };
+
+    let now = Utc::now().timestamp();
+    if let Err(retry_after) = app_state.patreon_links.admit(&user_id, now) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+            Json(serde_json::json!({ "error": "rate_limited" })),
+        )
+            .into_response();
+    }
 
     // 1. Exchange the code for tokens.
     let tokens = match exchange_code_for_tokens(
@@ -820,8 +837,9 @@ pub async fn patreon_link_handler(
 
     let role = role_for(&campaign_id).to_string();
 
-    // The link this one replaces (#97), read before anything is claimed: its
-    // row is the only pointer to the `patreon#` and campaign rows it holds.
+    // The link this one replaces (#97): its row is the only pointer to the
+    // `patreon#` and campaign rows it holds, and the write below replaces
+    // exactly this one.
     let previous = match app_state.db_store.get_patreon_link_ref(&user_id).await {
         Ok(p) => p,
         Err(e) => {
@@ -830,121 +848,87 @@ pub async fn patreon_link_handler(
         }
     };
 
-    // 3. Persist the link. identity_links first (uniqueness check), then
-    //    patreon_tokens. Order matters: identity_links is the per-Patreon-
-    //    account guard; only after we know we own the binding do we encrypt
-    //    and store the tokens.
-    let sub_prefix = subject_prefix(&patreon_user_id);
-    match app_state
-        .db_store
-        .link_identity(user_id, crate::db::PATREON_PROVIDER, &patreon_user_id)
-        .await
+    // 3. Encrypt both tokens under one DEK in a single KMS round-trip, bound
+    //    with per-user AAD and KMS EncryptionContext.
+    let (sealed_access, sealed_refresh) = match seal_patreon_pair(
+        sealer,
+        &user_id,
+        tokens.access_token.as_bytes(),
+        tokens.refresh_token.as_bytes(),
+    )
+    .await
     {
-        Ok(()) => info!(
-            "audit identity_link outcome=linked user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
-            user_id, role, sub_prefix, client_ip
-        ),
-        Err(crate::db::DynamoDBError::LinkConflict) => {
-            warn!(
-                "audit identity_link outcome=conflict user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
-                user_id, role, sub_prefix, client_ip
-            );
-            return PatreonError::LinkConflict.into_response();
-        }
+        Ok(sealed) => sealed,
         Err(e) => {
-            error!("Failed to write identity_link for Patreon: {}", e);
-            return PatreonError::Db("identity_link_write_failed".into()).into_response();
-        }
-    }
-
-    // From here a failure gives back what this request took (#97), so it
-    // never leaves a `patreon#` row that no token row points to.
-    let stored: Result<PatreonLink, PatreonError> = async {
-        // Encrypt both tokens under one DEK in a single KMS round-trip,
-        // bound with per-user AAD and KMS EncryptionContext.
-        let now = Utc::now().timestamp();
-        let linked_at = previous
-            .as_ref()
-            .map_or(now, |p| now.max(p.linked_at.saturating_add(1)));
-        let (sealed_access, sealed_refresh) = seal_patreon_pair(
-            sealer,
-            &user_id,
-            tokens.access_token.as_bytes(),
-            tokens.refresh_token.as_bytes(),
-        )
-        .await?;
-        let link = PatreonLink {
-            user_id,
-            role: role.clone(),
-            client_id: client.client_id.clone(),
-            patreon_user_id: patreon_user_id.clone(),
-            campaign_id: campaign_id.clone(),
-            scopes: tokens.scope.clone(),
-            access_token_ct: sealed_access.ciphertext,
-            access_token_nonce: sealed_access.nonce,
-            refresh_token_ct: sealed_refresh.ciphertext,
-            refresh_token_nonce: sealed_refresh.nonce,
-            wrapped_dek: sealed_access.wrapped_dek,
-            token_expires_at: now + tokens.expires_in,
-            linked_at,
-            last_verified_at: Some(now),
-            owned_tiers: OwnedCampaignTiers::default(),
-        };
-
-        // Give up what the link being replaced points to: its row is the
-        // only pointer to them, and the conditional put below replaces it.
-        if let Some(previous) = &previous {
-            app_state
-                .db_store
-                .release_replaced_patreon_link(
-                    &user_id,
-                    previous,
-                    &link.patreon_user_id,
-                    link.campaign_id.as_deref(),
-                )
-                .await
-                .map_err(|e| {
-                    error!(
-                        "Failed to release the replaced Patreon link of user {}: {}",
-                        user_id, e
-                    );
-                    PatreonError::Db("replaced_link_release_failed".into())
-                })?;
-        }
-        // Conditional write against `previous`: if a concurrent relink or
-        // unlink changed `patreon_tokens` between our read and write, refuse
-        // and roll back via `abandon_link` so no `patreon#` row is orphaned.
-        match app_state
-            .db_store
-            .put_patreon_link_expected(&link, previous.as_ref())
-            .await
-        {
-            Ok(true) => Ok(link),
-            Ok(false) => {
-                warn!(
-                    "Concurrent Patreon relink/unlink detected for user {}; aborting link",
-                    user_id
-                );
-                Err(PatreonError::LinkConflict)
-            }
-            Err(e) => {
-                error!("Failed to persist patreon_tokens row: {}", e);
-                Err(PatreonError::Db("patreon_tokens_write_failed".into()))
-            }
-        }
-    }
-    .await;
-    let link = match stored {
-        Ok(link) => link,
-        Err(e) => {
-            abandon_link(&app_state, user_id, &patreon_user_id, previous.as_ref()).await;
+            error!("Failed to seal the Patreon tokens of user {user_id}: {e}");
             return e.into_response();
         }
     };
+    let now = Utc::now().timestamp();
+    let link = PatreonLink {
+        user_id,
+        role: role.clone(),
+        client_id: client.client_id.clone(),
+        patreon_user_id: patreon_user_id.clone(),
+        campaign_id: campaign_id.clone(),
+        scopes: tokens.scope.clone(),
+        access_token_ct: sealed_access.ciphertext,
+        access_token_nonce: sealed_access.nonce,
+        refresh_token_ct: sealed_refresh.ciphertext,
+        refresh_token_nonce: sealed_refresh.nonce,
+        wrapped_dek: sealed_access.wrapped_dek,
+        token_expires_at: now + tokens.expires_in,
+        linked_at: previous
+            .as_ref()
+            .map_or(now, |p| now.max(p.linked_at.saturating_add(1))),
+        last_verified_at: Some(now),
+        owned_tiers: OwnedCampaignTiers::default(),
+    };
+
+    // 4. Claim the Patreon account, store the tokens and give up what the
+    //    replaced link held, all or nothing.
+    let sub_prefix = subject_prefix(&patreon_user_id);
+    match app_state
+        .db_store
+        .write_patreon_link(&link, previous.as_ref())
+        .await
+    {
+        Ok(crate::db::PatreonLinkWrite::Linked) => info!(
+            "audit identity_link outcome=linked user_id={} provider=patreon role={} subject_prefix={}",
+            user_id, role, sub_prefix
+        ),
+        Ok(crate::db::PatreonLinkWrite::HeldElsewhere) => {
+            warn!(
+                "audit identity_link outcome=conflict user_id={} provider=patreon role={} subject_prefix={}",
+                user_id, role, sub_prefix
+            );
+            return PatreonError::LinkConflict.into_response();
+        }
+        Ok(crate::db::PatreonLinkWrite::Superseded) => {
+            warn!("Concurrent Patreon relink or unlink of user {user_id}; aborting link");
+            return PatreonError::Superseded.into_response();
+        }
+        Err(e) => {
+            error!("Failed to write the Patreon link of user {user_id}: {e}");
+            return PatreonError::Db("patreon_link_write_failed".into()).into_response();
+        }
+    }
 
     // The campaign it owns, for its patrons' `creator_sub` (#128). A
     // campaign the replaced link owned was given up above.
     record_campaign_owner(&app_state, user_id, None, link.campaign_id.as_deref()).await;
+    // Unlinked or relinked meanwhile: this link's campaign is not the
+    // account's to hold any more.
+    if let Some(cid) = link.campaign_id.as_deref()
+        && let Ok(current) = app_state.db_store.get_patreon_link_ref(&user_id).await
+        && current.and_then(|c| c.campaign_id).as_deref() != Some(cid)
+        && let Err(e) = app_state
+            .db_store
+            .delete_patreon_campaign_owner(cid, &user_id)
+            .await
+    {
+        warn!("Failed to give up Patreon campaign {cid} for user {user_id}: {e}");
+    }
 
     // Invalidate any cached materialization so the next access-token mint
     // picks up the freshly-linked memberships.
@@ -958,92 +942,13 @@ pub async fn patreon_link_handler(
     .into_response()
 }
 
-/// Give back what a link that failed after claiming `patreon#<sub>` took
-/// (#97), best effort: that row, which no token row points to, and the
-/// replaced link's own row, which the release may have deleted while the
-/// replaced link's token row stays. Nothing when the replaced link was the
-/// same Patreon account (it held the row already, and kept it). A
-/// campaign row the release gave up is claimed again by the next live
-/// materialization.
-async fn abandon_link(
-    app_state: &AppState,
-    user_id: Uuid,
-    patreon_user_id: &str,
-    previous: Option<&crate::db::PatreonLinkRef>,
-) {
-    if previous.is_some_and(|p| p.patreon_user_id == patreon_user_id) {
-        return;
-    }
-    let db = &app_state.db_store;
-    // Re-read the current `patreon_tokens` row before touching `identity_links`:
-    // if a concurrent link request for the same user won with `patreon_user_id`,
-    // deleting `patreon#<patreon_user_id>` would strip the winner's uniqueness
-    // guard. If a third link won, do not restore the superseded `previous` link.
-    let current = match db.get_patreon_link_ref(&user_id).await {
-        Ok(cur) => cur,
-        Err(e) => {
-            warn!(
-                "Could not verify patreon_tokens before rollback for user {}: {}; skipping link delete",
-                user_id, e
-            );
-            return;
-        }
-    };
-    if current
-        .as_ref()
-        .is_some_and(|cur| cur.patreon_user_id == patreon_user_id)
-    {
-        debug!(
-            "Concurrent Patreon link for user {} already owns subject_prefix={}; preserving identity link",
-            user_id,
-            subject_prefix(patreon_user_id)
-        );
-        return;
-    }
-    if let Err(e) = db
-        .delete_identity_link_if_owned(crate::db::PATREON_PROVIDER, patreon_user_id, &user_id)
-        .await
-    {
-        error!(
-            "Failed to give back Patreon subject_prefix={} after a failed link of user {}: {} — \
-             it 409s other accounts until this one links it again",
-            subject_prefix(patreon_user_id),
-            user_id,
-            e
-        );
-    }
-    let should_restore_previous = match (previous, current.as_ref()) {
-        (Some(prev), Some(cur)) => cur.patreon_user_id == prev.patreon_user_id,
-        _ => false,
-    };
-    if should_restore_previous
-        && let Some(previous) = previous
-        && let Err(e) = db
-            .link_identity(
-                user_id,
-                crate::db::PATREON_PROVIDER,
-                &previous.patreon_user_id,
-            )
-            .await
-    {
-        error!(
-            "Failed to restore Patreon subject_prefix={} for user {} after a failed relink: {} — \
-             its token row has no account link until it relinks or unlinks",
-            subject_prefix(&previous.patreon_user_id),
-            user_id,
-            e
-        );
-    }
-}
-
 /// `DELETE /oauth/patreon/link` (#97)
 ///
-/// Auth-required, no body. Removes the caller's Patreon link: the
-/// `patreon#<sub>` row, a creator's `patreon-campaign#<cid>` row, then the
-/// `patreon_tokens` row holding the sealed tokens (Patreon has no
-/// revocation endpoint, so this is the server's whole copy). The token row
-/// goes last because it is the only pointer to the others: a failure is a
-/// 500 that a retry finishes, and until then the link still materializes.
+/// Auth-required, no body. Removes the caller's Patreon link, all or
+/// nothing: the `patreon#<sub>` row, a creator's `patreon-campaign#<cid>`
+/// row and the `patreon_tokens` row holding the sealed tokens (Patreon has
+/// no revocation endpoint, so this is the server's whole copy). After a 500
+/// the link is whole, and a retry removes it.
 /// - 204 when removed, and when nothing was linked.
 /// - 401 for a missing or invalid token, or a deleted account.
 /// - 503 if Patreon support is not configured on this deployment.
@@ -1056,8 +961,6 @@ pub async fn patreon_unlink_handler(
     Extension(state): Extension<PatreonState>,
     headers: HeaderMap,
 ) -> Response {
-    let client_ip = client_ip_from_headers(&headers);
-
     let user_id = match extract_authenticated_user_id(&app_state, &headers) {
         Ok(id) => id,
         Err(e) => return e.into_response(),
@@ -1076,15 +979,14 @@ pub async fn patreon_unlink_handler(
 
     match app_state.db_store.unlink_patreon(&user_id).await {
         Ok(Some(link)) => info!(
-            "audit identity_link outcome=unlinked user_id={} provider=patreon role={} subject_prefix={} client_ip={}",
+            "audit identity_link outcome=unlinked user_id={} provider=patreon role={} subject_prefix={}",
             user_id,
             link.role,
-            subject_prefix(&link.patreon_user_id),
-            client_ip
+            subject_prefix(&link.patreon_user_id)
         ),
         Ok(None) => info!(
-            "audit identity_link outcome=not_linked user_id={} provider=patreon client_ip={}",
-            user_id, client_ip
+            "audit identity_link outcome=not_linked user_id={} provider=patreon",
+            user_id
         ),
         Err(e) => {
             error!("Failed to unlink Patreon for user {}: {}", user_id, e);
@@ -1394,9 +1296,9 @@ const MAX_LOCAL_CACHE_ENTRIES: usize = 10_000;
 pub struct MembershipCache {
     redis: fred::clients::RedisClient,
     local: Arc<Mutex<HashMap<String, (ArkavoPatreon, i64)>>>,
-    /// In-memory fallback for the "no Patreon link" marker (see
-    /// [`MembershipCache::mark_unlinked`]). Value is the expiry timestamp.
-    local_unlinked: Arc<Mutex<HashMap<String, i64>>>,
+    /// In-memory fallback for the "no Patreon link" and "unavailable"
+    /// markers ([`MembershipCache::mark`]), by key. Value is the expiry.
+    local_markers: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl MembershipCache {
@@ -1404,7 +1306,7 @@ impl MembershipCache {
         Self {
             redis,
             local: Arc::new(Mutex::new(HashMap::new())),
-            local_unlinked: Arc::new(Mutex::new(HashMap::new())),
+            local_markers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1414,6 +1316,10 @@ impl MembershipCache {
 
     fn unlinked_key(user_id: Uuid) -> String {
         format!("patreon:unlinked:{}", user_id)
+    }
+
+    fn unavailable_key(user_id: Uuid) -> String {
+        format!("patreon:unavailable:{user_id}")
     }
 
     pub async fn get(&self, user_id: Uuid) -> Option<ArkavoPatreon> {
@@ -1501,9 +1407,35 @@ impl MembershipCache {
     }
 
     pub async fn mark_unlinked(&self, user_id: Uuid) {
-        let key = Self::unlinked_key(user_id);
+        self.mark(
+            Self::unlinked_key(user_id),
+            PATREON_UNLINKED_CACHE_TTL_SECONDS,
+        )
+        .await;
+    }
+
+    pub async fn is_unlinked(&self, user_id: Uuid) -> bool {
+        self.is_marked(&Self::unlinked_key(user_id)).await
+    }
+
+    /// Remember that the account's link gave no snapshot, so that its next
+    /// mints do not each wait for the same failure. Still reported as
+    /// unavailable, never as "not linked".
+    async fn mark_unavailable(&self, user_id: Uuid) {
+        self.mark(
+            Self::unavailable_key(user_id),
+            PATREON_FAILURE_CACHE_TTL_SECONDS,
+        )
+        .await;
+    }
+
+    async fn is_unavailable(&self, user_id: Uuid) -> bool {
+        self.is_marked(&Self::unavailable_key(user_id)).await
+    }
+
+    async fn mark(&self, key: String, ttl: i64) {
         if self.redis.is_connected() {
-            self.local_unlinked
+            self.local_markers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
@@ -1512,38 +1444,29 @@ impl MembershipCache {
                 .set(
                     &key,
                     "1",
-                    Some(fred::types::Expiration::EX(
-                        PATREON_UNLINKED_CACHE_TTL_SECONDS,
-                    )),
+                    Some(fred::types::Expiration::EX(ttl)),
                     None,
                     false,
                 )
                 .await;
         } else {
             let now = Utc::now().timestamp();
-            let mut map = self
-                .local_unlinked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.local_markers.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, exp| *exp > now);
             if map.len() < MAX_LOCAL_CACHE_ENTRIES || map.contains_key(&key) {
-                map.insert(key, now + PATREON_UNLINKED_CACHE_TTL_SECONDS);
+                map.insert(key, now + ttl);
             }
         }
     }
 
-    pub async fn is_unlinked(&self, user_id: Uuid) -> bool {
-        let key = Self::unlinked_key(user_id);
+    async fn is_marked(&self, key: &str) -> bool {
         if self.redis.is_connected() {
-            matches!(self.redis.get::<Option<String>, _>(&key).await, Ok(Some(_)))
+            matches!(self.redis.get::<Option<String>, _>(key).await, Ok(Some(_)))
         } else {
             let now = Utc::now().timestamp();
-            let mut map = self
-                .local_unlinked
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.local_markers.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, exp| *exp > now);
-            map.contains_key(&key)
+            map.contains_key(key)
         }
     }
 
@@ -1551,18 +1474,22 @@ impl MembershipCache {
     /// entitlements can never reappear across Redis disconnects/reconnects.
     pub async fn invalidate(&self, user_id: Uuid) {
         let key = Self::key(user_id);
-        let unlinked = Self::unlinked_key(user_id);
+        let markers = [Self::unlinked_key(user_id), Self::unavailable_key(user_id)];
         self.local
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
-        self.local_unlinked
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&unlinked);
+        {
+            let mut local = self.local_markers.lock().unwrap_or_else(|e| e.into_inner());
+            for marker in &markers {
+                local.remove(marker);
+            }
+        }
         if self.redis.is_connected() {
             let _: Result<(), _> = self.redis.del(&key).await;
-            let _: Result<(), _> = self.redis.del(&unlinked).await;
+            for marker in &markers {
+                let _: Result<(), _> = self.redis.del(marker).await;
+            }
         }
     }
 }
@@ -1703,17 +1630,19 @@ pub async fn materialize_for_user(
     }
     match lookup_link(app_state, state, user_id).await {
         LinkLookup::Cached(snap) => Some(snap),
-        LinkLookup::Absent | LinkLookup::Failed => None,
+        LinkLookup::Absent | LinkLookup::Failed | LinkLookup::Unavailable => None,
         LinkLookup::Link(link) => materialize_link(app_state, state, &link).await,
     }
 }
 
 /// What a mint knows before any Patreon call: a cached snapshot, no link, a
-/// failed lookup (a mint fails closed on both), or the stored link to query.
+/// failed lookup, a link that gave nothing a moment ago (a mint fails closed
+/// on all three), or the stored link to query.
 enum LinkLookup {
     Cached(ArkavoPatreon),
     Absent,
     Failed,
+    Unavailable,
     Link(Box<PatreonLink>),
 }
 
@@ -1753,6 +1682,11 @@ async fn lookup_link(app_state: &AppState, state: &PatreonState, user_id: Uuid) 
     if state.cache.is_unlinked(user_id).await {
         debug!("Patreon link cache HIT (unlinked) for user {}", user_id);
         return LinkLookup::Absent;
+    }
+
+    if state.cache.is_unavailable(user_id).await {
+        debug!("Patreon failure cache HIT for user {user_id}");
+        return LinkLookup::Unavailable;
     }
 
     match app_state.db_store.get_patreon_link(user_id).await {
@@ -1806,6 +1740,16 @@ async fn link_is_still_current(app_state: &AppState, link: &PatreonLink) -> bool
     )
 }
 
+/// Mark `link` as giving no snapshot for now. A relink or unlink clears the
+/// mark once it is written, so one that was written meanwhile is looked for
+/// after marking.
+async fn remember_unavailable(app_state: &AppState, state: &PatreonState, link: &PatreonLink) {
+    state.cache.mark_unavailable(link.user_id).await;
+    if !link_is_still_current(app_state, link).await {
+        state.cache.invalidate(link.user_id).await;
+    }
+}
+
 /// The Patreon half of materialization: query, persist any rotated tokens,
 /// cache. A creator whose transient query fails gets (and caches, for
 /// [`PATREON_FAILURE_CACHE_TTL_SECONDS`]) its fallback snapshot, only while
@@ -1838,12 +1782,15 @@ async fn materialize_link(
                 Some(link.refresh_token_nonce.as_slice()),
             )
             .await;
-            let fallback = failure.fallback.map(|f| *f)?;
-            if link_is_still_current(app_state, link).await {
-                state.cache.put_if_absent(user_id, &fallback).await;
-                return Some(fallback);
+            if !link_is_still_current(app_state, link).await {
+                return None;
             }
-            return None;
+            let Some(fallback) = failure.fallback.map(|f| *f) else {
+                remember_unavailable(app_state, state, link).await;
+                return None;
+            };
+            state.cache.put_if_absent(user_id, &fallback).await;
+            return Some(fallback);
         }
     };
 
@@ -1914,7 +1861,7 @@ async fn with_creator_subs(app_state: &AppState, mut snap: ArkavoPatreon) -> Ark
 }
 
 /// Most memberships a token carries (#128). A patron's CWT grows by about
-/// 580 bytes per active membership and must stay under the 64 KiB HTTP/2
+/// 580 bytes per active membership and must stay under the 128 KiB HTTP/2
 /// request-header limit of identity, iroh and arks; 75 is about 44 KB. Rises
 /// once the title-slug tier form is retired (Creator#122).
 pub(crate) const MAX_CLAIM_MEMBERSHIPS: usize = 75;
@@ -2056,7 +2003,7 @@ pub async fn materialize_for_user_resolved(
     {
         Ok(LinkLookup::Cached(snap)) => return Materialized::Snapshot(Box::new(snap)),
         Ok(LinkLookup::Absent) => return Materialized::NotLinked,
-        Ok(LinkLookup::Failed) => return Materialized::Unavailable,
+        Ok(LinkLookup::Failed | LinkLookup::Unavailable) => return Materialized::Unavailable,
         Ok(LinkLookup::Link(link)) => link,
         Err(_) => {
             warn!(
@@ -2094,21 +2041,27 @@ pub async fn materialize_for_user_resolved(
                     "no claim"
                 }
             );
-            if let Some(f) = &fallback {
-                let still_current = tokio::time::timeout(
-                    std::time::Duration::from_millis(250),
-                    link_is_still_current(app_state, &link_for_check),
-                )
-                .await
-                .unwrap_or(false);
-                if still_current {
+            let still_current = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                link_is_still_current(app_state, &link_for_check),
+            )
+            .await
+            .unwrap_or(false);
+            match &fallback {
+                _ if !still_current => None,
+                Some(f) => {
                     state.cache.put_if_absent(user_id, f).await;
                     fallback
-                } else {
+                }
+                // A snapshot the background work caches is read before this.
+                // Not awaited: the mint is past its deadline.
+                None => {
+                    let (app, patreon) = (app_state.clone(), state.clone());
+                    tokio::spawn(async move {
+                        remember_unavailable(&app, &patreon, &link_for_check).await;
+                    });
                     None
                 }
-            } else {
-                None
             }
         }
     };
@@ -2969,7 +2922,7 @@ pub(crate) fn parse_memberships_from_identity(
 
 /// Maximum length (bytes/ASCII chars) of a slugified tier title, matching
 /// `DISPLAY_TEXT_MAX_BYTES` so long Patreon tier titles cannot push CWTs past
-/// the 64 KiB HTTP/2 header limit.
+/// the 128 KiB HTTP/2 header limit.
 const MAX_TIER_SLUG_LEN: usize = 64;
 
 /// Slugify a Patreon tier title to the campaign-qualified entitlement form
@@ -3075,17 +3028,6 @@ fn subject_prefix(sub: &str) -> &str {
     }
 }
 
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .and_then(|s| s.parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 fn extract_authenticated_user_id(
     app_state: &AppState,
     headers: &HeaderMap,
@@ -3096,7 +3038,7 @@ fn extract_authenticated_user_id(
     let token_str = token_header
         .to_str()
         .map_err(|_| PatreonError::MissingAuth)?;
-    let claims = crate::authn::verify_inbound_account_token(app_state, token_str)
+    let claims = crate::authn::verify_passkey_sign_in(app_state, token_str)
         .map_err(|_| PatreonError::MissingAuth)?;
     Uuid::parse_str(&claims.sub).map_err(|_| PatreonError::MissingAuth)
 }
@@ -5426,10 +5368,15 @@ mod tests {
 
         let state = unreachable_state();
         // Linked, Patreon unreachable: the read fails, which is not "no link".
-        assert!(matches!(
-            materialize_for_user_resolved(&app_state, &state, user.user_id).await,
-            Materialized::Unavailable
-        ));
+        // Remembered for the next mints, as unavailable.
+        assert!(!state.cache.is_unavailable(user.user_id).await);
+        for _ in 0..2 {
+            assert!(matches!(
+                materialize_for_user_resolved(&app_state, &state, user.user_id).await,
+                Materialized::Unavailable
+            ));
+            assert!(state.cache.is_unavailable(user.user_id).await);
+        }
 
         let off = PatreonState {
             oauth: None,
@@ -5538,97 +5485,6 @@ mod tests {
         });
         let base = format!("http://{addr}");
         (format!("{base}/token"), format!("{base}/v2/identity"))
-    }
-
-    /// A relink that fails after claiming the new `patreon#` row gives it
-    /// back and restores the replaced link's row; one of the same Patreon
-    /// account touches nothing.
-    #[tokio::test]
-    async fn a_failed_relink_gives_back_what_it_took() {
-        let Some(store) = crate::db::tests::local_store() else {
-            return;
-        };
-        let store = std::sync::Arc::new(store);
-        let app_state = crate::test_helpers::build_test_app_state_with_store(store.clone());
-        let me = Uuid::new_v4();
-        let pid = || format!("7{}", &Uuid::new_v4().as_u128().to_string()[..9]);
-        let (old, new) = (pid(), pid());
-        let row = |sub: String| {
-            let store = store.clone();
-            async move {
-                store
-                    .get_identity_link(crate::db::PATREON_PROVIDER, &sub)
-                    .await
-                    .unwrap()
-            }
-        };
-        let previous = crate::db::PatreonLinkRef {
-            patreon_user_id: old.clone(),
-            campaign_id: None,
-            role: "consumer".into(),
-            linked_at: 1,
-        };
-        let prev_row = PatreonLink {
-            user_id: me,
-            role: "consumer".into(),
-            client_id: String::new(),
-            patreon_user_id: old.clone(),
-            campaign_id: None,
-            scopes: "identity".into(),
-            access_token_ct: vec![1],
-            access_token_nonce: vec![0; 12],
-            refresh_token_ct: vec![2],
-            refresh_token_nonce: vec![0; 12],
-            wrapped_dek: vec![3],
-            token_expires_at: 9_999_999_999,
-            linked_at: 1,
-            last_verified_at: Some(1),
-            owned_tiers: OwnedCampaignTiers::default(),
-        };
-
-        // Claimed the new row, released the old one, then the put failed: the
-        // previous `patreon_tokens` row is still live, so `old` is restored.
-        store.put_patreon_link(&prev_row).await.unwrap();
-        store
-            .link_identity(me, crate::db::PATREON_PROVIDER, &new)
-            .await
-            .unwrap();
-        abandon_link(&app_state, me, &new, Some(&previous)).await;
-        assert_eq!(row(new.clone()).await, None);
-        assert_eq!(row(old.clone()).await, Some(me));
-
-        // The same Patreon account again: its row stays.
-        abandon_link(&app_state, me, &old, Some(&previous)).await;
-        assert_eq!(row(old.clone()).await, Some(me));
-
-        // If `patreon_tokens` was concurrently unlinked before `abandon_link`
-        // runs, `abandon_link` must NOT resurrect the deleted `old` row.
-        store.delete_patreon_link(&me).await.unwrap();
-        store
-            .delete_identity_link_if_owned(crate::db::PATREON_PROVIDER, &old, &me)
-            .await
-            .unwrap();
-        let after_unlink = pid();
-        store
-            .link_identity(me, crate::db::PATREON_PROVIDER, &after_unlink)
-            .await
-            .unwrap();
-        abandon_link(&app_state, me, &after_unlink, Some(&previous)).await;
-        assert_eq!(row(after_unlink).await, None);
-        assert_eq!(
-            row(old.clone()).await,
-            None,
-            "unlinked previous row must not be resurrected"
-        );
-
-        // A first link (nothing replaced) gives back only its own claim.
-        let first = pid();
-        store
-            .link_identity(me, crate::db::PATREON_PROVIDER, &first)
-            .await
-            .unwrap();
-        abandon_link(&app_state, me, &first, None).await;
-        assert_eq!(row(first).await, None);
     }
 
     /// The link mock answers each code with its own Patreon user (so the

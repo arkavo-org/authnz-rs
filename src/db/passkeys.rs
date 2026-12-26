@@ -7,7 +7,7 @@
 //! attestation of the credential (so passkeys registered before #104 are
 //! covered on demand), never deleted, and revoked (`revoked_at`) when the
 //! credential is removed. No sign-in path reads it: `identity::resolve_linked_account`
-//! is only called with the literal providers `apple` and `google`.
+//! is only called with the literal provider `apple`.
 
 use super::account::is_tombstone;
 use super::agent_state::{classify, n, s};
@@ -54,6 +54,10 @@ pub struct PasskeyStatus {
     /// When it was revoked, if known: the row's `revoked_at`, else the
     /// deletion time of the account it belonged to.
     pub revoked_at: Option<i64>,
+    /// The account it belonged to is deleted (a tombstone, pending or
+    /// complete, or no row). The route then answers 404 and names no
+    /// account: a deleted account's id is not published beside its passkey.
+    pub account_deleted: bool,
 }
 
 fn opt_num(item: &HashMap<String, AttributeValue>, k: &str) -> Result<Option<i64>, DynamoDBError> {
@@ -151,16 +155,11 @@ impl DynamoDBStore {
         credential_id: &str,
         credential_id_bytes: &[u8],
     ) -> Result<Option<PasskeyStatus>, DynamoDBError> {
-        let Some((user_id, revoked_at)) = self.get_passkey_link(credential_id).await? else {
+        let Some((user_id, link_revoked_at)) = self.get_passkey_link(credential_id).await? else {
             return Ok(None);
         };
-        if revoked_at.is_some() {
-            return Ok(Some(PasskeyStatus {
-                user_id,
-                revoked: true,
-                revoked_at,
-            }));
-        }
+        // The account is read even for a revoked row: a deleted account's
+        // passkey is reported as deleted, whichever was marked first.
         let item = self
             .client
             .get_item()
@@ -171,78 +170,58 @@ impl DynamoDBStore {
             .await
             .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?
             .item;
-        let (revoked, revoked_at) = match item {
-            Some(item) if is_tombstone(&item) => (true, opt_num(&item, super::account::DELETED_AT)?),
+        let (revoked, revoked_at, account_deleted) = match item {
+            Some(item) if is_tombstone(&item) => (
+                true,
+                link_revoked_at.or(opt_num(&item, super::account::DELETED_AT)?),
+                true,
+            ),
+            None => (true, link_revoked_at, true),
+            Some(_) if link_revoked_at.is_some() => (true, link_revoked_at, false),
             Some(item) => {
                 let user = self.item_to_user_credentials(&item)?;
                 let held = user
                     .credentials
                     .iter()
                     .any(|p| p.cred_id().as_ref() == credential_id_bytes);
-                (!held, None)
+                (!held, None, false)
             }
-            None => (true, None),
         };
         Ok(Some(PasskeyStatus {
             user_id,
             revoked,
             revoked_at,
+            account_deleted,
         }))
     }
 
-    /// Revoke every passkey index row of a deleted account, as of `at` (its
-    /// deletion time, so the status route reports one `revokedAt` before and
-    /// after the sweep). The rows stay. Returns how many were marked.
-    pub async fn revoke_passkey_links_of(
+    /// Mark one passkey index row of a deleted account revoked, as of `at`
+    /// (its deletion time, so the status route reports one `revokedAt` before
+    /// and after the sweep). The row stays. `false`: no longer the account's.
+    pub(super) async fn revoke_passkey_link(
         &self,
+        link_pk: &AttributeValue,
         user_id: &Uuid,
         at: i64,
-    ) -> Result<u32, DynamoDBError> {
-        let table = self.identity_links_table.clone();
-        let uid = s(&user_id.to_string());
-        let mut marked = 0;
-        let mut start = None;
-        loop {
-            let page = self
-                .client
-                .scan()
-                .table_name(&table)
-                .filter_expression("user_id = :uid AND provider = :p")
-                .projection_expression("link_pk")
-                .expression_attribute_values(":uid", uid.clone())
-                .expression_attribute_values(":p", s(PASSKEY_PROVIDER))
-                .set_exclusive_start_key(start)
-                .send()
-                .await
-                .map_err(|e| classify(e, &table))?;
-            for item in page.items() {
-                let Some(k) = item.get("link_pk") else {
-                    continue;
-                };
-                let result = self
-                    .client
-                    .update_item()
-                    .table_name(&table)
-                    .key("link_pk", k.clone())
-                    .update_expression("SET revoked_at = if_not_exists(revoked_at, :at)")
-                    .condition_expression("user_id = :uid")
-                    .expression_attribute_values(":uid", uid.clone())
-                    .expression_attribute_values(":at", n(at))
-                    .send()
-                    .await;
-                match result {
-                    Ok(_) => marked += 1,
-                    Err(e) => match classify(e, &table) {
-                        DynamoDBError::ConditionalConflict => {}
-                        other => return Err(other),
-                    },
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => start = Some(k),
-                None => break,
-            }
+    ) -> Result<bool, DynamoDBError> {
+        let table = &self.identity_links_table;
+        let result = self
+            .client
+            .update_item()
+            .table_name(table)
+            .key("link_pk", link_pk.clone())
+            .update_expression("SET revoked_at = if_not_exists(revoked_at, :at)")
+            .condition_expression("user_id = :uid")
+            .expression_attribute_values(":uid", s(&user_id.to_string()))
+            .expression_attribute_values(":at", n(at))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e) => match classify(e, table) {
+                DynamoDBError::ConditionalConflict => Ok(false),
+                other => Err(other),
+            },
         }
-        Ok(marked)
     }
 }

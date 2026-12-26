@@ -15,14 +15,22 @@ paths:
 
 - A session lets a client renew its passkey auth CWT without a new passkey
   prompt: at most `SESSION_MAX_SECONDS` (24 h) after the passkey assertion,
-  and only while renewals arrive within `SESSION_IDLE_LIMIT_SECONDS` of each
-  other (NIST SP 800-63B-4 AAL2). That is `SESSION_IDLE_SECONDS` (1 h), but
-  never before the last token's `exp` + skew +
-  `SESSION_RENEWAL_GRACE_SECONDS`, so the renewal an expired token's 401
-  prompts succeeds: 3960 s while the token lasts 1 h. Contract:
+  with **no idle limit** (owner decision 2026-12-06, #183; 1 h, AAL2, before
+  0.52.0). `SESSION_IDLE_SECONDS` equals `SESSION_MAX_SECONDS`, so the idle
+  checks (renewal, game session open and mint, age range) never fire before
+  the deadline; they stay so an idle limit can return. Should it, the
+  enforced `SESSION_IDLE_LIMIT_SECONDS` is never below the last token's
+  `exp` + skew + `SESSION_RENEWAL_GRACE_SECONDS`, so the renewal an expired
+  token's 401 prompts succeeds. Contract:
   [docs/session-renewal.md](docs/session-renewal.md).
 - `POST /session`: an *original* passkey auth CWT (no `auth_time`, assertion
-  ≤ `SESSION_OPEN_MAX_AUTH_AGE_SECONDS` = 300 s) plus a device public key
+  ≤ `SESSION_OPEN_MAX_AUTH_AGE_SECONDS` = 300 s), or since 0.52.0 the
+  registration CWT within the same 300 s of registration (#183: a new
+  account needs no second prompt). `opens_a_session` accepts only those two
+  lifetimes (≤ 1 h + skew, or exactly the registration lifetime), read
+  through `agent::verify_passkey_or_registration_claims`, which no other
+  route may call: everywhere else a registration token is not a passkey
+  sign-in. Plus a device public key
   (65-byte X9.63 P-256, the client's Secure Enclave key) and its signature
   over the open message. One session per token (`session_id` derives from
   the token's `cti`; 409 on a second open).
@@ -37,13 +45,14 @@ paths:
   publishing suspension (`oidc::arkavo_user_claims`); a suspension does not
   end the session. Every refusal is 401 `{"error":"session_ended","reason"}`.
 - `POST /session/signout`: device-key signature; retires the session row in
-  place (`retire_session`: sets `retired_at`, removes `credential_hash` and
+  place (`retire_session`: sets `ended_at`, removes `credential_hash` and
   `public_key`) so a `session_id` derived from a CWT `cti` can never be
   re-opened while the original token is still within the 300 s window (204,
   idempotent).
 - A renewed token carries `arkavo_apple_linked` from the `credentials` row
   it re-reads (`passkey_auth_claims`), so a link or unlink on another Mac
-  shows on the next renewal.
+  shows on the next renewal. The same re-read adds or drops the
+  `moderator` role (#182).
 - **A renewed token carries `auth_time` = the session's assertion time** and
   `exp` ≤ the 24 h deadline. Every "recent passkey assertion" check reads
   `cwt::passkey_assertion_time` (`auth_time` else `iat`): enrollment,
@@ -74,10 +83,29 @@ paths:
   with them.
 - `cwt::verify` refuses any protected `content type` and any `typ` claim, so
   an attestation never passes as a token. Keep both.
+- **The format carries a P-256 point only.** `attestable_coordinates`
+  answers 422 `unsupported_key_type` for every other
+  `credential_key::CredentialKey` variant. A passkey of another algorithm
+  needs a new attestation format agreed with the readers first: released
+  ones require exactly the seven payload keys and a P-256 `publicKey`, and
+  `MAX_ATTESTATION_BYTES` (4,096) was sized for one.
+- **The handle rides protected-header label 15** (RFC 9597 CWT Claims,
+  0.55.0): a map with the one text key `arkavo_handle`, the permanent handle
+  from the row the route reads, when `attestable_handle` accepts it
+  (`<valid username>.arkavo.social`), else omitted (warn). Never in the
+  payload: released ArkavoKit readers (0.26.0 on) require exactly the seven
+  payload keys and refuse the whole attestation on a duplicate label, an
+  indefinite-length item, nesting over 16, bad UTF-8 or a leading U+FEFF, a
+  simple value below 32, or over `MAX_ATTESTATION_BYTES` (4,096). Never put a
+  changeable value (a display name) here: the attestation has no `exp`.
+  `GOLDEN_ATTESTATION_WITH_HANDLE` is pinned by ArkavoKit, as
+  `GOLDEN_ATTESTATION` is by tdf-iroh-s3: changing either breaks them.
 - `GET /passkeys/credentials/:id/status` (public, `no-store`):
-  `{sub, revoked, revokedAt?}`; 404 if never attested. Revoked = the index
-  row's `revoked_at`, or the account is a tombstone (`revokedAt` =
-  `deleted_at`), or the account no longer holds the credential.
+  `{sub, revoked, revokedAt?}`; 404 if never attested **or the account is
+  deleted** (a tombstone or no row; 0.61.2), so it never names a deleted
+  account. Revoked = the index row's `revoked_at` on a live account, or the
+  account no longer holds the credential. `PasskeyStatus::account_deleted`
+  carries the deletion to the handler; the row is still read, and kept.
 - Index: `identity_links` row `passkey#<b64url id>` (`db/passkeys.rs`),
   written on first attestation, never deleted; the deletion sweep skips it in
   the link deletion and sets `revoked_at` = `deleted_at`. A future passkey

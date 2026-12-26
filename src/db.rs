@@ -16,13 +16,15 @@ mod apple_tokens;
 mod game_session;
 mod guardians;
 mod market;
+mod moderator;
+mod moderator_push;
 mod owner_kas;
 mod passkeys;
 mod patreon_campaigns;
 mod patreon_links;
 mod publishing;
 mod session;
-pub use account::{AccountDeletion, DeletionState, Tombstoned};
+pub use account::{AccountDeletion, DeletionState, MarketSignal, Tombstoned};
 pub use activity::ActivitySecret;
 #[cfg(test)]
 pub(crate) use agent_state::tests as agent_state_test_support;
@@ -35,10 +37,13 @@ pub use app_store::{AppStoreRecord, GraceUpdate, LinkOutcome, PublishingState, S
 pub use game_session::GameSession;
 pub use guardians::Guardian;
 pub use market::MarketLinkOutcome;
+pub use moderator::{ModeratorGrant, ModeratorRecord, ModeratorRemoval, ModeratorState};
+pub use moderator_push::ModeratorPushDevice;
 pub use owner_kas::{OwnerKasRoute, RouteWrite};
 pub use passkeys::PasskeyLinked;
+#[cfg(test)]
 pub(crate) use patreon_links::PATREON_PROVIDER;
-pub use patreon_links::PatreonLinkRef;
+pub use patreon_links::PatreonLinkWrite;
 pub use publishing::{PublishingSuspension, SuspensionLift, SuspensionSet};
 pub use session::{Session, SessionOpened};
 
@@ -47,8 +52,79 @@ pub use session::{Session, SessionOpened};
 /// registration and reading a row from before the `handle` attribute; every
 /// other path reads [`UserCredentials::handle`], because the username is a
 /// changeable label and the handle is permanent (#132).
+/// What [`DynamoDBStore::handle_row_state`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleRowState {
+    /// No row: the handle was never issued.
+    Absent,
+    /// Retired by an account deletion: never issued again.
+    Retired,
+    /// An account's, or a legacy seed.
+    Issued,
+}
+
+/// A `device_bindings` item: every attribute of `binding`, `app_env` and
+/// `validation_category` only when known, `key_policy_verified` only when
+/// true.
+fn device_binding_item(
+    binding: &crate::device_check::DeviceBinding,
+) -> std::collections::HashMap<String, AttributeValue> {
+    let mut item = std::collections::HashMap::from([
+        (
+            "device_id".to_string(),
+            AttributeValue::S(binding.device_id.clone()),
+        ),
+        (
+            "user_id".to_string(),
+            AttributeValue::S(binding.user_id.to_string()),
+        ),
+        (
+            "public_key".to_string(),
+            AttributeValue::B(aws_sdk_dynamodb::primitives::Blob::new(
+                binding.public_key.clone(),
+            )),
+        ),
+        (
+            "counter".to_string(),
+            AttributeValue::N(binding.counter.to_string()),
+        ),
+        (
+            "app_id".to_string(),
+            AttributeValue::S(binding.app_id.clone()),
+        ),
+        (
+            "created_at".to_string(),
+            AttributeValue::N(binding.created_at.to_string()),
+        ),
+        (
+            "updated_at".to_string(),
+            AttributeValue::N(binding.updated_at.to_string()),
+        ),
+    ]);
+    if let Some(env) = binding.app_env {
+        item.insert(
+            "app_env".to_string(),
+            AttributeValue::S(env.as_str().to_string()),
+        );
+    }
+    if binding.key_policy_verified {
+        item.insert("key_policy_verified".to_string(), AttributeValue::Bool(true));
+    }
+    if let Some(category) = binding.validation_category {
+        item.insert(
+            "validation_category".to_string(),
+            AttributeValue::N(category.to_string()),
+        );
+    }
+    item
+}
+
 pub fn handle_for_new_account(username: &str) -> String {
-    format!("{}.arkavo.social", username.to_lowercase())
+    format!(
+        "{}{}",
+        username.to_lowercase(),
+        crate::constants::HANDLE_SUFFIX
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,6 +146,18 @@ pub struct UserCredentials {
     /// it as `arkavo_apple_linked`.
     #[serde(default)]
     pub apple_linked: bool,
+    /// Whether the account holds the `moderator` role now (#182): its
+    /// `moderator` record is present, readable and not removed
+    /// (`db/moderator.rs`). A person token minted from this row carries
+    /// the role; a registration, DeviceCheck or agent token never does.
+    #[serde(default)]
+    pub moderator: bool,
+    /// What the derived entitlements are decided from, when the row was read
+    /// for a mint ([`DynamoDBStore::get_user_for_mint`]); `None` otherwise,
+    /// and when it could not be read, so the mint reads it itself and fails
+    /// closed. Never serialized.
+    #[serde(skip)]
+    pub publishing: Option<PublishingState>,
 }
 
 /// Delegation of a human (PE) or agent to an agent NPE identified by did:key.
@@ -212,7 +300,8 @@ pub enum DynamoDBError {
 
     #[error("Identity already linked to a different user")]
     LinkConflict,
-    #[error("Device is already bound to a different user")]
+    /// The App Attest key already has a binding, to any account (#195).
+    #[error("App Attest key is already bound")]
     DeviceBindingConflict,
 
     /// The account has no live `credentials` row (unknown or deleted). The
@@ -224,6 +313,13 @@ pub enum DynamoDBError {
     /// the row is in a state the caller may not overwrite).
     #[error("conditional write rejected")]
     ConditionalConflict,
+
+    /// The item is part of a DynamoDB transaction still in flight
+    /// (`TransactionConflictException`), so nothing was written. Transient:
+    /// the write may be tried again once that transaction ends. Reported
+    /// only by the App Store state write, which retries it once.
+    #[error("item is part of an ongoing transaction")]
+    TransactionConflict,
 
     /// The attested key has exhausted its rolling-window registration
     /// budget ([`crate::constants::ATTEST_REG_PER_WINDOW`]). Transient: the
@@ -270,6 +366,22 @@ pub struct DynamoDBStore {
     default_entitlements: Vec<String>,
 }
 
+/// The AWS settings of every client: the ambient environment, with a deadline
+/// the SDK does not set for an answer (it bounds only the connect). Without
+/// one, a DynamoDB or KMS that accepts a request and never answers holds the
+/// caller to its own 60 s deadline.
+pub(crate) async fn aws_config() -> aws_config::SdkConfig {
+    aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .timeout_config(
+            aws_config::timeout::TimeoutConfig::builder()
+                .operation_attempt_timeout(std::time::Duration::from_secs(5))
+                .operation_timeout(std::time::Duration::from_secs(20))
+                .build(),
+        )
+        .load()
+        .await
+}
+
 impl DynamoDBStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
@@ -283,7 +395,7 @@ impl DynamoDBStore {
         guardians_table: String,
         default_entitlements: Vec<String>,
     ) -> Result<Self, DynamoDBError> {
-        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let config = aws_config().await;
         Ok(Self::with_client(
             Client::new(&config),
             credentials_table,
@@ -376,47 +488,6 @@ impl DynamoDBStore {
                     error!("Unknown error writing to patreon_tokens table: {:?}", err);
                     Err(DynamoDBError::SdkError(err.to_string()))
                 }
-            },
-        }
-    }
-
-    /// Conditionally persist a new/relinked Patreon token bundle, requiring
-    /// that the `patreon_tokens` row still matches `expected_previous` (absent
-    /// if `None`, or the same `(patreon_user_id, linked_at)` if `Some`).
-    /// Prevents concurrent relinks from overwriting each other and permanently
-    /// orphaning `patreon#<pid>` / `patreon-campaign#<cid>` rows.
-    /// Returns `Ok(false)` on a concurrent conflict.
-    pub async fn put_patreon_link_expected(
-        &self,
-        link: &crate::patreon::PatreonLink,
-        expected_previous: Option<&PatreonLinkRef>,
-    ) -> Result<bool, DynamoDBError> {
-        info!(
-            "Persisting Patreon link (conditional). Table: {}, user_id: {}, role: {}",
-            self.patreon_tokens_table, link.user_id, link.role
-        );
-
-        let req = match expected_previous {
-            None => self
-                .patreon_link_put(link)
-                .condition_expression("attribute_not_exists(user_id)"),
-            Some(prev) => self
-                .patreon_link_put(link)
-                .condition_expression(
-                    "attribute_exists(user_id) AND patreon_user_id = :prev_pid AND linked_at = :prev_la",
-                )
-                .expression_attribute_values(
-                    ":prev_pid",
-                    AttributeValue::S(prev.patreon_user_id.clone()),
-                )
-                .expression_attribute_values(":prev_la", AttributeValue::N(prev.linked_at.to_string())),
-        };
-
-        match req.send().await {
-            Ok(_) => Ok(true),
-            Err(err) => match agent_state::classify(err, &self.patreon_tokens_table) {
-                DynamoDBError::ConditionalConflict => Ok(false),
-                other => Err(other),
             },
         }
     }
@@ -765,6 +836,27 @@ impl DynamoDBStore {
         Ok(result.item.is_some())
     }
 
+    /// The kind of row `handle` has in the handles table (#193's name
+    /// check): none, one retired by a deletion, or another (an account's or
+    /// a legacy seed). Strongly consistent, like [`Self::handle_has_row`].
+    pub async fn handle_row_state(&self, handle: &str) -> Result<HandleRowState, DynamoDBError> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.handles_table)
+            .key("handle", AttributeValue::S(handle.to_lowercase()))
+            .projection_expression("handle, retired_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
+        Ok(match result.item {
+            None => HandleRowState::Absent,
+            Some(item) if item.contains_key("retired_at") => HandleRowState::Retired,
+            Some(_) => HandleRowState::Issued,
+        })
+    }
+
     /// Point identity links at another table, to make their writes fail.
     #[cfg(test)]
     pub(crate) fn with_identity_links_table(mut self, table: String) -> Self {
@@ -959,6 +1051,8 @@ impl DynamoDBStore {
             did: did.to_string(),
             entitlements: self.default_entitlements.clone(),
             apple_linked: false,
+            moderator: false,
+            publishing: None,
         };
 
         // Try to create user record first
@@ -1023,6 +1117,12 @@ impl DynamoDBStore {
     /// 2. The duplicate handle TOCTOU race (`attribute_not_exists(handle)` in
     ///    `handles` guarantees at most one account ever receives `<handle>`).
     ///
+    /// `binding`, the App Attest key the registration ticket attested, goes
+    /// into the same transaction (#195), conditional on its key having none.
+    /// A key already bound is never a refusal of the registration: the
+    /// account is created without it (a warning), since Apple attests a key
+    /// once and a registration ticket's key is bound nowhere else.
+    ///
     /// Returns [`DynamoDBError::LinkConflict`] when the handle already exists
     /// in `handles`.
     pub async fn create_user_with_credential(
@@ -1031,6 +1131,7 @@ impl DynamoDBStore {
         username: &str,
         did: &str,
         credential: Passkey,
+        binding: Option<&crate::device_check::DeviceBinding>,
     ) -> Result<UserCredentials, DynamoDBError> {
         use aws_sdk_dynamodb::types::{Put, TransactWriteItem};
 
@@ -1077,8 +1178,22 @@ impl DynamoDBStore {
             .build()
             .map_err(|e| DynamoDBError::Internal(format!("build credentials Put failed: {e}")))?;
 
-        for attempt in 0..3 {
-            let result = self
+        let mut put_binding = binding
+            .map(|binding| {
+                Put::builder()
+                    .table_name(&self.device_bindings_table)
+                    .set_item(Some(device_binding_item(binding)))
+                    .condition_expression("attribute_not_exists(device_id)")
+                    .build()
+                    .map_err(|e| DynamoDBError::Internal(format!("build binding Put failed: {e}")))
+            })
+            .transpose()?;
+
+        let mut attempt = 0;
+        loop {
+            // The binding goes last, so the reasons at 0 and 1 stay the
+            // handle's and the credentials row's.
+            let mut transaction = self
                 .client
                 .transact_write_items()
                 .transact_items(TransactWriteItem::builder().put(put_handle.clone()).build())
@@ -1086,9 +1201,12 @@ impl DynamoDBStore {
                     TransactWriteItem::builder()
                         .put(put_credentials.clone())
                         .build(),
-                )
-                .send()
-                .await;
+                );
+            if let Some(put) = &put_binding {
+                transaction = transaction
+                    .transact_items(TransactWriteItem::builder().put(put.clone()).build());
+            }
+            let result = transaction.send().await;
 
             match result {
                 Ok(_) => {
@@ -1104,6 +1222,8 @@ impl DynamoDBStore {
                         did: did.to_string(),
                         entitlements: self.default_entitlements.clone(),
                         apple_linked: false,
+                        moderator: false,
+                        publishing: None,
                     });
                 }
                 Err(err) => {
@@ -1126,11 +1246,25 @@ impl DynamoDBStore {
                             {
                                 return Err(DynamoDBError::ConditionalConflict);
                             }
+                            // Nothing was written: the key is bound already.
+                            // The account is created without it.
+                            if put_binding.is_some()
+                                && reasons.get(2).and_then(|r| r.code())
+                                    == Some("ConditionalCheckFailed")
+                            {
+                                warn!(
+                                    "create_user_with_credential: the registration key of {} is already bound; creating the account without it",
+                                    user_id
+                                );
+                                put_binding = None;
+                                continue;
+                            }
                             if reasons
                                 .iter()
                                 .any(|r| r.code() == Some("TransactionConflict"))
                                 && attempt < 2
                             {
+                                attempt += 1;
                                 continue;
                             }
                         }
@@ -1146,7 +1280,6 @@ impl DynamoDBStore {
                 }
             }
         }
-        Err(DynamoDBError::LinkConflict)
     }
 
     pub async fn get_user_by_name(
@@ -1209,6 +1342,31 @@ impl DynamoDBStore {
         &self,
         user_id: &Uuid,
     ) -> Result<Option<UserCredentials>, DynamoDBError> {
+        self.live_row(user_id)
+            .await?
+            .map(|item| self.item_to_user_credentials(&item))
+            .transpose()
+    }
+
+    /// [`Self::get_user_by_id`] for a token mint: with the state its derived
+    /// entitlements need, so the mint does not read the same row again.
+    pub async fn get_user_for_mint(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<UserCredentials>, DynamoDBError> {
+        let Some(item) = self.live_row(user_id).await? else {
+            return Ok(None);
+        };
+        let mut user = self.item_to_user_credentials(&item)?;
+        user.publishing = PublishingState::from_item(&item).ok();
+        Ok(Some(user))
+    }
+
+    /// The whole `credentials` row of a live account.
+    async fn live_row(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<std::collections::HashMap<String, AttributeValue>>, DynamoDBError> {
         let result = self
             .client
             .get_item()
@@ -1221,12 +1379,8 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?;
-        match result.item {
-            // A deleted account's tombstone is not an account (#88).
-            Some(item) if account::is_tombstone(&item) => Ok(None),
-            Some(item) => self.item_to_user_credentials(&item).map(Some),
-            None => Ok(None),
-        }
+        // A deleted account's tombstone is not an account (#88).
+        Ok(result.item.filter(|item| !account::is_tombstone(item)))
     }
 
     /// Entitlements for a user. A missing user row yields an empty list
@@ -1248,13 +1402,15 @@ impl DynamoDBStore {
         &self,
         user_id: &Uuid,
         entitlements: &[String],
-    ) -> Result<(), DynamoDBError> {
-        self.client
+    ) -> Result<Vec<String>, DynamoDBError> {
+        let replaced = self
+            .client
             .update_item()
             .table_name(&self.credentials_table)
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .condition_expression(account::LIVE_ROW)
             .update_expression("SET entitlements = :e")
+            .return_values(aws_sdk_dynamodb::types::ReturnValue::UpdatedOld)
             .expression_attribute_values(
                 ":e",
                 AttributeValue::L(
@@ -1267,11 +1423,8 @@ impl DynamoDBStore {
             .send()
             .await
             .map_err(|err| {
-                // The condition failing means the user row is gone. The
-                // handler checked it existed a moment earlier, so this is the
-                // narrow race between that read and this write -- report it
-                // as the 404 the handler already knows how to render, not a
-                // 500 that reads like the service is broken.
+                // The condition failing means there is no live account: the
+                // handler's 404.
                 if let SdkError::ServiceError(ref se) = err
                     && se.err().meta().code() == Some("ConditionalCheckFailedException")
                 {
@@ -1280,7 +1433,15 @@ impl DynamoDBStore {
                 error!("Failed to put entitlements for {}: {:?}", user_id, err);
                 DynamoDBError::SdkError(err.to_string())
             })?;
-        Ok(())
+        let before = replaced
+            .attributes
+            .and_then(|mut a| a.remove("entitlements"));
+        let before = before.as_ref().and_then(|v| v.as_l().ok());
+        Ok(before
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_s().ok().cloned())
+            .collect())
     }
 
     /// Append a passkey to a user's credential list.
@@ -1313,6 +1474,16 @@ impl DynamoDBStore {
             "{} AND attribute_not_exists(credentials)",
             account::LIVE_ROW
         );
+        // An `UpdateItem` carries no idempotency token: when the SDK retries
+        // one whose first attempt was applied, the retry's condition fails on
+        // the write it made. A row already holding exactly this credential is
+        // therefore this call's own write, not a refusal (ArkavoKit#109): a refusal
+        // here answers 401 and gives the ticket back.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.and_then(|item| item.get("credentials"))
+                .and_then(|list| list.as_l().ok())
+                .is_some_and(|list| list.contains(&serialized))
+        };
 
         match self
             .client
@@ -1321,6 +1492,9 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(absent_condition)
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .send()
             .await
@@ -1335,6 +1509,13 @@ impl DynamoDBStore {
             Err(SdkError::ServiceError(ref service_error))
                 if service_error.err().meta().code() == Some("ConditionalCheckFailedException") =>
             {
+                if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                    service_error.err()
+                    && wrote_it(refused.item())
+                {
+                    info!("Initial credential of {} was already written by this call", user_id);
+                    return Ok(());
+                }
                 // Fall through: `credentials` may exist as an empty list `[]`.
             }
             Err(e) => {
@@ -1355,7 +1536,10 @@ impl DynamoDBStore {
             .key("user_id", AttributeValue::S(user_id.to_string()))
             .update_expression("SET credentials = :new")
             .condition_expression(empty_list_condition)
-            .expression_attribute_values(":new", AttributeValue::L(vec![serialized]))
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
+            .expression_attribute_values(":new", AttributeValue::L(vec![serialized.clone()]))
             .expression_attribute_values(":list_type", AttributeValue::S("L".to_string()))
             .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
             .send()
@@ -1372,6 +1556,13 @@ impl DynamoDBStore {
                 if let SdkError::ServiceError(ref service_error) = e
                     && service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                 {
+                    if let aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(refused) =
+                        service_error.err()
+                        && wrote_it(refused.item())
+                    {
+                        info!("Initial credential of {} was already written by this call", user_id);
+                        return Ok(());
+                    }
                     warn!(
                         "add_credential_if_empty rejected for {}: row missing, deleted, or non-empty",
                         user_id
@@ -1452,21 +1643,18 @@ impl DynamoDBStore {
         item: &std::collections::HashMap<String, AttributeValue>,
         default_entitlements: &[String],
     ) -> Result<UserCredentials, DynamoDBError> {
-        log::debug!("Parsing item: {:?}", item);
         let user_id = Uuid::parse_str(
             item.get("user_id")
                 .ok_or_else(|| DynamoDBError::Internal("No user_id found".into()))?
                 .as_s()
                 .map_err(|_| DynamoDBError::Internal("Invalid user_id format".into()))?,
         )?;
-        log::debug!("Parsed user_id: {}", user_id);
         let username = item
             .get("username")
             .ok_or_else(|| DynamoDBError::Internal("No username found".into()))?
             .as_s()
             .map_err(|_| DynamoDBError::Internal("Invalid username format".into()))?
             .to_string();
-        log::debug!("Parsed username: {}", username);
         let handle = match item.get("handle").and_then(|av| av.as_s().ok()) {
             Some(h) => h.clone(),
             None => handle_for_new_account(&username),
@@ -1494,14 +1682,12 @@ impl DynamoDBStore {
         } else {
             Vec::new()
         };
-        log::debug!("Parsed credentials: {:?}", credentials);
         let did = item
             .get("did")
             .ok_or_else(|| DynamoDBError::Internal("No DID found".into()))?
             .as_s()
             .map_err(|_| DynamoDBError::Internal("Invalid DID format".into()))?
             .to_string();
-        log::debug!("Parsed DID: {}", did);
         let entitlements = match item.get("entitlements") {
             None => default_entitlements.to_vec(),
             Some(av) => match av.as_l() {
@@ -1533,6 +1719,10 @@ impl DynamoDBStore {
         // dropped on read — every token, delegation and /entities path
         // reads the list through here.
         let entitlements = strip_derived_only(entitlements, &user_id);
+        // Nor may a stored copy of a never-stored attribute (the official
+        // value, #191) reach a delegation: the authorize subset check and
+        // the agent mint read this list.
+        let entitlements = strip_never_stored(entitlements, &user_id);
         Ok(UserCredentials {
             user_id,
             username,
@@ -1541,6 +1731,8 @@ impl DynamoDBStore {
             did,
             entitlements,
             apple_linked: item.contains_key(apple_tokens::APPLE_LINKED_AT),
+            moderator: moderator::is_moderator_item(item, &user_id),
+            publishing: None,
         })
     }
 
@@ -1572,6 +1764,30 @@ impl DynamoDBStore {
         Ok(())
     }
 
+    /// The did:webvh log of a live account, in one read: `None` when the
+    /// account does not exist, was deleted, or has no log.
+    pub async fn get_live_webvh_log(
+        &self,
+        user_id: &Uuid,
+    ) -> Result<Option<String>, DynamoDBError> {
+        let resp = self
+            .client
+            .get_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", AttributeValue::S(user_id.to_string()))
+            .projection_expression("webvh_log, deleted_at")
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| self.map_get_item_err(&self.credentials_table, e))?;
+        Ok(resp
+            .item()
+            .filter(|item| !account::is_tombstone(item))
+            .and_then(|item| item.get("webvh_log"))
+            .and_then(|v| v.as_s().ok())
+            .cloned())
+    }
+
     /// Read a user's persisted did:webvh log, if any.
     pub async fn get_webvh_log(&self, user_id: &Uuid) -> Result<Option<String>, DynamoDBError> {
         let resp = self
@@ -1592,6 +1808,7 @@ impl DynamoDBStore {
     }
 
     // Device binding methods for App Attest
+    /// Write `binding`, only if its key has none (409 upstream otherwise).
     pub async fn create_device_binding(
         &self,
         binding: &crate::device_check::DeviceBinding,
@@ -1601,40 +1818,35 @@ impl DynamoDBStore {
             self.device_bindings_table, binding.device_id
         );
 
-        let mut put = self
+        let put = self
             .client
             .put_item()
             .table_name(&self.device_bindings_table)
-            .item("device_id", AttributeValue::S(binding.device_id.clone()))
-            .item("user_id", AttributeValue::S(binding.user_id.to_string()))
-            .item(
-                "public_key",
-                AttributeValue::B(aws_sdk_dynamodb::primitives::Blob::new(
-                    binding.public_key.clone(),
-                )),
-            )
-            .item("counter", AttributeValue::N(binding.counter.to_string()))
-            .item("app_id", AttributeValue::S(binding.app_id.clone()))
-            .item(
-                "created_at",
-                AttributeValue::N(binding.created_at.to_string()),
-            )
-            .item(
-                "updated_at",
-                AttributeValue::N(binding.updated_at.to_string()),
-            );
-        if let Some(env) = binding.app_env {
-            put = put.item("app_env", AttributeValue::S(env.as_str().to_string()));
-        }
+            .set_item(Some(device_binding_item(binding)));
+        // A key is bound once, to one account, and never re-attested (#195,
+        // owner decision 2026-12-07): Apple attests a key once, and a re-attest
+        // used to reset `counter` to 0, which made assertions captured before
+        // it acceptable again. A condition failure returns the stored item, so
+        // an SDK retry after this call's own put landed is not a conflict.
+        let wrote_it = |item: Option<&std::collections::HashMap<String, AttributeValue>>| {
+            item.is_some_and(|item| {
+                item.get("user_id").and_then(|v| v.as_s().ok())
+                    == Some(&binding.user_id.to_string())
+                    && item
+                        .get("public_key")
+                        .and_then(|v| v.as_b().ok())
+                        .map(|b| b.as_ref())
+                        == Some(binding.public_key.as_slice())
+                    && item.get("app_id").and_then(|v| v.as_s().ok()) == Some(&binding.app_id)
+                    && item.get("created_at").and_then(|v| v.as_n().ok())
+                        == Some(&binding.created_at.to_string())
+            })
+        };
         match put
-            // Re-attesting the SAME device under the same account is allowed
-            // (it resets `counter` to 0, which is what a fresh attestation
-            // means); repointing an existing key_id at a different account is
-            // not. Note the allowed case reopens a replay window: assertions
-            // captured before the re-attest carry counters above 0 and become
-            // acceptable again.
-            .condition_expression("attribute_not_exists(device_id) OR user_id = :uid")
-            .expression_attribute_values(":uid", AttributeValue::S(binding.user_id.to_string()))
+            .condition_expression("attribute_not_exists(device_id)")
+            .return_values_on_condition_check_failure(
+                aws_sdk_dynamodb::types::ReturnValuesOnConditionCheckFailure::AllOld,
+            )
             .send()
             .await
         {
@@ -1653,8 +1865,18 @@ impl DynamoDBStore {
                     }
                     if service_error.err().meta().code() == Some("ConditionalCheckFailedException")
                     {
+                        if let aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(refused) =
+                            service_error.err()
+                            && wrote_it(refused.item())
+                        {
+                            info!(
+                                "Device binding {} was already written by this call",
+                                binding.device_id
+                            );
+                            return Ok(());
+                        }
                         warn!(
-                            "create_device_binding: {} is bound to another user — write refused",
+                            "create_device_binding: {} is already bound — write refused",
                             binding.device_id
                         );
                         return Err(DynamoDBError::DeviceBindingConflict);
@@ -1860,6 +2082,34 @@ impl DynamoDBStore {
             .parse::<i64>()
             .map_err(|_| DynamoDBError::Internal("Failed to parse updated_at".into()))?;
 
+        // Optional like `app_env`: absent on every binding written before
+        // the key-policy checks. Anything but `true` reads as unverified, and
+        // an unreadable category as none, never as an error.
+        let key_policy_verified = match item.get("key_policy_verified") {
+            None => false,
+            Some(AttributeValue::Bool(v)) => *v,
+            Some(v) => {
+                warn!(
+                    "Unreadable key_policy_verified on device binding {}: {:?}",
+                    device_id, v
+                );
+                false
+            }
+        };
+        let validation_category = match item.get("validation_category") {
+            None => None,
+            Some(v) => {
+                let parsed = v.as_n().ok().and_then(|n| n.parse::<u32>().ok());
+                if parsed.is_none() {
+                    warn!(
+                        "Unreadable validation_category on device binding {}: {:?}",
+                        device_id, v
+                    );
+                }
+                parsed
+            }
+        };
+
         Ok(crate::device_check::DeviceBinding {
             device_id,
             user_id,
@@ -1867,6 +2117,8 @@ impl DynamoDBStore {
             counter,
             app_id,
             app_env,
+            key_policy_verified,
+            validation_category,
             created_at,
             updated_at,
         })
@@ -2186,6 +2438,31 @@ impl DynamoDBStore {
         Err(DynamoDBError::RateLimited { retry_after: 1 })
     }
 
+    /// Give back the slot [`Self::reserve_attest_registration`] took, when
+    /// the registration it was taken for wrote nothing and its ticket goes
+    /// back for a retry, which takes a slot again (#193). Conditional on the
+    /// count still being the one that reservation set, so a later
+    /// reservation is never undone: a lost race keeps the charge.
+    pub async fn release_attest_registration(
+        &self,
+        charged: &AttestKeyRecord,
+    ) -> Result<(), DynamoDBError> {
+        if charged.registrations == 0 {
+            return Ok(());
+        }
+        let previous = AttestKeyRecord {
+            registrations: charged.registrations - 1,
+            ..charged.clone()
+        };
+        match self
+            .update_attest_key_record(&previous, charged.registrations)
+            .await
+        {
+            Ok(()) | Err(DynamoDBError::ConditionalConflict) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     // ------------------------------------------------------------------
     // Agent delegation (PE → agent NPE)
     // ------------------------------------------------------------------
@@ -2333,95 +2610,44 @@ impl DynamoDBStore {
         Ok(())
     }
 
-    /// Cascade: revoke every active delegation whose chain contains `did`.
+    /// Cascade: revoke every active delegation of `root_user_id` whose chain
+    /// contains `did`.
     ///
-    /// Paginates the table scan (`LastEvaluatedKey`) so a large table cannot
-    /// silently drop descendants. Agent→agent is out of v1 scope (`chain` is
-    /// empty for depth-0 rows) so this is typically a no-op.
-    pub async fn revoke_delegations_with_chain(&self, did: &str) -> Result<u32, DynamoDBError> {
+    /// A delegation chained under `did` has the same root user, so this reads
+    /// that user's rows from `root_user_id-index` and never scans the table.
+    /// Paginated, so a large account cannot silently drop descendants.
+    /// Agent→agent is out of v1 scope (`chain` is empty for depth-0 rows), so
+    /// today this revokes nothing.
+    pub async fn revoke_delegations_with_chain(
+        &self,
+        root_user_id: &Uuid,
+        did: &str,
+    ) -> Result<u32, DynamoDBError> {
         let mut exclusive_start = None;
         let mut revoked = 0u32;
         loop {
-            let mut scan = self
+            let result = self
                 .client
-                .scan()
+                .query()
                 .table_name(&self.agent_delegations_table)
+                .index_name("root_user_id-index")
+                .key_condition_expression("root_user_id = :root")
                 .filter_expression("contains(#chain, :did) AND attribute_not_exists(revoked_at)")
                 .expression_attribute_names("#chain", "chain")
-                .expression_attribute_values(":did", AttributeValue::S(did.to_string()));
-            if let Some(key) = exclusive_start {
-                scan = scan.set_exclusive_start_key(Some(key));
-            }
-            let result = scan.send().await.map_err(|err| {
-                error!("Failed to scan delegations for chain {}: {:?}", did, err);
-                DynamoDBError::from(err)
-            })?;
+                .expression_attribute_values(":root", AttributeValue::S(root_user_id.to_string()))
+                .expression_attribute_values(":did", AttributeValue::S(did.to_string()))
+                .set_exclusive_start_key(exclusive_start)
+                .send()
+                .await
+                .map_err(|err| {
+                    error!("Failed to query delegations for a chain cascade: {err:?}");
+                    DynamoDBError::from(err)
+                })?;
 
             for item in result.items.unwrap_or_default() {
                 if let Some(agent_did_av) = item.get("agent_did")
                     && let Ok(agent_did) = agent_did_av.as_s()
                 {
-                    match self.revoke_delegation(agent_did).await {
-                        Ok(()) => revoked += 1,
-                        Err(DynamoDBError::ConditionalConflict) => {}
-                        Err(err) => {
-                            error!("Cascade revoke failed for {}: {:?}", agent_did, err);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            match result.last_evaluated_key {
-                Some(k) => exclusive_start = Some(k),
-                None => break,
-            }
-        }
-        Ok(revoked)
-    }
-
-    /// Cascade for a batch of revoked ancestor DIDs in a single paginated scan
-    /// of `agent_delegations` (instead of one full-table scan per DID).
-    pub(crate) async fn revoke_delegations_with_chains(
-        &self,
-        dids: &std::collections::HashSet<String>,
-    ) -> Result<u32, DynamoDBError> {
-        if dids.is_empty() {
-            return Ok(0);
-        }
-        let mut exclusive_start = None;
-        let mut revoked = 0u32;
-        loop {
-            let mut scan = self
-                .client
-                .scan()
-                .table_name(&self.agent_delegations_table)
-                .filter_expression(
-                    "attribute_not_exists(revoked_at) AND attribute_exists(#chain) AND size(#chain) > :zero",
-                )
-                .projection_expression("agent_did, #chain")
-                .expression_attribute_names("#chain", "chain")
-                .expression_attribute_values(":zero", AttributeValue::N("0".into()));
-            if let Some(key) = exclusive_start {
-                scan = scan.set_exclusive_start_key(Some(key));
-            }
-            let result = scan.send().await.map_err(|err| {
-                error!("Failed to scan delegations for chain cascade: {:?}", err);
-                DynamoDBError::from(err)
-            })?;
-
-            for item in result.items.unwrap_or_default() {
-                let matches_chain = item
-                    .get("chain")
-                    .and_then(|av| av.as_l().ok())
-                    .is_some_and(|list| {
-                        list.iter()
-                            .filter_map(|av| av.as_s().ok())
-                            .any(|entry| dids.contains(entry))
-                    });
-                if !matches_chain {
-                    continue;
-                }
-                if let Some(agent_did) = item.get("agent_did").and_then(|av| av.as_s().ok()) {
                     match self.revoke_delegation(agent_did).await {
                         Ok(()) => revoked += 1,
                         Err(DynamoDBError::ConditionalConflict) => {}
@@ -2846,6 +3072,21 @@ fn item_to_patreon_link(
     })
 }
 
+/// Remove never-stored entitlements ([`crate::constants::is_never_stored`])
+/// from an account's stored list, logging when the row actually held one.
+/// Only for the `credentials` row: a delegation row keeps the market
+/// entitlements every account holds.
+pub(crate) fn strip_never_stored(list: Vec<String>, owner: &dyn std::fmt::Display) -> Vec<String> {
+    use crate::constants::is_never_stored;
+    if !list.iter().any(|e| is_never_stored(e)) {
+        return list;
+    }
+    warn!(
+        "Stored entitlements for {owner} contain never-stored values; ignoring the stored copies"
+    );
+    list.into_iter().filter(|e| !is_never_stored(e)).collect()
+}
+
 /// Remove derived-only entitlements from a stored list, logging when a row
 /// actually held one.
 pub(crate) fn strip_derived_only(list: Vec<String>, owner: &dyn std::fmt::Display) -> Vec<String> {
@@ -2962,6 +3203,8 @@ pub(crate) mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             apple_linked: false,
+            moderator: false,
+            publishing: None,
         };
 
         assert_eq!(user.username, "testuser");
@@ -2982,6 +3225,8 @@ pub(crate) mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             apple_linked: false,
+            moderator: false,
+            publishing: None,
         };
 
         // Serialize to JSON
@@ -3105,12 +3350,63 @@ pub(crate) mod tests {
     // `tests/agent_flow.rs`: absent endpoint => the test returns early rather
     // than failing, so `cargo test` stays green without Docker.
     pub(crate) fn local_store() -> Option<DynamoDBStore> {
+        local_store_with_credentials_table("credentials")
+    }
+
+    /// [`local_store`] whose credentials table is `credentials_table`: a
+    /// name with no table makes every write to it fail as a storage fault.
+    pub(crate) fn local_store_with_credentials_table(
+        credentials_table: &str,
+    ) -> Option<DynamoDBStore> {
         // Deliberately NOT `AWS_ENDPOINT_URL_DYNAMODB`: a test elsewhere in this
         // binary sets that to a dead `http://127.0.0.1:1` to exercise failure
         // handling, and the whole suite shares one process environment. This
         // dedicated variable mirrors `AUTHNZ_TEST_BASE_URL` in
         // `tests/agent_flow.rs` and nothing else touches it.
         let endpoint = std::env::var("AUTHNZ_TEST_DYNAMODB_ENDPOINT").ok()?;
+        Some(store_at(endpoint, credentials_table))
+    }
+
+    /// [`local_store`] behind a proxy that applies every write and loses the
+    /// reply: the caller gets a 500. Reads are answered.
+    pub(crate) async fn local_store_losing_write_replies() -> Option<DynamoDBStore> {
+        use axum::http::{HeaderMap, StatusCode};
+        let endpoint = std::env::var("AUTHNZ_TEST_DYNAMODB_ENDPOINT").ok()?;
+        let http = crate::pq_tls::http_client_builder().build().unwrap();
+        let forward = move |headers: HeaderMap, body: axum::body::Bytes| {
+            let mut request = http.post(&endpoint).body(body);
+            for (name, value) in &headers {
+                if name != "host" && name != "content-length" {
+                    request = request.header(name, value);
+                }
+            }
+            async move {
+                let reply = request.send().await.unwrap();
+                let read = headers["x-amz-target"]
+                    .to_str()
+                    .unwrap()
+                    .ends_with(".GetItem");
+                let status = if read {
+                    reply.status()
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                let body = if read {
+                    reply.bytes().await.unwrap()
+                } else {
+                    Default::default()
+                };
+                (status, body)
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(forward);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Some(store_at(format!("http://{address}"), "credentials"))
+    }
+
+    fn store_at(endpoint: String, credentials_table: &str) -> DynamoDBStore {
         // Credentials and region are pinned, NOT read from the environment:
         // other tests in this process mutate AWS_* vars, and DynamoDB Local
         // keys its table namespace off them. These must match
@@ -3127,9 +3423,9 @@ pub(crate) mod tests {
             ))
             .endpoint_url(endpoint)
             .build();
-        Some(DynamoDBStore::with_client(
+        DynamoDBStore::with_client(
             Client::from_conf(conf),
-            "credentials".into(),
+            credentials_table.into(),
             "handles".into(),
             "device_bindings".into(),
             "identity_links".into(),
@@ -3138,7 +3434,7 @@ pub(crate) mod tests {
             "device_attest_keys".into(),
             "guardians".into(),
             vec!["https://arkavo.ai/attr/tdf/value/decrypt".to_string()],
-        ))
+        )
     }
 
     #[tokio::test]

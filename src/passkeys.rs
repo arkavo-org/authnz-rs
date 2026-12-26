@@ -11,6 +11,7 @@
 //! Contract: [docs/passkey-credential-attestation.md](../docs/passkey-credential-attestation.md).
 
 use crate::AppState;
+use crate::credential_key::CredentialKey;
 use crate::db::{DynamoDBError, PasskeyLinked};
 use authnz_rs::credential_attestation::{self, CredentialAttestation};
 use axum::extract::Path;
@@ -22,7 +23,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
-use webauthn_rs::prelude::{COSEKeyType, ECDSACurve, Passkey};
+use webauthn_rs::prelude::Passkey;
 
 /// WebAuthn's limit on a credential id (bytes).
 const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
@@ -43,6 +44,9 @@ pub enum PasskeyError {
     UnsupportedKeyType,
     #[error("internal error")]
     Internal,
+    /// The token could not be signed (#208): 503 with `Retry-After`.
+    #[error("the token could not be signed; try again shortly")]
+    SignerUnavailable,
 }
 
 impl IntoResponse for PasskeyError {
@@ -54,13 +58,17 @@ impl IntoResponse for PasskeyError {
             Self::CredentialConflict => (StatusCode::CONFLICT, "credential_conflict"),
             Self::UnsupportedKeyType => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_key_type"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+            Self::SignerUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "signing_unavailable"),
         };
-        (
+        let response = (
             status,
             [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "error": code, "error_description": self.to_string() })),
-        )
-            .into_response()
+        );
+        if matches!(self, Self::SignerUnavailable) {
+            return crate::edge::signer_unavailable(response);
+        }
+        response.into_response()
     }
 }
 
@@ -90,15 +98,17 @@ pub(crate) fn decode_credential_id(id: &str) -> Result<(Vec<u8>, String), Passke
 
 /// The passkey's P-256 public key coordinates, as stored at registration.
 pub(crate) fn p256_coordinates(passkey: &Passkey) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
-    match &passkey.get_public_key().key {
-        COSEKeyType::EC_EC2(ec2) if ec2.curve == ECDSACurve::SECP256R1 => {
-            let x = <[u8; 32]>::try_from(ec2.x.as_ref())
-                .map_err(|_| PasskeyError::UnsupportedKeyType)?;
-            let y = <[u8; 32]>::try_from(ec2.y.as_ref())
-                .map_err(|_| PasskeyError::UnsupportedKeyType)?;
-            Ok((x, y))
-        }
-        _ => Err(PasskeyError::UnsupportedKeyType),
+    attestable_coordinates(CredentialKey::of(passkey))
+}
+
+/// The key an attestation's `publicKey` can carry. The format holds a P-256
+/// point only (`docs/passkey-credential-attestation.md`), and its released
+/// readers refuse anything else: a new variant answers 422 here until a
+/// format for it is agreed with them.
+fn attestable_coordinates(key: CredentialKey<'_>) -> Result<([u8; 32], [u8; 32]), PasskeyError> {
+    match key {
+        CredentialKey::P256 { x, y } => Ok((*x, *y)),
+        CredentialKey::Unbound(_) => Err(PasskeyError::UnsupportedKeyType),
     }
 }
 
@@ -167,13 +177,23 @@ pub async fn issue_credential_attestation(
         y,
         rp_id: authnz_rs::constants::WEBAUTHN_RP_ID.to_string(),
         iat: now,
+        // Permanent, so it may ride a statement with no expiry.
+        handle: credential_attestation::attestable_handle(&user.handle),
     };
-    let bytes =
-        credential_attestation::mint(&attestation, &app_state.cwt_signing_key, &app_state.cwt_kid)
-            .map_err(|e| {
-                error!("Signing a passkey credential attestation failed: {e}");
-                PasskeyError::Internal
-            })?;
+    if attestation.handle.is_none() {
+        warn!("passkey_attestation without a handle: user_id={user_id}");
+    }
+    let bytes = app_state
+        .token_signers
+        .mint_attestation(&attestation, &user_id)
+        .await
+        .map_err(|e| {
+            error!("Signing a passkey credential attestation failed: {e}");
+            match e {
+                authnz_rs::cwt::CwtError::SignerUnavailable => PasskeyError::SignerUnavailable,
+                _ => PasskeyError::Internal,
+            }
+        })?;
     info!("audit passkey_attestation outcome=issued user_id={user_id}");
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -196,7 +216,8 @@ pub struct CredentialStatus {
 /// `GET /passkeys/credentials/:credential_id/status`. No authentication.
 ///
 /// 200 `{sub, revoked, revokedAt?}`; 400 for a malformed id; 404 for a
-/// credential no attestation was ever issued for. `Cache-Control: no-store`:
+/// credential no attestation was ever issued for, or whose account is
+/// deleted (no `sub`: the deleted account is not named). `Cache-Control: no-store`:
 /// the node checks it to refuse a revoked passkey, which a cache would defeat.
 pub async fn credential_status(
     Extension(app_state): Extension<AppState>,
@@ -207,6 +228,7 @@ pub async fn credential_status(
         .db_store
         .passkey_status(&canonical, &bytes)
         .await?
+        .filter(|status| !status.account_deleted)
         .ok_or(PasskeyError::UnknownCredential)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -247,5 +269,89 @@ mod tests {
         assert!(decode_credential_id(&too_long).is_err());
         let longest = URL_SAFE_NO_PAD.encode([0u8; MAX_CREDENTIAL_ID_BYTES]);
         assert!(decode_credential_id(&longest).is_ok());
+    }
+
+    /// Every algorithm registration accepts gives the attestation its key: a
+    /// real key of each, generated here, comes out as the same point, and the
+    /// point is on the curve the format names.
+    #[test]
+    fn every_algorithm_registration_accepts_is_attestable() {
+        use authnz_rs::credential_key::{CredentialAlgorithm, REGISTRATION_ACCEPTS};
+        use p256::elliptic_curve::Generate;
+        use webauthn_rs::prelude::{COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, ECDSACurve};
+        for algorithm in REGISTRATION_ACCEPTS {
+            // A newly accepted algorithm needs its own real key here.
+            assert_eq!(*algorithm, CredentialAlgorithm::Es256);
+            let secret = p256::ecdsa::SigningKey::generate();
+            let point = secret.verifying_key().to_sec1_point(false);
+            let key = COSEKey {
+                type_: COSEAlgorithm::ES256,
+                key: COSEKeyType::EC_EC2(COSEEC2Key {
+                        curve: ECDSACurve::SECP256R1,
+                        x: point.x().expect("x").to_vec().into(),
+                        y: point.y().expect("y").to_vec().into(),
+                }),
+            };
+            let (x, y) = attestable_coordinates(CredentialKey::from_cose(&key)).expect("attestable");
+            assert_eq!(x.as_slice(), point.x().expect("x").as_slice());
+            assert_eq!(y.as_slice(), point.y().expect("y").as_slice());
+            let mut sec1 = vec![4u8];
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            p256::PublicKey::from_sec1_bytes(&sec1).expect("a P-256 point");
+        }
+    }
+
+    /// The attestation format carries a P-256 point and nothing else: every
+    /// other stored key answers 422 `unsupported_key_type`. The coordinates
+    /// here are not a point: this test stops at the choice of key.
+    #[test]
+    fn only_a_p256_key_is_attestable() {
+        use webauthn_rs::prelude::{
+            COSEAlgorithm, COSEEC2Key, COSEKey, COSEKeyType, COSEOKPKey, COSERSAKey, ECDSACurve,
+            EDDSACurve,
+        };
+        let ec2 = |curve, declared, coordinate: usize| COSEKey {
+            type_: declared,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve,
+                x: vec![7u8; coordinate].into(),
+                y: vec![9u8; coordinate].into(),
+            }),
+        };
+        let p256 = ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES256, 32);
+        assert_eq!(
+            attestable_coordinates(CredentialKey::from_cose(&p256)).ok(),
+            Some(([7u8; 32], [9u8; 32]))
+        );
+
+        let others = [
+            ec2(ECDSACurve::SECP384R1, COSEAlgorithm::ES384, 48),
+            ec2(ECDSACurve::SECP521R1, COSEAlgorithm::ES512, 66),
+            ec2(ECDSACurve::SECP256R1, COSEAlgorithm::ES384, 32),
+            COSEKey {
+                type_: COSEAlgorithm::EDDSA,
+                key: COSEKeyType::EC_OKP(COSEOKPKey {
+                    curve: EDDSACurve::ED25519,
+                    x: vec![7u8; 32].into(),
+                }),
+            },
+            COSEKey {
+                type_: COSEAlgorithm::RS256,
+                key: COSEKeyType::RSA(COSERSAKey {
+                    n: vec![7u8; 256].into(),
+                    e: [1, 0, 1],
+                }),
+            },
+        ];
+        for key in &others {
+            let refused = attestable_coordinates(CredentialKey::from_cose(key));
+            assert!(
+                matches!(refused, Err(PasskeyError::UnsupportedKeyType)),
+                "{key:?}"
+            );
+        }
+        let response = PasskeyError::UnsupportedKeyType.into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
