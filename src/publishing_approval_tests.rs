@@ -763,9 +763,10 @@ async fn an_approval_is_never_delegable_to_an_agent() {
     );
 }
 
-/// An account from before handles recorded their owner: its handles row has
-/// no `user_id`, or it has no row. Its handle still resolves to it, through
-/// its own handle, and it can be approved; another account's name cannot.
+/// An account from before handles recorded their owner: its handles row
+/// holds its DID and no `user_id`. Its handle resolves to it, and it can be
+/// approved. The same row with another DID names nobody, and so does a
+/// handle with no row.
 #[tokio::test]
 async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
     let Some(f) = Fixture::new().await else {
@@ -777,18 +778,47 @@ async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
         let u = store
             .create_user(
                 &format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]),
-                "did:key:z6Mkpublishingapprovallegacy",
+                &format!("did:key:z6Mk{}", Uuid::new_v4().simple()),
             )
             .await
             .unwrap();
         (u.user_id, u.handle, u.did)
     };
-    // A row without an owner, and no row at all.
     let (with_row, row_handle, did) = legacy(f.store.clone()).await;
     f.store.put_legacy_handle_row(&row_handle, &did).await;
+    let (s, v) = send(
+        &app,
+        req(
+            "GET",
+            format!("/admin/handles/{row_handle}"),
+            Some(&approver),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user_id"], json!(with_row));
+    let (s, v) = send(
+        &app,
+        req(
+            "PUT",
+            format!("/admin/users/{with_row}/publishing-approval"),
+            Some(&approver),
+            Some(json!({"handle": row_handle, "reason": "SUP-7", "adult_confirmed": true})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["handle"], json!(row_handle));
+
+    // A row written for another DID, and no row at all, name nobody.
+    let (wrong_did, wrong_handle, _) = legacy(f.store.clone()).await;
+    f.store
+        .put_legacy_handle_row(&wrong_handle, "did:key:z6Mksomeoneelse")
+        .await;
     let (no_row, bare_handle, _) = legacy(f.store.clone()).await;
-    for (id, handle) in [(with_row, &row_handle), (no_row, &bare_handle)] {
-        let (s, v) = send(
+    for (id, handle) in [(wrong_did, &wrong_handle), (no_row, &bare_handle)] {
+        let (s, _) = send(
             &app,
             req(
                 "GET",
@@ -798,9 +828,8 @@ async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
             ),
         )
         .await;
-        assert_eq!(s, StatusCode::OK, "{v}");
-        assert_eq!(v["user_id"], json!(id));
-        let (s, v) = send(
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = send(
             &app,
             req(
                 "PUT",
@@ -810,8 +839,7 @@ async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
             ),
         )
         .await;
-        assert_eq!(s, StatusCode::CREATED, "{v}");
-        assert_eq!(v["handle"], json!(handle));
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
     // A legacy handle is not another account's to claim.
     let (s, _) = send(

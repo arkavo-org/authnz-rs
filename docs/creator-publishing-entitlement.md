@@ -321,9 +321,10 @@ approves the account by its handle. Code: `src/publishing_approval.rs`,
 - `handle` is the account's full, permanent handle. The `PUT` is refused
   with `400` unless the handle is this account's, so an approval reaches the
   person who asked, never another account by a typo. A handle names the
-  owner its handles-table row records; an account registered before rows
-  recorded their owner is found by the handle's name, and only when that
-  account's own handle is the one given. A retired handle names nobody. The
+  owner its handles-table row records. A row written before rows recorded
+  their owner names the account found by the handle's name, and only when
+  that account's own handle is the one given and its DID is the one the
+  row holds. A retired handle, or one with no row, names nobody. The
   username is a changeable label and is never accepted.
 - `reason` is a ticket reference: 1 to 64 ASCII letters, digits or
   `. _ : # / -`, otherwise `400`. No `@` or space passes, so no email address

@@ -225,28 +225,31 @@ fn handle_of(raw: &str) -> Result<String, ApprovalError> {
     }
 }
 
-/// The account whose permanent handle `handle` is. A retired handle names
-/// nobody. A handles row that records an owner names that account and no
-/// other. A row from before handles recorded their owner (0.6.0), or no
-/// row, names the account whose handle it is: such an account's handle is
-/// `<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX), and a
-/// rename stores the handle first, so the account with that username is
-/// the one only if its own handle (`UserCredentials::handle`) is `handle`.
+/// The account whose permanent handle `handle` is. A retired handle, or
+/// one with no row, names nobody. A handles row that records an owner names
+/// that account and no other. A row from before handles recorded their
+/// owner (0.6.0) holds the DID it was written for: it names the account
+/// whose own handle (`UserCredentials::handle`) it is and whose DID it
+/// holds, found through the username the handle was made from
+/// (`<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX)), and
+/// nobody when that account is not the one. The rule
+/// `scripts/backfill-handle-owners.py` writes the owner by.
 async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, ApprovalError> {
     let db = &app_state.db_store;
     match db.handle_row_owner(handle).await? {
-        (HandleRowState::Retired, _) => Ok(None),
-        (_, Some(owner)) => Ok(Some(owner)),
-        (HandleRowState::Absent | HandleRowState::Issued, None) => {
+        (HandleRowState::Retired | HandleRowState::Absent, ..) => Ok(None),
+        (_, Some(owner), _) => Ok(Some(owner)),
+        (HandleRowState::Issued, None, Some(did)) => {
             let Some(name) = handle.strip_suffix(crate::constants::HANDLE_SUFFIX) else {
                 return Ok(None);
             };
             Ok(db
                 .get_user_by_name(name)
                 .await?
-                .filter(|u| u.handle.eq_ignore_ascii_case(handle))
+                .filter(|u| u.handle.eq_ignore_ascii_case(handle) && u.did == did)
                 .map(|u| u.user_id))
         }
+        (HandleRowState::Issued, None, None) => Ok(None),
     }
 }
 

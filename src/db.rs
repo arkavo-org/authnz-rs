@@ -859,32 +859,33 @@ impl DynamoDBStore {
         })
     }
 
-    /// The kind of row `handle` has and the owner it records, if any. A
-    /// row written before handles recorded their owner (0.6.0) has none.
-    /// Unlike [`Self::get_handle_owner`], an owner without a `did` counts.
-    /// Strongly consistent.
+    /// The kind of row `handle` has, the owner it records and its DID, if
+    /// any. A row written before handles recorded their owner (0.6.0) has
+    /// no owner. Unlike [`Self::get_handle_owner`], an owner without a `did`
+    /// counts. Strongly consistent.
     pub async fn handle_row_owner(
         &self,
         handle: &str,
-    ) -> Result<(HandleRowState, Option<Uuid>), DynamoDBError> {
+    ) -> Result<(HandleRowState, Option<Uuid>, Option<String>), DynamoDBError> {
         let result = self
             .client
             .get_item()
             .table_name(&self.handles_table)
             .key("handle", AttributeValue::S(handle.to_lowercase()))
-            .projection_expression("handle, retired_at, user_id")
+            .projection_expression("handle, retired_at, user_id, did")
             .consistent_read(true)
             .send()
             .await
             .map_err(|e| self.map_get_item_err(&self.handles_table, e))?;
         Ok(match result.item {
-            None => (HandleRowState::Absent, None),
-            Some(item) if item.contains_key("retired_at") => (HandleRowState::Retired, None),
+            None => (HandleRowState::Absent, None, None),
+            Some(item) if item.contains_key("retired_at") => (HandleRowState::Retired, None, None),
             Some(item) => (
                 HandleRowState::Issued,
                 item.get("user_id")
                     .and_then(|v| v.as_s().ok())
                     .and_then(|s| Uuid::parse_str(s).ok()),
+                item.get("did").and_then(|v| v.as_s().ok()).cloned(),
             ),
         })
     }
