@@ -25,8 +25,11 @@ X-Auth-Token: <passkey auth CWT>
   }
   ```
 
-  A retry (network failure, double tap) with any fresh auth token for the same
-  account returns the same `deletion_id`. Persist it before showing success.
+  The 202 itself means the account is deleted: the app may show success
+  then. Keeping `deletion_id` and polling the status are optional.
+  A retry (network failure, double tap) with the same auth token, within its
+  300 seconds, returns the same `deletion_id`. No new token can be had for
+  the account once it is deleted: passkey sign-in no longer finds it.
 - **401** `{"error": "unauthorized", …}`: no token, an invalid or stale one, or
   an account that does not exist. The app re-authenticates and retries; if the
   account was already deleted, sign-in fails and there is nothing left to
@@ -85,10 +88,11 @@ credential (128 random bits), so keep it private.
   agent whose owner is deleted, so an agent token minted before the
   deletion stops working too.
 - No new token is issued for another service to check on its own: game,
-  owner-KAS, activity-log and DeviceCheck tokens. One issued before the
-  deletion may work there until it expires, within an hour. A service that
-  accepts identity's tokens without asking identity must check the account
-  itself: `GET /entities/:id` answers 404 once it is deleted.
+  owner-KAS, activity-log and DeviceCheck tokens. A token the account held
+  before the deletion may still work at a service that accepts identity's
+  tokens without asking identity, until it expires, within an hour. Such a
+  service can check the account itself: `GET /entities/:id` answers 404
+  once it is deleted.
 - The age range and location the platform reads by reference
   (`GET /facts/:facts_id`) are no longer served. Their encrypted copies
   expire with the sign-in token that named them, within an hour.
@@ -119,10 +123,13 @@ credential (128 random bits), so keep it private.
 - The phones a moderator registered for report alerts
   ([moderator-push.md](moderator-push.md)) are erased. They stop being
   listed at once, with the deletion request.
-- Guardians the account set up are revoked, and the labels of its agents and
-  Guardians and the owner's username are erased. The revoked records stay
-  (see **Kept**), so those keys can never be reused to impersonate a fresh
-  identity.
+- Guardians the account set up are revoked. The labels of its agents and
+  Guardians, the agents' team labels, the evidence notes an owner or
+  Guardian wrote about an agent, and the owner's username are erased; an
+  incident note is replaced by `erased`, so a quarantined key stays
+  quarantined (from 0.66.1; before it, the team labels and notes were
+  kept). The revoked records stay (see **Kept**), so those keys can never
+  be reused to impersonate a fresh identity.
 - **Sign in with Apple** (last, after everything above), only where the
   operator has configured token revocation ([below](#sign-in-with-apple-links)):
   for every Apple ID the account linked with an authorization code, the
@@ -147,10 +154,9 @@ looks up the account's tombstone ([account-deletion-lookup.md](account-deletion-
 identity sends nothing. The status endpoint does not report it.
 
 **Kept, forever.** Apart from the retired handle's name, none of these
-holds the username, an email address or other contact detail. The
-labels given to agents and Guardians are erased, but the free-text notes
-on a revoked agent's trust state (below) are kept. Where one names the
-account, it is by its random account id.
+holds the username, an email address, other contact detail or text
+anyone typed. Where one names the account, it is by its random account
+id.
 
 - A tombstone holding the account id, the deletion id, its status and
   timestamps, and whether the market was told. Until the cleanup completes
@@ -165,10 +171,9 @@ account, it is by its random account id.
 - Retired owner-KAS route records (route id, account id, times), so a route
   id never passes to another account.
 - Revoked agent delegations and Guardians: the public key, the account id,
-  the entitlements the agent held, its delegation chain and swarm id if it
-  had them, its trust state (including any incident, evidence and
-  appraisal notes its owner or a Guardian wrote), and the times. A revoked
-  key must never come back as a fresh identity.
+  the entitlements the agent held, its delegation chain if it had one, its
+  trust state (an incident reads `erased`), and the times. A revoked key
+  must never come back as a fresh identity.
 - App Attest registration counters (keyed by device key, not by account),
   for abuse prevention.
 
@@ -179,12 +184,33 @@ address or name (only a passkey signs in there). One written before 0.48.0
 for an Apple sign-in may hold the email address that service received, until
 it expires.
 
+**Kept by another service.** Moderation reports the person sent stay with
+the moderation service (arks): each keeps the reporter's account id, their
+optional note and identity's signed statement of their account and handle,
+until 365 days after the report is resolved (an open report does not
+expire). A report is a safety record about someone else's content, and a
+moderator may still need it after the reporter leaves, so deletion does not
+remove it (owner decision 2026-12-26).
+
 **Not changed.** Deleting the account cancels no subscription and refunds
 no purchase. An App Store subscription keeps billing through Apple until
 the person cancels it in their Apple Account settings, and a Patreon
 membership keeps billing through Patreon until they end it there, so the
 app should say so before the person confirms (Apple's account-deletion
 guidance).
+
+## What an operator must turn on
+
+Four of the steps above are true only where the operator has turned them
+on. A privacy policy or app text built on this guide should promise each
+one only where its deployment does.
+
+| Step | True only where the operator has |
+|---|---|
+| Sign in with Apple revocation | configured `APPLE_TEAM_ID`, `APPLE_SIWA_KEY_ID`, the Sign in with Apple key and `PATREON_KMS_KEY_ID`, before the Apple IDs were linked |
+| Telling the market | set `MARKET_DELETION_TOKEN` (with the market's deletion route live) |
+| The catalog node's erase | deployed the catalog node's daily deletion job |
+| Erasing agents' team labels and notes | deployed identity 0.66.1 or later |
 
 ## Sign in with Apple links
 
