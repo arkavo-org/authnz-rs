@@ -227,7 +227,7 @@ fn handle_of(raw: &str) -> Result<String, ApprovalError> {
 
 /// The account whose permanent handle `handle` is. A retired handle names
 /// nobody. A handles row that records an owner names that account and no
-/// other. A row from before handles recorded their owner (0.27.1), or no
+/// other. A row from before handles recorded their owner (0.6.0), or no
 /// row, names the account whose handle it is: such an account's handle is
 /// `<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX), and a
 /// rename stores the handle first, so the account with that username is

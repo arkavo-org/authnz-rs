@@ -860,7 +860,7 @@ impl DynamoDBStore {
     }
 
     /// The kind of row `handle` has and the owner it records, if any. A
-    /// row written before handles recorded their owner (0.27.1) has none.
+    /// row written before handles recorded their owner (0.6.0) has none.
     /// Unlike [`Self::get_handle_owner`], an owner without a `did` counts.
     /// Strongly consistent.
     pub async fn handle_row_owner(

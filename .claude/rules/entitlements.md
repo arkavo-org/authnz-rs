@@ -223,7 +223,7 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   adult_confirmed}` and is refused (400) unless the handle resolves to the
   path's account (`owner_of`): approve by the permanent handle, never the
   username. A handles row's recorded owner is the only answer; a row from
-  before handles recorded owners (0.27.1), or none, resolves through the
+  before handles recorded owners (0.6.0), or none, resolves through the
   username lookup only when that account's own `UserCredentials::handle` is
   the handle; a retired handle names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
   `APPROVAL_REASON_MAX_LEN` (64) of `[A-Za-z0-9._:#/-]`), so no email or
