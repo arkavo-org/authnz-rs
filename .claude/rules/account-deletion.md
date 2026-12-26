@@ -57,7 +57,12 @@ paths:
   one `moderator-push#devices` item (0.59.0; no `user_id` on it, so the
   link step can't), invalidates the
   Patreon cache, revokes agent delegations (all have the account as root,
-  chained ones too; also done in the request itself) and Guardians and blanks their `name` / `delegator_username`
+  chained ones too; also done in the request itself) and Guardians and blanks their `name` / `delegator_username`;
+  on the agents it also removes `swarm`, `evidence_ref` and
+  `appraisal_evidence_ref`, and replaces `incident` and
+  `last_cleared_incident`, only where present, with `ERASED_TEXT`
+  (`erased`; owner decision 2026-12-26, #180): never removed, so a
+  quarantined key keeps its latch, and the state is never touched
   (rows stay: a revoked or
   recovered key must never come back fresh). **Last**, it revokes the
   account's Sign in with Apple refresh tokens (the `token_*` attributes of

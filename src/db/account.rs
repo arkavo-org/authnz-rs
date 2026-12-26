@@ -19,6 +19,10 @@ use uuid::Uuid;
 
 /// Present only on a tombstone; its presence is what makes a row one.
 pub(crate) const DELETED_AT: &str = "deleted_at";
+/// What account deletion leaves in place of an incident typed about one of
+/// the account's agents: a quarantined key stays quarantined, and recovery,
+/// which cites the incident, is the deleted owner's alone.
+pub(crate) const ERASED_TEXT: &str = "erased";
 /// The condition every write to a live account's row carries, so nothing
 /// written after the tombstone can land on it (or recreate the row).
 pub(crate) const LIVE_ROW: &str = "attribute_exists(user_id) AND attribute_not_exists(deleted_at)";
@@ -659,10 +663,13 @@ impl DynamoDBStore {
     }
 
     /// Revoke every agent delegation rooted at the account (one chained under
-    /// another has the same root), and strip what
-    /// names the person: the owner's username and the agent's label. The rows
-    /// stay, revoked, because a row is the agent key's identity — deleting it
-    /// would let a quarantined or recovered key be authorized afresh.
+    /// another has the same root), and strip what names the person or was
+    /// typed about the agent: the owner's username, the agent's label, its
+    /// team label (`swarm`) and the evidence notes; an incident is replaced
+    /// by [`ERASED_TEXT`] (owner decision 2026-12-26, #180). The rows stay,
+    /// revoked, because a row is the agent key's identity — deleting it
+    /// would let a quarantined or recovered key be authorized afresh, and the
+    /// marker keeps a quarantined key's latch: its state is untouched.
     pub async fn revoke_and_scrub_delegations_of(
         &self,
         user_id: &Uuid,
@@ -733,7 +740,8 @@ impl DynamoDBStore {
                 .condition_expression("attribute_exists(agent_did) AND root_user_id = :uid")
                 .update_expression(
                     "SET #nm = :empty \
-                     REMOVE delegator_username, challenge, challenge_nonce, challenge_issued_at",
+                     REMOVE delegator_username, challenge, challenge_nonce, challenge_issued_at, \
+                     swarm, evidence_ref, appraisal_evidence_ref",
                 )
                 .expression_attribute_names("#nm", "name")
                 .expression_attribute_values(":uid", uid_av.clone())
@@ -750,6 +758,30 @@ impl DynamoDBStore {
                     DynamoDBError::ConditionalConflict => continue,
                     other => return Err(other),
                 },
+            }
+            // An incident is replaced, never removed or added: one write per
+            // attribute, each only where it is present. No `state_version`
+            // move: the row is revoked, so no token or status reads it.
+            for attribute in ["incident", "last_cleared_incident"] {
+                let marked = self
+                    .client
+                    .update_item()
+                    .table_name(table)
+                    .key("agent_did", s(did))
+                    .condition_expression("attribute_exists(#a) AND root_user_id = :uid")
+                    .update_expression("SET #a = :erased")
+                    .expression_attribute_names("#a", attribute)
+                    .expression_attribute_values(":uid", uid_av.clone())
+                    .expression_attribute_values(":erased", s(ERASED_TEXT))
+                    .send()
+                    .await;
+                match marked {
+                    Ok(_) => {}
+                    Err(e) => match classify(e, table) {
+                        DynamoDBError::ConditionalConflict => {}
+                        other => return Err(other),
+                    },
+                }
             }
         }
         Ok(owned_dids.len() as u32)
@@ -877,5 +909,91 @@ impl DynamoDBStore {
             .await
             .unwrap()
             .item
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+    use crate::db::agent_state::AgentState;
+    use crate::db::agent_state::tests::{delegation, unique_did};
+    use crate::db::tests::local_store;
+
+    async fn row(store: &DynamoDBStore, did: &str) -> HashMap<String, AttributeValue> {
+        store
+            .client
+            .get_item()
+            .table_name(&store.agent_delegations_table)
+            .key("agent_did", s(did))
+            .consistent_read(true)
+            .send()
+            .await
+            .unwrap()
+            .item
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deletion_erases_what_was_typed_about_the_agents() {
+        let Some(store) = local_store() else { return };
+        let owner = Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp();
+        // A quarantined agent with a team label and every kind of note.
+        let quarantined = unique_did("Q");
+        let mut d = delegation(&quarantined, owner);
+        d.delegator_username = Some("owner-name".into());
+        d.swarm = "red-team".into();
+        d.trust.state = AgentState::Quarantined;
+        d.trust.state_version = 3;
+        d.trust.incident = Some("lost-laptop-at-the-station".into());
+        d.trust.evidence_ref = Some("ticket-4711".into());
+        d.trust.quarantined_by = Some(format!("owner:{owner}"));
+        d.trust.quarantined_at = Some(now);
+        d.trust.last_cleared_incident = Some("an-earlier-incident".into());
+        store.put_agent_row(&d).await.unwrap();
+        // Only an appraisal writes its evidence.
+        store
+            .client
+            .update_item()
+            .table_name(&store.agent_delegations_table)
+            .key("agent_did", s(&quarantined))
+            .update_expression("SET appraisal_evidence_ref = :e")
+            .expression_attribute_values(":e", s("appraised-at-the-desk"))
+            .send()
+            .await
+            .unwrap();
+        // An agent nothing was ever noted about.
+        let plain = unique_did("P");
+        store.put_agent_row(&delegation(&plain, owner)).await.unwrap();
+
+        for _ in 0..2 {
+            // A second sweep finds nothing more to change.
+            assert_eq!(
+                store.revoke_and_scrub_delegations_of(&owner, now).await.unwrap(),
+                2
+            );
+            let r = row(&store, &quarantined).await;
+            assert_eq!(r["incident"].as_s().unwrap(), ERASED_TEXT);
+            assert_eq!(r["last_cleared_incident"].as_s().unwrap(), ERASED_TEXT);
+            assert_eq!(r["name"].as_s().unwrap(), "");
+            for gone in [
+                "swarm",
+                "evidence_ref",
+                "appraisal_evidence_ref",
+                "delegator_username",
+            ] {
+                assert!(!r.contains_key(gone), "{gone} kept");
+            }
+            let kept = store.get_agent_delegation(&quarantined).await.unwrap().unwrap();
+            assert_eq!(kept.trust.state, AgentState::Quarantined, "the latch holds");
+            assert_eq!(kept.trust.state_version, 4, "one move, for the revocation");
+            assert!(kept.revoked_at.is_some());
+            assert_eq!(kept.root_user_id, owner);
+
+            let r = row(&store, &plain).await;
+            for absent in ["incident", "last_cleared_incident", "swarm"] {
+                assert!(!r.contains_key(absent), "{absent} written onto a row without it");
+            }
+        }
     }
 }
