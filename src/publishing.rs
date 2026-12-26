@@ -21,6 +21,9 @@
 //!    - market.arkavo.com: the feature is configured (`MARKET_*`) and a
 //!      purchase linked to the account still has a claim that verifies
 //!      ([`crate::market::MarketSource::grant`], #141);
+//!    - an operator's approval: the feature is configured
+//!      (`PUBLISHING_APPROVAL_CLIENT_IDS` non-empty) and the account's
+//!      `publishing_approval` record holds ([`crate::publishing_approval`]);
 //! 2. the account carries no publishing suspension.
 //!
 //! [`ENTITLEMENT_ONLINE_PLAY`] is derived here too, on its own path: an
@@ -218,7 +221,9 @@ pub(crate) async fn load_sources(
     let market = app_state.market.as_ref().as_ref();
     let state = match known {
         Some(state) => state.clone(),
-        None if app_store_cfg.is_none() && market.is_none() => return Ok(Sources::Unread),
+        None if app_store_cfg.is_none() && market.is_none() && !approvals_on(app_state) => {
+            return Ok(Sources::Unread);
+        }
         None => match read_state(app_state, &user_id).await? {
             Some(state) => state,
             None => return Ok(nothing(None)),
@@ -235,7 +240,9 @@ pub(crate) async fn load_sources(
     // membership already grants it, or a suspension withholds it whatever
     // the market says) and online play (unless an App Store pass already
     // grants it): the lifetime tier grants both.
-    let publish_open = !publish_granted && state.suspension.is_none();
+    let publish_open = !publish_granted
+        && state.suspension.is_none()
+        && !(approvals_on(app_state) && state.approved);
     let claims = async {
         match market {
             Some(source) if (publish_open || !pass_granted) && !state.market_links.is_empty() => {
@@ -257,6 +264,13 @@ pub(crate) async fn load_sources(
         subscription,
         evaluated_at: now,
     })
+}
+
+/// Whether approvals count: the operator's client list is set. Like the
+/// other sources, a recorded approval grants nothing while its feature is
+/// off, and counts again once it is on.
+pub(crate) fn approvals_on(app_state: &AppState) -> bool {
+    !app_state.publishing_approval_client_ids.is_empty()
 }
 
 async fn read_state(
@@ -281,9 +295,10 @@ async fn read_state(
 /// creator-publishing entitlement and the online-play entitlement, each or
 /// neither.
 ///
-/// Three sources grant it, any one enough: a qualifying Patreon membership
+/// Four sources grant it, any one enough: a qualifying Patreon membership
 /// (`snap`), an active App Store Creator Membership ([`app_store_active`]),
-/// or a linked market purchase whose claim verifies. A suspension withholds
+/// a linked market purchase whose claim verifies, or an operator's approval
+/// ([`approvals_on`]). A suspension withholds
 /// it whichever source granted it. Any failure withholds it (fails closed). A
 /// Sandbox grant is logged with `env=Sandbox`.
 ///
@@ -350,8 +365,8 @@ impl Derived {
 /// qualifies.
 ///
 /// Each entitlement has its own path, and a source grants only its own:
-/// publishing from Patreon, an App Store publish product or the market,
-/// unless suspended; online play from an App Store online-play product,
+/// publishing from Patreon, an App Store publish product, the market or an
+/// operator's approval, unless suspended; online play from an App Store online-play product,
 /// whatever the suspension and whatever the market answered.
 pub(crate) async fn derive(
     app_state: &AppState,
@@ -374,7 +389,7 @@ pub(crate) async fn derive(
             subscription,
             evaluated_at,
         } => (state, market, subscription, evaluated_at),
-        // Unread means neither an App Store app nor the market is
+        // Unread means no App Store app, market or approvals are
         // configured: nothing but Patreon can grant anything.
         Sources::Unread if !patreon_ok => return Ok(Derived::default()),
         Sources::Unread => (
@@ -392,6 +407,7 @@ pub(crate) async fn derive(
         &user_id,
         patreon_ok,
         app_store_cfg,
+        approvals_on(app_state),
         &state,
         &market,
         eval_now,
@@ -436,12 +452,13 @@ fn market_grants(market: &MarketGrant, fqn: &str) -> bool {
     matches!(market, MarketGrant::Granted(entitlements) if entitlements.iter().any(|e| e == fqn))
 }
 
-/// The publishing path: Patreon, an App Store publish product or the
-/// market, any one enough, and withheld by a suspension.
+/// The publishing path: Patreon, an App Store publish product, the market
+/// or an operator's approval, any one enough, and withheld by a suspension.
 fn publishing(
     user_id: &Uuid,
     patreon_ok: bool,
     app_store_cfg: Option<&crate::app_store::AppStoreConfig>,
+    approvals_on: bool,
     state: &PublishingState,
     market: &MarketGrant,
     now: i64,
@@ -449,11 +466,12 @@ fn publishing(
     let app_store_ok = app_store_cfg
         .is_some_and(|cfg| app_store_active(cfg, Grant::Publish, &state.app_store, now));
     let market_ok = market_grants(market, ENTITLEMENT_CREATOR_PUBLISH);
+    let approval_ok = approvals_on && state.approved;
     // A suspension decides first: the answer is "no" whatever the sources
     // say, so a market that could not be checked (it may have been asked
     // for the account's online play) is never a suspended account's unknown.
     if state.suspension.is_some() {
-        if patreon_ok || app_store_ok || market_ok {
+        if patreon_ok || app_store_ok || market_ok || approval_ok {
             info!(
                 "Publishing entitlement withheld for user {}: publishing is suspended",
                 user_id
@@ -461,7 +479,7 @@ fn publishing(
         }
         return Derived::default();
     }
-    if !patreon_ok && !app_store_ok && !market_ok {
+    if !patreon_ok && !app_store_ok && !market_ok && !approval_ok {
         return Derived {
             entitlements: Vec::new(),
             market_unavailable: *market == MarketGrant::Unavailable,

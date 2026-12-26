@@ -732,6 +732,9 @@ pub const ROLE_USER: &str = "user";
 pub const ROLE_MODERATOR: &str = "moderator";
 /// Bound on the operator's reason for a moderator grant or removal.
 pub const MODERATOR_REASON_MAX_LEN: usize = 1024;
+/// The longest `reason` of a publishing approval or its revocation: a
+/// ticket reference, never free text (`publishing_approval::ticket_reference`).
+pub const APPROVAL_REASON_MAX_LEN: usize = 64;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

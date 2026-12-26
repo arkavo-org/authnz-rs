@@ -3,11 +3,13 @@
 Issue [#91](https://github.com/arkavo-org/authnz-rs/issues/91); the market source
 [#141](https://github.com/arkavo-org/authnz-rs/issues/141). Code: `src/publishing.rs`,
 `src/app_store.rs`, `src/db/app_store.rs`, `src/market.rs`, `src/db/market.rs`,
-`src/db/publishing.rs`, `oidc::arkavo_user_claims`, `patreon::materialize_from_link`.
+`src/db/publishing.rs`, `src/publishing_approval.rs`, `src/db/publishing_approval.rs`,
+`oidc::arkavo_user_claims`, `patreon::materialize_from_link`.
 
 ## Behaviour
 
-An account may publish while it holds any of three memberships:
+An account may publish while it holds any of three memberships, or an
+operator has approved it:
 
 - its linked Patreon identity is a paying patron of Arkavo's own campaign at a
   qualifying tier;
@@ -15,7 +17,9 @@ An account may publish while it holds any of three memberships:
   subscription, bought in Arkavo Creator and bound to the account through
   `POST /app-store/transactions`); or
 - it has linked a lifetime membership bought on market.arkavo.com
-  (`POST /market/link`) that the market still vouches for.
+  (`POST /market/link`) that the market still vouches for; or
+- an operator approved it (`PUT /admin/users/:id/publishing-approval`), and
+  the approval has not been revoked.
 
 authnz-rs proves this with the entitlement
 
@@ -37,7 +41,10 @@ The entitlement is **computed when a token is minted, and never stored**.
     - **App Store**: the feature is configured (`APP_STORE_*`) and a
       subscription record bound to the account is active (below); or
     - **market.arkavo.com**: the feature is configured (`MARKET_*`) and a
-      purchase linked to the account has a claim that verifies (below);
+      purchase linked to the account has a claim that verifies (below); or
+    - **operator approval**: the feature is configured
+      (`PUBLISHING_APPROVAL_CLIENT_IDS`) and the account's approval holds
+      (below);
   - the account has no publishing suspension.
 
   **The publisher campaign's owner qualifies** (0.21.1). That is Arkavo's own
@@ -49,7 +56,7 @@ The entitlement is **computed when a token is minted, and never stored**.
   grants nothing, and a suspension withholds it as it does for a member.
   The sources are independent: an account with no Patreon link, or with
   Patreon not configured at all, still gets the entitlement from an active App
-  Store membership or a market purchase.
+  Store membership, a market purchase or an operator's approval.
 - **Link role does not matter.** Consumer and creator links qualify in the same
   way: every link fetches memberships with the same `/identity` call and the
   same refresh-on-401 path. A creator's `arkavo_patreon` claim keeps its owned
@@ -90,7 +97,7 @@ The entitlement is **computed when a token is minted, and never stored**.
 
   These withhold the entitlement whichever source would have granted it:
   - the read of the account's publishing state (suspension, App Store
-    records and market links) fails;
+    records, market links and approval) fails;
   - the suspension record is malformed.
 
   `GET /entities/arkavo:<uuid>` answers a 5xx instead of a `200` without the
@@ -269,6 +276,116 @@ market pushes nothing. Contract: arkavo-com/market
 - **Deleting the account** frees the purchase: the sweep's link step removes
   the `market#` row, and the tombstone drops `market_links`.
 
+### Operator approval
+
+An operator can approve an account to publish without a membership: a
+person asks the operator's support, the operator checks the request, and
+approves the account by its handle. Code: `src/publishing_approval.rs`,
+`src/db/publishing_approval.rs`; the operator's tool is
+`scripts/publishing-approval.py` (below).
+
+- **The token says only that the account may publish.** The approval grants
+  the same FQN as the memberships, and the token never says which source
+  granted it or why. A reader checks for that exact FQN. The account's own
+  `https://arkavo.net/attr/creator/value/<uuid>` is in every account's token
+  and says nothing about publishing.
+- **Who may approve.** Only a service CWT (`client_credentials`) of a client
+  on `PUBLISHING_APPROVAL_CLIENT_IDS`, an operator's client whose secret stays
+  on the identity host. Identity refuses to start when a client on
+  `MODERATION_CLIENT_IDS` is also on it, so a moderation service never
+  approves publishers. Any other caller gets 401 (no or bad token) or 403.
+- **Feature on and off.** An empty or unset list turns approvals off: the
+  routes answer 403 and a recorded approval grants nothing, like a
+  membership whose source is not configured. A recorded approval counts
+  again once the list is set.
+- **Precedence.** A publishing suspension withholds it, as it does every
+  source. An approval and a membership are independent: revoking one leaves
+  the other granting, and the token carries the FQN once.
+- **Timing.** A mint reads the approval with the rest of the publishing
+  state, with a strongly consistent read, so the next token minted after an
+  approval carries the FQN, and the next one minted after a revocation does
+  not. Tokens already issued keep it until they expire, at most 1 hour.
+- **Never** in the registration token, never stored in
+  `credentials.entitlements`, never delegated to an agent, like every source.
+- **Deletion.** The tombstone drops the approval and its history with the
+  rest of the row. A deleted account's handle is retired and never issued
+  again, so an approval cannot pass to another person with the same name.
+
+| Request | Body | Answers |
+|---|---|---|
+| `GET /admin/handles/:handle` | none | `200 {handle, user_id}`; `404` for a handle nobody holds, a retired one or one without an owner; `400` for a value that is not a handle |
+| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true}` | `201` approved; `200` already approved (the first record is kept and returned) |
+| `DELETE /admin/users/:id/publishing-approval` | `{"reason": "…"}` | `200`, whether or not the account was approved |
+| `GET /admin/users/:id/publishing-approval` | none | `200` |
+
+- `handle` is the account's full, permanent handle. The `PUT` is refused
+  with `400` unless the handle is this account's, so an approval reaches the
+  person who asked, never another account by a typo. A handle names the
+  owner its handles-table row records. A row written before rows recorded
+  their owner names the account found by the handle's name, and only when
+  that account's own handle is the one given and its DID is the one the
+  row holds. A retired handle, or one with no row, names nobody. The
+  username is a changeable label and is never accepted.
+- `reason` is a ticket reference: 1 to 64 ASCII letters, digits or
+  `. _ : # / -`, otherwise `400`. No `@` or space passes, so no email address
+  or sentence about the person is stored.
+- `adult_confirmed` must be `true`, otherwise `400`: the approver confirms
+  the person is 18 or older, and the confirmation is stored with the
+  approval.
+- An account that doesn't exist or was deleted is `404`. A concurrent change
+  is `409`; retry.
+
+Each answer of the three account routes is the account's state, every
+source beside the approval:
+
+```json
+{
+  "user_id": "5c48ded9-…",
+  "handle": "name.example",
+  "approved": true,
+  "record": {
+    "handle": "name.example",
+    "reason": "SUP-1234",
+    "adult_confirmed": true,
+    "granted_by": "client:<id>",
+    "granted_at": 1796000000
+  },
+  "history": [],
+  "sources": {"approval": true, "patreon": false, "app_store": false, "market": false},
+  "suspended": false,
+  "publishing": true
+}
+```
+
+- A revocation adds `removed_by`, `removed_at` and `removal_reason` to
+  `record` and sets `approved` to `false`. An approval after a revocation
+  moves that record to `history` (oldest first). Nothing is deleted except by
+  account deletion.
+- `sources`: whether each source grants now. `patreon` and `market` are
+  `null` when Patreon or the market could not be asked. `publishing` is what
+  a token minted now carries: `false` while suspended, `null` when no source
+  grants and one could not be asked.
+- **The account row is the audit record**: every approval and revocation,
+  each with who, when, the ticket and the confirmation. Each change is also
+  an `audit publishing_approval` line at info level, without the ticket,
+  written only where the operator turns on info logging.
+
+**The operator's tool.** On the identity host, where the server's env file
+is readable:
+
+```bash
+python3 scripts/publishing-approval.py show    <handle>
+python3 scripts/publishing-approval.py approve <handle> --ticket <ticket>
+python3 scripts/publishing-approval.py revoke  <handle> --ticket <ticket>
+```
+
+It signs in as the first client on `PUBLISHING_APPROVAL_CLIENT_IDS` (or
+`--client`), resolves the handle, and shows the account id, the approval,
+every source, the suspension and what a token minted now carries. `approve`
+and `revoke` then ask, in the terminal, for the handle to be typed again, and
+`approve` for the approver's confirmation that the person is 18 or older,
+before they change anything. It never prints the client secret or the token.
+
 ### Lapse timing
 
 When a membership lapses (cancelled, `declined_patron`, or moved to a tier
@@ -323,6 +440,7 @@ Every setting is an environment variable. In production they go in
 | `MARKET_ISSUER` | The market's issuer (`https://market.arkavo.com`): the claims' `iss` and the base of `<issuer>/claim/<id>`. |
 | `MARKET_CLAIM_KEYS_PATH` | A JWK Set file of the **pinned** P-256 claim keys. Each `kid` must be the key's RFC 7638 thumbprint. |
 | `MARKET_ACCEPT_TEST_MODE` | Optional; `true` accepts Stripe test-mode claims (`cs_test_`, `livemode: false`). Default off. |
+| `PUBLISHING_APPROVAL_CLIENT_IDS` | Comma-separated OIDC client_ids whose service CWTs may approve, revoke and read publishing approvals and resolve handles. An operator's clients only; a client on `MODERATION_CLIENT_IDS` fails startup. Empty ⇒ 403, and recorded approvals grant nothing. |
 
 - If either `PATREON_PUBLISHER_*` variable is unset or empty, Patreon never
   grants the entitlement. If any of the first three `APP_STORE_*` variables is
@@ -332,8 +450,10 @@ Every setting is an environment variable. In production they go in
   never grants it and `POST /market/link` answers 503; a value that is set
   but unusable (a key file that does not parse, a `kid` that is not the
   thumbprint) leaves it off with a warning. The sources are configured
-  separately; with only Patreon configured a mint makes no extra DynamoDB
-  read for an account that does not qualify.
+  separately; with only Patreon configured (no App Store app, market or
+  approvals) a mint makes no extra DynamoDB read for an account that does
+  not qualify. With `PUBLISHING_APPROVAL_CLIENT_IDS` set, startup logs
+  `Publishing approval ENABLED: <n> operator client(s)`.
 - Startup logs the feature state once: `Creator publishing entitlement
   ENABLED: …` or `… DISABLED: …`. It warns when only one of the two variables
   is set.
@@ -398,8 +518,8 @@ curl -sS -X DELETE "https://identity.arkavo.net/admin/users/$ACCOUNT_ID/publishi
 
 ## Deploy
 
-1. **No table changes.** The suspension, the App Store records and the
-   market links are attributes on the existing `credentials` table (DynamoDB
+1. **No table changes.** The suspension, the App Store records, the
+   market links and the approval are attributes on the existing `credentials` table (DynamoDB
    is schemaless for non-key attributes), the App Store and market links are
    `appstore#<id>` and `market#<id>` rows of `identity_links`, and no new
    table, GSI or IAM grant is needed.
@@ -466,7 +586,14 @@ curl -sS -X DELETE "https://identity.arkavo.net/admin/users/$ACCOUNT_ID/publishi
    show `app_store notification type=TEST otid=- env=Production
    outcome=ignored=no_transaction`. A `400` means the TEST payload was
    refused, for example because it lacks `appAppleId`.
-10. Check end to end:
+10. For operator approvals: register an operator service client
+    (`OIDC_CLIENT_<TAG>_ID`, `_SECRET`, a dummy `_REDIRECT_URIS`), never one
+    on `MODERATION_CLIENT_IDS`, and set
+    `PUBLISHING_APPROVAL_CLIENT_IDS=<its client_id>`. After the restart the
+    log reports `Publishing approval ENABLED: 1 operator client(s)`, and
+    `python3 scripts/publishing-approval.py show <a handle>` shows that
+    account's sources.
+11. Check end to end:
     - a qualifying account's passkey auth CWT lists the FQN in
       `arkavo_entitlements`;
     - after `PUT …/publishing-suspension`, the next auth CWT does not list it;
@@ -479,6 +606,8 @@ curl -sS -X DELETE "https://identity.arkavo.net/admin/users/$ACCOUNT_ID/publishi
       the FQN.
 
 **Rollback:** unset the two `PATREON_PUBLISHER_*` variables (Patreon), one
-of the first three `APP_STORE_*` variables (App Store), or `MARKET_ISSUER`
-(market). No more tokens get the entitlement from that source. Stored
-suspensions and links are harmless and can stay.
+of the first three `APP_STORE_*` variables (App Store), `MARKET_ISSUER`
+(market) or `PUBLISHING_APPROVAL_CLIENT_IDS` (approvals). No more tokens get
+the entitlement from that source. Stored suspensions, links and approvals
+are harmless and can stay. A binary from before the approval ignores the
+approval attributes.

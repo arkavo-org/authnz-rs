@@ -1,0 +1,459 @@
+//! The operator's publishing approval: `PUT`/`DELETE`/`GET
+//! /admin/users/:id/publishing-approval` and `GET /admin/handles/:handle`.
+//!
+//! An operator approves an account to publish without a purchase or a
+//! Patreon membership. The approval is a fourth source of the derived
+//! creator-publishing entitlement ([`crate::publishing`]): the token carries
+//! the same value, never the source or the reason, and a publishing
+//! suspension withholds it like any other source. Contract:
+//! `docs/creator-publishing-entitlement.md`, "Operator approval".
+//!
+//! Only a service CWT of a client on `PUBLISHING_APPROVAL_CLIENT_IDS` may
+//! call these routes, and no client on `MODERATION_CLIENT_IDS` may be on
+//! that list, so moderating never approves publishers. An empty list turns
+//! the feature off: the routes answer 403 and recorded approvals grant
+//! nothing until it is set again.
+//!
+//! The `PUT` names the account twice, by its id in the path and by its
+//! handle in the body, and is refused unless the handles table says the
+//! handle is that account's: an operator approves the person who asked, by
+//! the permanent handle, never by the changeable username. `reason` is a
+//! ticket reference, never free text, so no personal data lands on the row.
+//! The approver confirms the person is 18 or older (`adult_confirmed`), which
+//! is stored with the approval.
+//!
+//! Every approval and revocation is recorded on the `credentials` row
+//! (`db/publishing_approval.rs`: who, when, why; a revocation is kept). That
+//! row is the audit record; the `audit publishing_approval` line is info
+//! level. A revocation reaches a verifier when the last token minted before
+//! it expires: at most an hour plus clock skew.
+
+use crate::AppState;
+use crate::app_store::{Grant, app_store_active};
+use crate::constants::APPROVAL_REASON_MAX_LEN;
+use crate::db::{
+    ApprovalGrant, ApprovalRecord, ApprovalRevocation, ApprovalState, DynamoDBError, HandleRowState,
+};
+use crate::entitlements::{EntitlementError, require_service_cwt_for};
+use crate::market::MarketGrant;
+use crate::patreon::{Materialized, PatreonState};
+use axum::{
+    Json,
+    extract::{Extension, Path},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use log::{error, info};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The longest handle accepted (a DNS name).
+const MAX_HANDLE_LEN: usize = 253;
+
+/// `PUBLISHING_APPROVAL_CLIENT_IDS`, refusing any id that is also a
+/// moderation client: a service that moderates must not also approve.
+pub(crate) fn approval_client_ids(
+    raw: Option<String>,
+    moderation_client_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let ids = crate::parse_id_list(raw);
+    if let Some(both) = ids.iter().find(|id| moderation_client_ids.contains(id)) {
+        return Err(format!(
+            "PUBLISHING_APPROVAL_CLIENT_IDS: {both:?} is also on MODERATION_CLIENT_IDS; \
+             a moderation client must not approve publishers"
+        ));
+    }
+    if ids.is_empty() {
+        log::info!(
+            "Publishing approval DISABLED: PUBLISHING_APPROVAL_CLIENT_IDS unset \
+             (/admin/users/:id/publishing-approval will 403)"
+        );
+    } else {
+        log::info!(
+            "Publishing approval ENABLED: {} operator client(s)",
+            ids.len()
+        );
+    }
+    Ok(ids)
+}
+
+/// Body of `PUT`. Each field is optional here so a missing one is a 400
+/// naming it, not the extractor's 422.
+#[derive(Debug, Deserialize)]
+pub struct ApprovalRequest {
+    pub handle: Option<String>,
+    pub reason: Option<String>,
+    pub adult_confirmed: Option<bool>,
+}
+
+/// Body of `DELETE`.
+#[derive(Debug, Deserialize)]
+pub struct RevocationRequest {
+    pub reason: Option<String>,
+}
+
+/// Which sources grant publishing now. `None`: the source could not be
+/// checked (Patreon or the market did not answer).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Sources {
+    pub approval: bool,
+    pub patreon: Option<bool>,
+    pub app_store: bool,
+    pub market: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApprovalView {
+    pub user_id: Uuid,
+    /// The account's permanent handle.
+    pub handle: String,
+    pub approved: bool,
+    /// The current record: the approval, with its revocation once revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<ApprovalRecord>,
+    /// Earlier records, oldest first.
+    pub history: Vec<ApprovalRecord>,
+    pub sources: Sources,
+    pub suspended: bool,
+    /// What a token minted now carries: `true` or `false`, or `null` when no
+    /// source grants and one could not be checked.
+    pub publishing: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HandleOwner {
+    pub handle: String,
+    pub user_id: Uuid,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApprovalError {
+    #[error(transparent)]
+    Auth(#[from] EntitlementError),
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("User not found")]
+    UserNotFound,
+    #[error("Handle not found")]
+    HandleNotFound,
+    #[error("Publishing approval changed concurrently; retry")]
+    Conflict,
+    #[error("Database error: {0}")]
+    Database(Box<DynamoDBError>),
+}
+
+impl From<DynamoDBError> for ApprovalError {
+    fn from(e: DynamoDBError) -> Self {
+        match e {
+            DynamoDBError::ConditionalConflict => ApprovalError::Conflict,
+            other => ApprovalError::Database(Box::new(other)),
+        }
+    }
+}
+
+impl IntoResponse for ApprovalError {
+    fn into_response(self) -> Response {
+        match self {
+            ApprovalError::Auth(e) => e.into_response(),
+            ApprovalError::BadRequest(m) => (StatusCode::BAD_REQUEST, m).into_response(),
+            ApprovalError::UserNotFound | ApprovalError::HandleNotFound => {
+                (StatusCode::NOT_FOUND, self.to_string()).into_response()
+            }
+            ApprovalError::Conflict => (StatusCode::CONFLICT, self.to_string()).into_response(),
+            ApprovalError::Database(e) => match *e {
+                DynamoDBError::TableNotExists(table) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Service setup incomplete: {} table not configured", table),
+                )
+                    .into_response(),
+                other => {
+                    error!("publishing approval: database error: {}", other);
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+                }
+            },
+        }
+    }
+}
+
+fn require_operator(
+    app_state: &AppState,
+    headers: &HeaderMap,
+) -> Result<crate::cwt::ArkavoClaims, ApprovalError> {
+    Ok(require_service_cwt_for(
+        app_state,
+        headers,
+        &app_state.publishing_approval_client_ids,
+    )?)
+}
+
+/// A ticket reference: 1 to [`APPROVAL_REASON_MAX_LEN`] ASCII letters,
+/// digits and `. _ : # / -`. No `@` or space can pass, so no email address
+/// or sentence about the person is ever stored.
+pub(crate) fn ticket_reference(raw: Option<String>) -> Result<String, ApprovalError> {
+    let reason = raw.unwrap_or_default().trim().to_string();
+    let ok = !reason.is_empty()
+        && reason.len() <= APPROVAL_REASON_MAX_LEN
+        && reason.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'#' | b'/' | b'-')
+        });
+    if ok {
+        Ok(reason)
+    } else {
+        Err(ApprovalError::BadRequest(format!(
+            "reason must be a ticket reference: 1 to {APPROVAL_REASON_MAX_LEN} letters, \
+             digits or . _ : # / -"
+        )))
+    }
+}
+
+/// A handle as the handles table keys it: lowercase letters, digits, `.`
+/// and `-`, at most [`MAX_HANDLE_LEN`].
+fn handle_of(raw: &str) -> Result<String, ApprovalError> {
+    let handle = raw.trim().to_ascii_lowercase();
+    let ok = !handle.is_empty()
+        && handle.len() <= MAX_HANDLE_LEN
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+    if ok {
+        Ok(handle)
+    } else {
+        Err(ApprovalError::BadRequest(
+            "handle must be the account's full handle".into(),
+        ))
+    }
+}
+
+/// The account whose permanent handle `handle` is. A retired handle, or
+/// one with no row, names nobody. A handles row that records an owner names
+/// that account and no other. A row from before handles recorded their
+/// owner (0.6.0) holds the DID it was written for: it names the account
+/// whose own handle (`UserCredentials::handle`) it is and whose DID it
+/// holds, found through the username the handle was made from
+/// (`<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX)), and
+/// nobody when that account is not the one.
+async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, ApprovalError> {
+    let db = &app_state.db_store;
+    match db.handle_row_owner(handle).await? {
+        (HandleRowState::Retired | HandleRowState::Absent, ..) => Ok(None),
+        (_, Some(owner), _) => Ok(Some(owner)),
+        (HandleRowState::Issued, None, Some(did)) => {
+            let Some(name) = handle.strip_suffix(crate::constants::HANDLE_SUFFIX) else {
+                return Ok(None);
+            };
+            Ok(db
+                .get_user_by_name(name)
+                .await?
+                .filter(|u| u.handle.eq_ignore_ascii_case(handle) && u.did == did)
+                .map(|u| u.user_id))
+        }
+        (HandleRowState::Issued, None, None) => Ok(None),
+    }
+}
+
+/// The account's approval state beside every other source, as a mint would
+/// decide now.
+async fn view(
+    app_state: &AppState,
+    patreon: &PatreonState,
+    user_id: Uuid,
+) -> Result<ApprovalView, ApprovalError> {
+    let db = &app_state.db_store;
+    let approval: ApprovalState = db
+        .get_publishing_approval(&user_id)
+        .await?
+        .ok_or(ApprovalError::UserNotFound)?;
+    let account = db
+        .get_user_for_mint(&user_id)
+        .await?
+        .ok_or(ApprovalError::UserNotFound)?;
+    let state = match account.publishing {
+        Some(state) => state,
+        None => db
+            .get_publishing_state(&user_id)
+            .await?
+            .ok_or(ApprovalError::UserNotFound)?,
+    };
+    let now = Utc::now().timestamp();
+    let patreon_ok =
+        match crate::patreon::materialize_for_user_resolved(app_state, patreon, user_id).await {
+            Materialized::Unavailable => None,
+            outcome => Some(
+                match (app_state.publisher.as_ref().as_ref(), outcome.snapshot()) {
+                    (Some(cfg), Some(snap)) => crate::publishing::qualifies(cfg, &snap, now),
+                    _ => false,
+                },
+            ),
+        };
+    let app_store_ok = app_state
+        .app_store
+        .as_ref()
+        .as_ref()
+        .is_some_and(|cfg| app_store_active(cfg, Grant::Publish, &state.app_store, now));
+    let market_ok = match app_state.market.as_ref().as_ref() {
+        Some(source) if !state.market_links.is_empty() => {
+            match source.grant(&state.market_links).await {
+                MarketGrant::Granted(fqns) => Some(
+                    fqns.iter()
+                        .any(|e| e == crate::constants::ENTITLEMENT_CREATOR_PUBLISH),
+                ),
+                MarketGrant::NotGranted => Some(false),
+                MarketGrant::Unavailable => None,
+            }
+        }
+        _ => Some(false),
+    };
+    let sources = Sources {
+        approval: crate::publishing::approvals_on(app_state) && state.approved,
+        patreon: patreon_ok,
+        app_store: app_store_ok,
+        market: market_ok,
+    };
+    let suspended = state.suspension.is_some();
+    let any = sources.approval
+        || sources.app_store
+        || sources.patreon == Some(true)
+        || sources.market == Some(true);
+    let unknown = sources.patreon.is_none() || sources.market.is_none();
+    let publishing = if suspended {
+        Some(false)
+    } else if any {
+        Some(true)
+    } else if unknown {
+        None
+    } else {
+        Some(false)
+    };
+    Ok(ApprovalView {
+        user_id,
+        handle: account.handle,
+        approved: approval.is_approved(),
+        record: approval.current,
+        history: approval.history,
+        sources,
+        suspended,
+        publishing,
+    })
+}
+
+/// `PUT /admin/users/:id/publishing-approval` `{"handle", "reason",
+/// "adult_confirmed": true}`: approve. 201 with the new record; 200 with the
+/// first record when the account is already approved (that record is
+/// kept); 400 for a handle that is not this account's, a reason that is not
+/// a ticket reference or no confirmation; 404 for no live account.
+pub async fn put_publishing_approval(
+    Extension(app_state): Extension<AppState>,
+    Extension(patreon): Extension<PatreonState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<ApprovalRequest>,
+) -> Result<Response, ApprovalError> {
+    let claims = require_operator(&app_state, &headers)?;
+    let reason = ticket_reference(req.reason)?;
+    if req.adult_confirmed != Some(true) {
+        return Err(ApprovalError::BadRequest(
+            "adult_confirmed must be true: the approver confirms the person is 18 or older".into(),
+        ));
+    }
+    let handle = handle_of(req.handle.as_deref().unwrap_or_default())?;
+    if owner_of(&app_state, &handle).await? != Some(user_id) {
+        return Err(ApprovalError::BadRequest(
+            "handle is not this account's".into(),
+        ));
+    }
+    let grant = ApprovalRecord {
+        handle,
+        reason,
+        adult_confirmed: true,
+        granted_by: claims.sub.clone(),
+        granted_at: Utc::now().timestamp(),
+        removed_by: None,
+        removed_at: None,
+        removal_reason: None,
+    };
+    let status = match app_state
+        .db_store
+        .grant_publishing_approval(&user_id, &grant)
+        .await?
+    {
+        ApprovalGrant::Granted(_) => {
+            info!(
+                "audit publishing_approval outcome=approved user_id={} granted_by={}",
+                user_id, grant.granted_by
+            );
+            StatusCode::CREATED
+        }
+        ApprovalGrant::AlreadyApproved(existing) => {
+            info!(
+                "audit publishing_approval outcome=already_approved user_id={} requested_by={} granted_by={}",
+                user_id, claims.sub, existing.granted_by
+            );
+            StatusCode::OK
+        }
+        ApprovalGrant::UserNotFound => return Err(ApprovalError::UserNotFound),
+    };
+    Ok((status, Json(view(&app_state, &patreon, user_id).await?)).into_response())
+}
+
+/// `DELETE /admin/users/:id/publishing-approval` `{"reason"}`: revoke. The
+/// record stays, with who revoked it, when and why. 200 with the account's
+/// state whether or not it was approved; 404 for no live account.
+pub async fn delete_publishing_approval(
+    Extension(app_state): Extension<AppState>,
+    Extension(patreon): Extension<PatreonState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<RevocationRequest>,
+) -> Result<Json<ApprovalView>, ApprovalError> {
+    let claims = require_operator(&app_state, &headers)?;
+    let reason = ticket_reference(req.reason)?;
+    match app_state
+        .db_store
+        .revoke_publishing_approval(&user_id, &claims.sub, Utc::now().timestamp(), &reason)
+        .await?
+    {
+        ApprovalRevocation::Revoked(record) => info!(
+            "audit publishing_approval outcome=revoked user_id={} removed_by={} granted_by={} granted_at={}",
+            user_id, claims.sub, record.granted_by, record.granted_at
+        ),
+        ApprovalRevocation::NotApproved => info!(
+            "audit publishing_approval outcome=not_approved user_id={} removed_by={}",
+            user_id, claims.sub
+        ),
+        ApprovalRevocation::UserNotFound => return Err(ApprovalError::UserNotFound),
+    }
+    Ok(Json(view(&app_state, &patreon, user_id).await?))
+}
+
+/// `GET /admin/users/:id/publishing-approval`: the approval, its history,
+/// each source's state, the suspension and what a token minted now carries.
+pub async fn get_publishing_approval(
+    Extension(app_state): Extension<AppState>,
+    Extension(patreon): Extension<PatreonState>,
+    headers: HeaderMap,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<ApprovalView>, ApprovalError> {
+    require_operator(&app_state, &headers)?;
+    Ok(Json(view(&app_state, &patreon, user_id).await?))
+}
+
+/// `GET /admin/handles/:handle`: the account a handle names, for the
+/// operator's tool. 404 for no handle, a retired one or one without an
+/// owner.
+pub async fn get_handle_owner(
+    Extension(app_state): Extension<AppState>,
+    headers: HeaderMap,
+    Path(handle): Path<String>,
+) -> Result<Json<HandleOwner>, ApprovalError> {
+    require_operator(&app_state, &headers)?;
+    let handle = handle_of(&handle)?;
+    let user_id = owner_of(&app_state, &handle)
+        .await?
+        .ok_or(ApprovalError::HandleNotFound)?;
+    Ok(Json(HandleOwner { handle, user_id }))
+}
+
+#[cfg(test)]
+#[path = "publishing_approval_tests.rs"]
+mod tests;

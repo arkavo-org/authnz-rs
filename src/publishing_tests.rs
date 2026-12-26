@@ -664,13 +664,23 @@ mod app_store_source {
         f.state.db_store = Arc::new(f.store.counting_get_items(reads.clone()));
         let snap = qualifying_snapshot("consumer");
 
-        // Neither Patreon publishing nor the App Store configured.
+        // Neither Patreon publishing, the App Store nor approvals configured.
         f.state.publisher = Arc::new(None);
         f.state.app_store = Arc::new(None);
+        let approvers = std::mem::take(&mut f.state.publishing_approval_client_ids);
         let derived =
             crate::publishing::derived_entitlements(&f.state, Some(f.user_id), Some(&snap)).await;
         assert!(derived.is_empty());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // Approvals on: an approval could grant, so the row is read.
+        f.state.publishing_approval_client_ids = approvers;
+        let derived =
+            crate::publishing::derived_entitlements(&f.state, Some(f.user_id), Some(&snap)).await;
+        assert!(derived.is_empty());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        reads.store(0, Ordering::SeqCst);
+        f.state.publishing_approval_client_ids = Arc::default();
 
         // Patreon configured but the membership does not qualify, App Store off.
         f.state.publisher = Arc::new(Some(publisher_cfg()));
@@ -1386,6 +1396,7 @@ mod paths {
                 .into_iter()
                 .collect(),
             market_links: Vec::new(),
+            approved: false,
         }
     }
 

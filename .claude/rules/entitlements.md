@@ -32,10 +32,12 @@ paths:
   non-revoked record of a product configured for publishing, in an
   environment its app accepts, unexpired
   counting any billing-retry grace), **or** a linked market.arkavo.com
-  lifetime claim still verifies (`market.rs`), and the account has no
+  lifetime claim still verifies (`market.rs`), **or** an operator's
+  approval holds (`publishing_approval.rs`, below), and the account has no
   publishing suspension. One `get_publishing_state` read (the `credentials`
-  row, strongly consistent) yields the suspension, the App Store records and
-  the market links, and happens only when a source can grant. Fails closed.
+  row, strongly consistent) yields the suspension, the App Store records,
+  the market links and the approval, and happens only when a source can
+  grant. Fails closed.
 - Carried in `ArkavoUserClaims::derived_entitlements`, so
   `mint_registration_token` drops it (~99-year token), and
   `entitlements::validate_fqns` refuses to store it (never delegable to
@@ -201,6 +203,40 @@ lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
   `CREATOR_ACCESS_LISTED_SECONDS` (90 d) after the access ended; all
   refunded ⇒ left out. `creator_live: false` tells the app to have the
   buyer cancel: Apple keeps billing a deleted creator's subscribers.
+
+## publishing_approval.rs: The operator's publishing approval (0.67.0)
+
+Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entitlement.md),
+"Operator approval"; the operator's tool is `scripts/publishing-approval.py`.
+
+- A fourth publishing source, the same FQN, never the source or reason in
+  the token. Read as `PublishingState::approved` in the one
+  `get_publishing_state` read (fail closed: absent, malformed, revoked or
+  without `adult_confirmed: true` is not held). Counts only while
+  `PUBLISHING_APPROVAL_CLIENT_IDS` is non-empty (`publishing::approvals_on`),
+  like a membership whose source is unconfigured; that also keeps a
+  Patreon-only deployment's no-read path. A suspension withholds it.
+- `PUT`/`DELETE`/`GET /admin/users/:id/publishing-approval` and
+  `GET /admin/handles/:handle`: service CWT on
+  `PUBLISHING_APPROVAL_CLIENT_IDS` only (startup fails if an id is also on
+  `MODERATION_CLIENT_IDS`). The `PUT` takes `{handle, reason,
+  adult_confirmed}` and is refused (400) unless the handle resolves to the
+  path's account (`owner_of`): approve by the permanent handle, never the
+  username. A handles row's recorded owner is the only answer; a row from
+  before handles recorded owners (0.6.0) resolves through the username
+  lookup only when that account's own `UserCredentials::handle` is the
+  handle and its `did` is the row's; a retired handle, or one with no row,
+  names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
+  `APPROVAL_REASON_MAX_LEN` (64) of `[A-Za-z0-9._:#/-]`), so no email or
+  free text lands on the row. `adult_confirmed` must be `true` and is stored.
+- Storage follows the moderator role's (`db/publishing_approval.rs`): the
+  current record, a revocation recorded on it, a re-approval moving the
+  revoked record to the history in the same conditional write. **The row is
+  the audit record**; the `audit publishing_approval` line (info, no ticket)
+  appears only where info logging is on. The tombstone drops both.
+- The view (`GET`, and the answer of `PUT` and `DELETE`) shows every
+  source's state beside the approval (`patreon`/`market` `null` when they
+  could not be asked), the suspension and what a mint now carries.
 
 ## moderator.rs: The moderator role (#182)
 
