@@ -225,8 +225,8 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   username. A handles row's recorded owner is the only answer; a row from
   before handles recorded owners (0.6.0) resolves through the username
   lookup only when that account's own `UserCredentials::handle` is the
-  handle and its `did` is the row's (`scripts/backfill-handle-owners.py`'s
-  rule); a retired handle, or one with no row, names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
+  handle and its `did` is the row's; a retired handle, or one with no row,
+  names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
   `APPROVAL_REASON_MAX_LEN` (64) of `[A-Za-z0-9._:#/-]`), so no email or
   free text lands on the row. `adult_confirmed` must be `true` and is stored.
 - Storage follows the moderator role's (`db/publishing_approval.rs`): the

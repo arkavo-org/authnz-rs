@@ -232,8 +232,7 @@ fn handle_of(raw: &str) -> Result<String, ApprovalError> {
 /// whose own handle (`UserCredentials::handle`) it is and whose DID it
 /// holds, found through the username the handle was made from
 /// (`<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX)), and
-/// nobody when that account is not the one. The rule
-/// `scripts/backfill-handle-owners.py` writes the owner by.
+/// nobody when that account is not the one.
 async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, ApprovalError> {
     let db = &app_state.db_store;
     match db.handle_row_owner(handle).await? {
