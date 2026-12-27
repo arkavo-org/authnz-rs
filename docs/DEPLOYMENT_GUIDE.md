@@ -917,8 +917,8 @@ it back; otherwise `503 session store unavailable`. Every sign-in writes its
 ceremony there first, so a store that refuses writes (a full disk under
 Redis, an ACL change) fails every sign-in. One probe answers all requests
 for 5 seconds, so frequent checks cost the store little. The probe key is
-`authnz:eph:health:probe` (`SET` with `EX`, then `GET`): a Redis ACL must
-allow it, or `/health` stays 503.
+`authnz:eph:health:probe-<random>`, one per process (`SET` with `EX`, then
+`GET`): a Redis ACL must allow it, or `/health` stays 503.
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://identity.example/health

@@ -19,9 +19,11 @@ use chrono::Utc;
 use log::{error, info};
 use std::sync::{Arc, Mutex};
 
-/// The probe's namespace in the ephemeral store (`authnz:eph:health:probe`).
+/// The probe's namespace in the ephemeral store
+/// (`authnz:eph:health:probe-<random>`, one key per process, so two
+/// processes sharing one Redis, as during a deploy, never read each other's
+/// value).
 const NAMESPACE: &str = "health";
-const PROBE_ID: &str = "probe";
 /// The probe key's lifetime: it outlives no interval by much.
 const PROBE_TTL_SECONDS: i64 = 30;
 /// A probe's result answers every request for this long.
@@ -63,6 +65,8 @@ fn answer(healthy: bool, with_body: bool) -> Response {
 #[derive(Clone)]
 struct Probe {
     store: EphemeralStore,
+    /// This process's key, `probe-<random>`.
+    id: Arc<str>,
     /// `(when, healthy)` of the last probe.
     last: Arc<Mutex<Option<(i64, bool)>>>,
     /// One probe at a time; the others wait for its answer.
@@ -71,8 +75,16 @@ struct Probe {
 
 impl Probe {
     fn new(store: EphemeralStore) -> Self {
+        let mut bytes = [0u8; 8];
+        // Without randomness, a fixed key: only another process's write could
+        // then make a probe fail, never a working store look healthy.
+        let suffix = match getrandom::getrandom(&mut bytes) {
+            Ok(()) => hex::encode(bytes),
+            Err(_) => "fixed".to_string(),
+        };
         Self {
             store,
+            id: format!("probe-{suffix}").into(),
             last: Arc::new(Mutex::new(None)),
             running: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -93,7 +105,8 @@ impl Probe {
         if let Some(healthy) = self.recent() {
             return healthy;
         }
-        let outcome = match tokio::time::timeout(PROBE_DEADLINE, probe(&self.store)).await {
+        let outcome = match tokio::time::timeout(PROBE_DEADLINE, probe(&self.store, &self.id)).await
+        {
             Ok(outcome) => outcome,
             Err(_) => Err(format!("no answer within {} s", PROBE_DEADLINE.as_secs())),
         };
@@ -116,15 +129,15 @@ impl Probe {
     }
 }
 
-/// Write a fresh random value under the probe key and read it back.
-async fn probe(store: &EphemeralStore) -> Result<(), String> {
+/// Write a fresh random value under the probe key `id` and read it back.
+async fn probe(store: &EphemeralStore, id: &str) -> Result<(), String> {
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes).map_err(|e| format!("RNG failure: {e}"))?;
     let value = hex::encode(bytes);
     store
-        .put_keyed(NAMESPACE, PROBE_ID, &value, PROBE_TTL_SECONDS)
+        .put_keyed(NAMESPACE, id, &value, PROBE_TTL_SECONDS)
         .await?;
-    match store.peek::<String>(NAMESPACE, PROBE_ID).await? {
+    match store.peek::<String>(NAMESPACE, id).await? {
         Some(read) if read == value => Ok(()),
         Some(_) => Err("read back another value".into()),
         None => Err("read back nothing".into()),
@@ -187,6 +200,24 @@ mod tests {
         );
     }
 
+    /// Two processes sharing one store (a deploy's overlap) probe their own
+    /// keys, so one's write never fails the other's read.
+    #[tokio::test]
+    async fn two_processes_on_one_store_probe_their_own_keys() {
+        let store = EphemeralStore::local_only();
+        let (a, b) = (Probe::new(store.clone()), Probe::new(store.clone()));
+        assert_ne!(a.id, b.id);
+        let a_value = "a".to_string();
+        store
+            .put_keyed(NAMESPACE, &a.id, &a_value, PROBE_TTL_SECONDS)
+            .await
+            .unwrap();
+        assert!(b.healthy().await);
+        let still: String = store.peek(NAMESPACE, &a.id).await.unwrap().unwrap();
+        assert_eq!(still, a_value, "b never wrote a's key");
+        assert!(a.healthy().await);
+    }
+
     /// One probe answers every request for the interval: a flood of checks
     /// costs the store one write.
     #[tokio::test]
@@ -194,17 +225,17 @@ mod tests {
         let store = EphemeralStore::local_only();
         let probe = Probe::new(store.clone());
         assert!(probe.healthy().await);
-        let first: String = store.peek(NAMESPACE, PROBE_ID).await.unwrap().unwrap();
+        let first: String = store.peek(NAMESPACE, &probe.id).await.unwrap().unwrap();
         for _ in 0..20 {
             assert!(probe.healthy().await);
         }
-        let still: String = store.peek(NAMESPACE, PROBE_ID).await.unwrap().unwrap();
+        let still: String = store.peek(NAMESPACE, &probe.id).await.unwrap().unwrap();
         assert_eq!(first, still, "no second write within the interval");
 
         // Once the interval has passed, the next request probes again.
         *probe.last.lock().unwrap() = Some((Utc::now().timestamp() - PROBE_INTERVAL_SECONDS, true));
         assert!(probe.healthy().await);
-        let next: String = store.peek(NAMESPACE, PROBE_ID).await.unwrap().unwrap();
+        let next: String = store.peek(NAMESPACE, &probe.id).await.unwrap().unwrap();
         assert_ne!(first, next);
     }
 }
