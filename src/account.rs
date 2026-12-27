@@ -232,6 +232,7 @@ pub async fn delete_account(
         apple,
         user_id,
         user.handle,
+        user.did,
         now,
     ))
     .await
@@ -250,6 +251,7 @@ async fn accept_deletion(
     apple: AppleTokens,
     user_id: Uuid,
     handle: String,
+    did: String,
     now: i64,
 ) -> Result<AccountDeletion, AccountError> {
     let db = &app_state.db_store;
@@ -259,8 +261,10 @@ async fn accept_deletion(
     })?;
     // Before the tombstone frees the username: from here the handle has a
     // row, so no registrant is issued it before it is retired (#132). Not
-    // best effort; without the row the window lasts until the sweep.
-    db.claim_handle_row(&handle, &user_id).await?;
+    // best effort; without the row the window lasts until the sweep. A row
+    // from before 0.6.0 that holds the account's DID becomes the account's
+    // here, so the retirement below removes that DID.
+    db.claim_handle_row(&handle, &user_id, &did).await?;
 
     let deletion = match db
         .tombstone_account(&user_id, &deletion_id, Some(&handle), now)

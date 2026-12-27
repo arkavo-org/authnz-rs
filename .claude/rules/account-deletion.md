@@ -20,7 +20,10 @@ paths:
   no `username` it leaves the `username-index` GSI. **Before** the tombstone,
   `claim_handle_row` makes sure the handle has a row naming the account (a
   failure fails the request), so registration, which refuses a handle with
-  any row, cannot issue it in the gap. After it, the row is **retired**
+  any row, cannot issue it in the gap. A row from before 0.6.0 (no
+  `user_id`) is claimed only when its `did` is the account's (0.67.1):
+  otherwise deletion left it holding the DID, and the resolveHandle Lambda
+  answered it after the account was gone. After it, the row is **retired**
   (best effort, and again by the sweep): `retire_handle_if_owned` removes
   `did` and `user_id` and sets `retired_at`, so the resolveHandle Lambda
   answers 404 and the handle, and with it the username, is never issued
