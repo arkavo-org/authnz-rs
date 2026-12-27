@@ -115,6 +115,7 @@ contract changes only with the teams that build against it.
 | Account deletion | `account.rs`, `db/account.rs` | `account-deletion.md` | `docs/account-deletion.md`, `docs/account-deletion-lookup.md` |
 | DynamoDB tables and rows | `db.rs`, `db/` | `dynamodb-schema.md` | |
 | Operator home page and icons | `site.rs` | `site.md` | |
+| Health check (session-store probe) | `health.rs` | `health.md` | |
 | Server edge: connection, time, size and rate limits, response headers | `edge.rs`, `main.rs` | | |
 | did:webvh passports, handle bindings | `webvh.rs` | `webvh.md` | `docs/did-handle-binding.md` |
 
