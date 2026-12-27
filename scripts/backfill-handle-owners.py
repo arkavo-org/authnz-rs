@@ -25,6 +25,10 @@ This sets `user_id` on such a row only when all of these hold:
 - that account's `did` is the row's `did`;
 - the account has a passkey (or --include-without-passkey).
 
+A row no live account has is never filled. It may be a seed or the row of an
+account deleted before 0.67.1, and it still answers resolveHandle; the dry
+run counts these rows so an operator can look at them by name.
+
 Each write is one transaction: the handle row must still name no owner, be
 unretired and hold that DID, and the account row must still be live with
 that DID. Anything else is skipped and counted, never overwritten.
@@ -210,7 +214,11 @@ def main() -> int:
         if not did:
             skipped["the row has no DID"] += 1
         elif not who:
-            skipped["no live account has this handle"] += 1
+            # A seed, or the row of an account deleted before 0.67.1 (the
+            # tombstone keeps no DID, so the two can't be told apart here).
+            # Either way it still answers resolveHandle: look at these by
+            # name and retire them by hand if they should not.
+            skipped["no live account has this handle (a seed, or an account deleted before 0.67.1)"] += 1
         elif len(who) > 1:
             skipped["more than one live account has this handle"] += 1
         elif text(who[0], "did") != did:
