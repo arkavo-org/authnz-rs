@@ -204,10 +204,10 @@ lookup (opentdf-platform#80); identity owns it (decision log, Creator#182).
   refunded ⇒ left out. `creator_live: false` tells the app to have the
   buyer cancel: Apple keeps billing a deleted creator's subscribers.
 
-## publishing_approval.rs: The operator's publishing approval (0.67.0)
+## publishing_approval.rs: The publishing approval (0.67.0)
 
 Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entitlement.md),
-"Operator approval"; the operator's tool is `scripts/publishing-approval.py`.
+"Publishing approval"; the command-line tool is `scripts/publishing-approval.py`.
 
 - A fourth publishing source, the same FQN, never the source or reason in
   the token. Read as `PublishingState::approved` in the one
@@ -218,8 +218,9 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   Patreon-only deployment's no-read path. A suspension withholds it.
 - `PUT`/`DELETE`/`GET /admin/users/:id/publishing-approval` and
   `GET /admin/handles/:handle`: service CWT on
-  `PUBLISHING_APPROVAL_CLIENT_IDS` only (startup fails if an id is also on
-  `MODERATION_CLIENT_IDS`). The `PUT` takes `{handle, reason,
+  `PUBLISHING_APPROVAL_CLIENT_IDS` only. It may list the moderation client
+  (0.68.0, owner decision 2026-12-26): whoever can block publishing also
+  grants it, and the suspension still wins. The `PUT` takes `{handle, reason,
   adult_confirmed}` and is refused (400) unless the handle resolves to the
   path's account (`owner_of`): approve by the permanent handle, never the
   username. A handles row's recorded owner is the only answer; a row from

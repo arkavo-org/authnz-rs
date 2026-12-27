@@ -8,8 +8,8 @@ Issue [#91](https://github.com/arkavo-org/authnz-rs/issues/91); the market sourc
 
 ## Behaviour
 
-An account may publish while it holds any of three memberships, or an
-operator has approved it:
+An account may publish while it holds any of three memberships, or it has
+been approved:
 
 - its linked Patreon identity is a paying patron of Arkavo's own campaign at a
   qualifying tier;
@@ -18,8 +18,9 @@ operator has approved it:
   `POST /app-store/transactions`); or
 - it has linked a lifetime membership bought on market.arkavo.com
   (`POST /market/link`) that the market still vouches for; or
-- an operator approved it (`PUT /admin/users/:id/publishing-approval`), and
-  the approval has not been revoked.
+- a moderator or an operator approved it
+  (`PUT /admin/users/:id/publishing-approval`), and the approval has not been
+  revoked.
 
 authnz-rs proves this with the entitlement
 
@@ -42,7 +43,7 @@ The entitlement is **computed when a token is minted, and never stored**.
       subscription record bound to the account is active (below); or
     - **market.arkavo.com**: the feature is configured (`MARKET_*`) and a
       purchase linked to the account has a claim that verifies (below); or
-    - **operator approval**: the feature is configured
+    - **publishing approval**: the feature is configured
       (`PUBLISHING_APPROVAL_CLIENT_IDS`) and the account's approval holds
       (below);
   - the account has no publishing suspension.
@@ -276,13 +277,13 @@ market pushes nothing. Contract: arkavo-com/market
 - **Deleting the account** frees the purchase: the sweep's link step removes
   the `market#` row, and the tombstone drops `market_links`.
 
-### Operator approval
+### Publishing approval
 
-An operator can approve an account to publish without a membership: a
-person asks the operator's support, the operator checks the request, and
-approves the account by its handle. Code: `src/publishing_approval.rs`,
-`src/db/publishing_approval.rs`; the operator's tool is
-`scripts/publishing-approval.py` (below).
+A moderator, or an operator, can approve an account to publish without a
+membership: a person sends their handle to support, the approver checks the
+request, and approves the account by its handle. Code:
+`src/publishing_approval.rs`, `src/db/publishing_approval.rs`; the
+command-line tool is `scripts/publishing-approval.py` (below).
 
 - **The token says only that the account may publish.** The approval grants
   the same FQN as the memberships, and the token never says which source
@@ -290,10 +291,15 @@ approves the account by its handle. Code: `src/publishing_approval.rs`,
   `https://arkavo.net/attr/creator/value/<uuid>` is in every account's token
   and says nothing about publishing.
 - **Who may approve.** Only a service CWT (`client_credentials`) of a client
-  on `PUBLISHING_APPROVAL_CLIENT_IDS`, an operator's client whose secret stays
-  on the identity host. Identity refuses to start when a client on
-  `MODERATION_CLIENT_IDS` is also on it, so a moderation service never
-  approves publishers. Any other caller gets 401 (no or bad token) or 403.
+  on `PUBLISHING_APPROVAL_CLIENT_IDS`. The list may name the moderation
+  service, the client on `MODERATION_CLIENT_IDS` that suspends publishing:
+  whoever can block publishing also grants it (0.68.0), and a suspension
+  still withholds an approval. Identity sees only the service: the service
+  decides which person may approve (a holder of the `moderator` role,
+  `docs/moderator-role.md`) and keeps its own record of who did. Listing it
+  means that service's secret can grant publishing as well as withhold it.
+  An operator's own client may be listed too. Any other caller gets 401 (no
+  or bad token) or 403.
 - **Feature on and off.** An empty or unset list turns approvals off: the
   routes answer 403 and a recorded approval grants nothing, like a
   membership whose source is not configured. A recorded approval counts
@@ -370,8 +376,8 @@ source beside the approval:
   an `audit publishing_approval` line at info level, without the ticket,
   written only where the operator turns on info logging.
 
-**The operator's tool.** On the identity host, where the server's env file
-is readable:
+**The command-line tool.** On the identity host, where the server's env
+file is readable:
 
 ```bash
 python3 scripts/publishing-approval.py show    <handle>
@@ -440,7 +446,7 @@ Every setting is an environment variable. In production they go in
 | `MARKET_ISSUER` | The market's issuer (`https://market.arkavo.com`): the claims' `iss` and the base of `<issuer>/claim/<id>`. |
 | `MARKET_CLAIM_KEYS_PATH` | A JWK Set file of the **pinned** P-256 claim keys. Each `kid` must be the key's RFC 7638 thumbprint. |
 | `MARKET_ACCEPT_TEST_MODE` | Optional; `true` accepts Stripe test-mode claims (`cs_test_`, `livemode: false`). Default off. |
-| `PUBLISHING_APPROVAL_CLIENT_IDS` | Comma-separated OIDC client_ids whose service CWTs may approve, revoke and read publishing approvals and resolve handles. An operator's clients only; a client on `MODERATION_CLIENT_IDS` fails startup. Empty ⇒ 403, and recorded approvals grant nothing. |
+| `PUBLISHING_APPROVAL_CLIENT_IDS` | Comma-separated OIDC client_ids whose service CWTs may approve, revoke and read publishing approvals and resolve handles: the moderation client, an operator's own client, or both. Empty ⇒ 403, and recorded approvals grant nothing. |
 
 - If either `PATREON_PUBLISHER_*` variable is unset or empty, Patreon never
   grants the entitlement. If any of the first three `APP_STORE_*` variables is
@@ -453,7 +459,7 @@ Every setting is an environment variable. In production they go in
   separately; with only Patreon configured (no App Store app, market or
   approvals) a mint makes no extra DynamoDB read for an account that does
   not qualify. With `PUBLISHING_APPROVAL_CLIENT_IDS` set, startup logs
-  `Publishing approval ENABLED: <n> operator client(s)`.
+  `Publishing approval ENABLED: <n> client(s)`.
 - Startup logs the feature state once: `Creator publishing entitlement
   ENABLED: …` or `… DISABLED: …`. It warns when only one of the two variables
   is set.
@@ -586,11 +592,10 @@ curl -sS -X DELETE "https://identity.arkavo.net/admin/users/$ACCOUNT_ID/publishi
    show `app_store notification type=TEST otid=- env=Production
    outcome=ignored=no_transaction`. A `400` means the TEST payload was
    refused, for example because it lacks `appAppleId`.
-10. For operator approvals: register an operator service client
-    (`OIDC_CLIENT_<TAG>_ID`, `_SECRET`, a dummy `_REDIRECT_URIS`), never one
-    on `MODERATION_CLIENT_IDS`, and set
-    `PUBLISHING_APPROVAL_CLIENT_IDS=<its client_id>`. After the restart the
-    log reports `Publishing approval ENABLED: 1 operator client(s)`, and
+10. For approvals: set `PUBLISHING_APPROVAL_CLIENT_IDS` to the moderation
+    client's id, or to an operator's own service client (`OIDC_CLIENT_<TAG>_ID`,
+    `_SECRET`, a dummy `_REDIRECT_URIS`). After the restart the log reports
+    `Publishing approval ENABLED: 1 client(s)`, and on the identity host
     `python3 scripts/publishing-approval.py show <a handle>` shows that
     account's sources.
 11. Check end to end:

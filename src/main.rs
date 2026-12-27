@@ -504,9 +504,9 @@ pub struct AppState {
     pub moderator_admin_client_ids: Arc<Vec<String>>,
     /// client_ids whose service CWTs may approve, revoke and read publishing
     /// approvals at `/admin/users/:id/publishing-approval` and resolve
-    /// `/admin/handles/:handle` (`PUBLISHING_APPROVAL_CLIENT_IDS`). Never one
-    /// of `moderation_client_ids` (startup fails). Empty ⇒ 403, and recorded
-    /// approvals grant nothing.
+    /// `/admin/handles/:handle` (`PUBLISHING_APPROVAL_CLIENT_IDS`). May hold
+    /// a moderation client (0.68.0). Empty ⇒ 403, and recorded approvals
+    /// grant nothing.
     pub publishing_approval_client_ids: Arc<Vec<String>>,
     /// Arkavo's Patreon campaign + qualifying tier IDs for the derived
     /// creator-publishing entitlement (`PATREON_PUBLISHER_CAMPAIGN_ID`,
@@ -854,10 +854,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("MODERATOR_ADMIN_CLIENT_IDS").ok(),
         &moderation_client_ids,
     )?;
-    let publishing_approval_client_ids = publishing_approval::approval_client_ids(
-        env::var("PUBLISHING_APPROVAL_CLIENT_IDS").ok(),
-        &moderation_client_ids,
-    )?;
+    let publishing_approval_client_ids =
+        publishing_approval::approval_client_ids(env::var("PUBLISHING_APPROVAL_CLIENT_IDS").ok());
     let publisher = publishing::PublisherConfig::from_env();
     let app_store = app_store::AppStoreConfig::from_env();
     // The claims' audience is this identity's issuer.
@@ -1173,7 +1171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // Admin: an operator's publishing approval, a source of the derived
         // creator-publishing entitlement. Service CWT on
-        // PUBLISHING_APPROVAL_CLIENT_IDS, an operator's client only.
+        // PUBLISHING_APPROVAL_CLIENT_IDS (the moderation client may be on it).
         .route(
             "/admin/users/:id/publishing-approval",
             get(publishing_approval::get_publishing_approval)

@@ -1,4 +1,4 @@
-//! The operator's publishing approval through its routes and the real mint
+//! The publishing approval through its routes and the real mint
 //! paths, against DynamoDB Local. Every database test returns early unless
 //! `AUTHNZ_TEST_DYNAMODB_ENDPOINT` is set.
 
@@ -26,19 +26,13 @@ const MODERATION: &str = "moderation";
 const PRODUCT: &str = "com.arkavo.ArkavoCreator.membership.monthly";
 
 #[test]
-fn a_moderation_client_may_not_approve() {
-    let moderation = vec![MODERATION.to_string()];
-    let err = super::approval_client_ids(Some("ops, moderation".into()), &moderation).unwrap_err();
-    assert!(err.contains("moderation"), "{err}");
+fn the_approver_list_may_hold_the_moderation_client() {
+    // The service that suspends publishing also approves it (0.68.0).
     assert_eq!(
-        super::approval_client_ids(Some(" ops ,".into()), &moderation).unwrap(),
-        vec!["ops".to_string()]
+        super::approval_client_ids(Some(" ops , moderation,".into())),
+        vec!["ops".to_string(), MODERATION.to_string()]
     );
-    assert!(
-        super::approval_client_ids(None, &moderation)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(super::approval_client_ids(None).is_empty());
 }
 
 #[test]
@@ -393,7 +387,7 @@ async fn an_approval_shows_in_the_next_mint_of_each_token_and_a_revocation_stops
 }
 
 #[tokio::test]
-async fn only_the_operator_client_approves_and_every_change_is_kept() {
+async fn only_a_listed_client_approves_and_every_change_is_kept() {
     let Some(f) = Fixture::new().await else {
         return;
     };
@@ -402,8 +396,8 @@ async fn only_the_operator_client_approves_and_every_change_is_kept() {
     let body = f.approve_body();
     let approver = f.service_token(APPROVER);
 
-    // No token ⇒ 401. The moderation client, the entitlements admin, the
-    // moderator admin and the person's own token ⇒ 403.
+    // No token ⇒ 401. The moderation client (not listed here), the
+    // entitlements admin, the moderator admin and the person's own token ⇒ 403.
     let (s, _) = send(&app, req("PUT", uri.clone(), None, Some(body.clone()))).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     for token in [
@@ -676,10 +670,10 @@ async fn a_paid_source_and_an_approval_are_independent() {
     assert!(!f.publishes().await);
 }
 
-/// With the operator list empty the feature is off: the routes refuse, and
+/// With the approver list empty the feature is off: the routes refuse, and
 /// an approval already recorded grants nothing until the list is set again.
 #[tokio::test]
-async fn an_empty_operator_list_turns_approvals_off() {
+async fn an_empty_approver_list_turns_approvals_off() {
     let Some(mut f) = Fixture::new().await else {
         return;
     };
@@ -695,6 +689,38 @@ async fn an_empty_operator_list_turns_approvals_off() {
     assert_eq!(s, StatusCode::FORBIDDEN);
     f.state.publishing_approval_client_ids = Arc::new(vec![APPROVER.into()]);
     assert!(f.publishes().await);
+}
+
+/// The moderation client on the list approves like any approver (0.68.0),
+/// and a suspension still withholds what it approved.
+#[tokio::test]
+async fn the_moderation_client_approves_and_a_suspension_still_wins() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    f.state.publishing_approval_client_ids = Arc::new(vec![MODERATION.into()]);
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "PUT",
+            f.uri(),
+            Some(&f.service_token(MODERATION)),
+            Some(f.approve_body()),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["record"]["granted_by"], format!("client:{MODERATION}"));
+    assert!(f.publishes().await);
+    f.suspend().await;
+    assert!(!f.publishes().await);
+    // A client no longer on the list is refused.
+    let (s, _) = send(
+        &f.router(),
+        req("GET", f.uri(), Some(&f.service_token(APPROVER)), None),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
