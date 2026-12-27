@@ -93,6 +93,7 @@ mod facts;
 mod game;
 mod geo;
 mod guardian;
+mod health;
 mod identity;
 #[cfg(test)]
 mod kms_mode_tests;
@@ -1107,7 +1108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::<()>::new()
         // The operator's home page and site icons (#138); see site.rs.
         .merge(site::routes(site_assets.as_ref()))
-        .route("/health", get(health_get).head(health_head))
+        // 200 only while the session store takes a write (health.rs).
+        .merge(health::routes(app_state.ephemeral_store.clone()))
         .route(
             "/.well-known/apple-app-site-association",
             get(serve_apple_app_site_association),
@@ -1659,15 +1661,6 @@ async fn serve_connection<I>(
     if let Err(err) = ended {
         debug!("connection ended: {err:?}");
     }
-}
-
-// Health check handlers
-async fn health_get() -> &'static str {
-    "ok"
-}
-
-async fn health_head() -> StatusCode {
-    StatusCode::OK
 }
 
 /// Build the `Alt-Svc` header value advertising HTTP/3 availability on `port`.
