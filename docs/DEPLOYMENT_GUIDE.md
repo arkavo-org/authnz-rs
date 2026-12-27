@@ -911,12 +911,21 @@ aws dynamodb describe-table --table-name credentials --region us-east-1
 
 ### Health Check Endpoint
 
-The service doesn't currently expose a health check endpoint. Consider adding one:
+`GET /health` (and `HEAD`) answers `200 ok` only while the session store
+(Redis, or the in-memory store without `REDIS_URL`) takes a write and reads
+it back; otherwise `503 session store unavailable`. Every sign-in writes its
+ceremony there first, so a store that refuses writes (a full disk under
+Redis, an ACL change) fails every sign-in. One probe answers all requests
+for 5 seconds, so frequent checks cost the store little. The probe key is
+`authnz:eph:health:probe-<random>`, one per process (`SET` with `EX`, then
+`GET`): a Redis ACL must allow it, or `/health` stays 503.
 
 ```bash
-# Test basic connectivity
-curl -v https://identity.arkavo.net/
+curl -s -o /dev/null -w '%{http_code}\n' https://identity.example/health
 ```
+
+A check of the sign-in start itself (`GET /authenticate`, expecting 200)
+covers the same path from outside.
 
 ### Monitoring Tools
 
