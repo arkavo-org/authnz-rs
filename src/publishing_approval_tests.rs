@@ -714,6 +714,17 @@ async fn the_moderation_client_approves_and_a_suspension_still_wins() {
     assert!(f.publishes().await);
     f.suspend().await;
     assert!(!f.publishes().await);
+    // The view shows the approval and the suspension withholding it.
+    let (s, v) = send(
+        &f.router(),
+        req("GET", f.uri(), Some(&f.service_token(MODERATION)), None),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["approved"], true);
+    assert_eq!(v["sources"]["approval"], true);
+    assert_eq!(v["suspended"], true);
+    assert_eq!(v["publishing"], false);
     // A client no longer on the list is refused.
     let (s, _) = send(
         &f.router(),

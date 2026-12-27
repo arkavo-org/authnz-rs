@@ -371,6 +371,15 @@ source beside the approval:
   `null` when Patreon or the market could not be asked. `publishing` is what
   a token minted now carries: `false` while suspended, `null` when no source
   grants and one could not be asked.
+- **A suspended account** answers `"suspended": true` and `"publishing":
+  false`, whatever the sources say. An approval that holds still shows
+  `"approved": true` and `"sources": {"approval": true, …}`, so the approver
+  sees both the approval and the suspension withholding it. Approving or
+  revoking a suspended account succeeds as for any other (`201`/`200`) and
+  leaves the suspension in place. Once it is lifted
+  (`DELETE …/publishing-suspension`), the next token minted carries the
+  entitlement again. The suspension's own record (reason, report, who) is
+  read at `GET …/publishing-suspension`, not here.
 - **The account row is the audit record**: every approval and revocation,
   each with who, when, the ticket and the confirmation. Each change is also
   an `audit publishing_approval` line at info level, without the ticket,
