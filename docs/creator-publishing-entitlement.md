@@ -297,8 +297,11 @@ command-line tool is `scripts/publishing-approval.py` (below).
   still withholds an approval. Identity sees only the service: the service
   decides which person may approve (a holder of the `moderator` role,
   `docs/moderator-role.md`) and keeps its own record of who did. Listing it
-  means that service's secret can grant publishing as well as withhold it.
-  An operator's own client may be listed too. Any other caller gets 401 (no
+  means that service's secret can grant publishing as well as withhold it,
+  resolve any handle to its account id (`GET /admin/handles/:handle`), and
+  read through the view's `sources` whether an account pays through
+  Patreon, the App Store or the market. An operator's own client may be
+  listed too. Any other caller gets 401 (no
   or bad token) or 403.
 - **Feature on and off.** An empty or unset list turns approvals off: the
   routes answer 403 and a recorded approval grants nothing, like a
