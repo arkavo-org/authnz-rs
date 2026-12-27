@@ -433,7 +433,12 @@ paths:
   `patreon_user_id` and `linked_at` it read and in one transaction with the
   `identity_links` rows it points to; also deleted by account deletion. A token rotation's whole-row put is conditional
   on the same `patreon_user_id` and `linked_at`, so it never recreates an
-  unlinked row or overwrites a relink.
+  unlinked row or overwrites a relink. A refused refresh (0.69.0) removes
+  the token attributes (`access_token_*`, `refresh_token_*`, `wrapped_dek`,
+  `token_expires_at`) and sets `relink_required_at`, in one `UpdateItem` on
+  the same `patreon_user_id`, `linked_at` and `refresh_token_nonce`
+  (`forget_patreon_tokens`); the row stays until a new link replaces it
+  whole, or an unlink or deletion removes it.
 - **Attributes**:
   - role (String) - `creator` or `consumer`: whether Patreon last reported
     an owned campaign (#99), never the client's word. Rewritten with
@@ -461,6 +466,10 @@ paths:
   - token_expires_at (Number) - Unix timestamp the Patreon access token
     expires at (per Patreon's `expires_in`)
   - linked_at (Number) - Unix timestamp of original link
+  - relink_required_at (Number, optional; 0.69.0) - when Patreon refused the
+    link's refresh token (`invalid_grant`) and its tokens were removed. The
+    token attributes are then absent, and the link yields nothing until a new
+    link. Never set by a whole-row put of a live link.
   - campaign_tier_ids / campaign_tier_slugs (List of String, optional;
     creator only, #99) - The owned campaign's tiers as last fetched from
     `GET /campaigns/<cid>?include=tiers` (ids; deduplicated title slugs).

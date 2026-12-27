@@ -432,13 +432,19 @@ memberships.
 - If the creator fetch fails, or misses the 3 s mint deadline, the creator
   keeps its campaign claim with no memberships (as before creator memberships
   were fetched). That fallback is cached for 60 s
-  (`PATREON_FAILURE_CACHE_TTL_SECONDS`), so a creator with a dead refresh
-  token or a slow Patreon does not pay the Patreon round-trips on every mint.
+  (`PATREON_FAILURE_CACHE_TTL_SECONDS`), so a creator with a slow or failing
+  Patreon does not pay the Patreon round-trips on every mint.
   It has no memberships, so nothing membership-derived qualifies from it. A
   background fetch that later succeeds replaces it with the real snapshot.
 - When a Patreon token refresh answers with an empty `scope`, or a strict
   subset of the stored scopes, the stored scopes are kept, so a creator does
   not silently stop being queried for memberships.
+- When Patreon refuses the stored refresh token (`invalid_grant`), the link
+  yields nothing, as any permanent refusal does: no claim, no campaign
+  fallback, and `GET /entities` answers 503 for the account. Identity then
+  removes the stored access and refresh tokens and stops asking Patreon for
+  that link. The person links Patreon again (`POST /oauth/patreon/link`) to
+  restore it. A timeout, a rate limit or a Patreon outage removes nothing.
 
 ## Configuration
 
