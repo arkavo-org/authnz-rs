@@ -1,22 +1,23 @@
-//! The operator's publishing approval: `PUT`/`DELETE`/`GET
+//! The publishing approval: `PUT`/`DELETE`/`GET
 //! /admin/users/:id/publishing-approval` and `GET /admin/handles/:handle`.
 //!
-//! An operator approves an account to publish without a purchase or a
-//! Patreon membership. The approval is a fourth source of the derived
-//! creator-publishing entitlement ([`crate::publishing`]): the token carries
-//! the same value, never the source or the reason, and a publishing
+//! A moderator (or an operator) approves an account to publish without a
+//! purchase or a Patreon membership. The approval is a fourth source of the
+//! derived creator-publishing entitlement ([`crate::publishing`]): the token
+//! carries the same value, never the source or the reason, and a publishing
 //! suspension withholds it like any other source. Contract:
-//! `docs/creator-publishing-entitlement.md`, "Operator approval".
+//! `docs/creator-publishing-entitlement.md`, "Publishing approval".
 //!
 //! Only a service CWT of a client on `PUBLISHING_APPROVAL_CLIENT_IDS` may
-//! call these routes, and no client on `MODERATION_CLIENT_IDS` may be on
-//! that list, so moderating never approves publishers. An empty list turns
-//! the feature off: the routes answer 403 and recorded approvals grant
-//! nothing until it is set again.
+//! call these routes. The list may name the moderation client, the one that
+//! suspends publishing: whoever can block publishing also grants it (owner
+//! decision 2026-12-26), and a suspension still withholds an approval. An
+//! empty list turns the feature off: the routes answer 403 and recorded
+//! approvals grant nothing until it is set again.
 //!
 //! The `PUT` names the account twice, by its id in the path and by its
 //! handle in the body, and is refused unless the handles table says the
-//! handle is that account's: an operator approves the person who asked, by
+//! handle is that account's: the approver approves the person who asked, by
 //! the permanent handle, never by the changeable username. `reason` is a
 //! ticket reference, never free text, so no personal data lands on the row.
 //! The approver confirms the person is 18 or older (`adult_confirmed`), which
@@ -51,31 +52,19 @@ use uuid::Uuid;
 /// The longest handle accepted (a DNS name).
 const MAX_HANDLE_LEN: usize = 253;
 
-/// `PUBLISHING_APPROVAL_CLIENT_IDS`, refusing any id that is also a
-/// moderation client: a service that moderates must not also approve.
-pub(crate) fn approval_client_ids(
-    raw: Option<String>,
-    moderation_client_ids: &[String],
-) -> Result<Vec<String>, String> {
+/// `PUBLISHING_APPROVAL_CLIENT_IDS`. A moderation client may be on it
+/// (0.68.0): the service that suspends publishing also approves it.
+pub(crate) fn approval_client_ids(raw: Option<String>) -> Vec<String> {
     let ids = crate::parse_id_list(raw);
-    if let Some(both) = ids.iter().find(|id| moderation_client_ids.contains(id)) {
-        return Err(format!(
-            "PUBLISHING_APPROVAL_CLIENT_IDS: {both:?} is also on MODERATION_CLIENT_IDS; \
-             a moderation client must not approve publishers"
-        ));
-    }
     if ids.is_empty() {
         log::info!(
             "Publishing approval DISABLED: PUBLISHING_APPROVAL_CLIENT_IDS unset \
              (/admin/users/:id/publishing-approval will 403)"
         );
     } else {
-        log::info!(
-            "Publishing approval ENABLED: {} operator client(s)",
-            ids.len()
-        );
+        log::info!("Publishing approval ENABLED: {} client(s)", ids.len());
     }
-    Ok(ids)
+    ids
 }
 
 /// Body of `PUT`. Each field is optional here so a missing one is a 400
@@ -176,7 +165,7 @@ impl IntoResponse for ApprovalError {
     }
 }
 
-fn require_operator(
+fn require_approver(
     app_state: &AppState,
     headers: &HeaderMap,
 ) -> Result<crate::cwt::ArkavoClaims, ApprovalError> {
@@ -349,7 +338,7 @@ pub async fn put_publishing_approval(
     Path(user_id): Path<Uuid>,
     Json(req): Json<ApprovalRequest>,
 ) -> Result<Response, ApprovalError> {
-    let claims = require_operator(&app_state, &headers)?;
+    let claims = require_approver(&app_state, &headers)?;
     let reason = ticket_reference(req.reason)?;
     if req.adult_confirmed != Some(true) {
         return Err(ApprovalError::BadRequest(
@@ -406,7 +395,7 @@ pub async fn delete_publishing_approval(
     Path(user_id): Path<Uuid>,
     Json(req): Json<RevocationRequest>,
 ) -> Result<Json<ApprovalView>, ApprovalError> {
-    let claims = require_operator(&app_state, &headers)?;
+    let claims = require_approver(&app_state, &headers)?;
     let reason = ticket_reference(req.reason)?;
     match app_state
         .db_store
@@ -434,19 +423,19 @@ pub async fn get_publishing_approval(
     headers: HeaderMap,
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<ApprovalView>, ApprovalError> {
-    require_operator(&app_state, &headers)?;
+    require_approver(&app_state, &headers)?;
     Ok(Json(view(&app_state, &patreon, user_id).await?))
 }
 
 /// `GET /admin/handles/:handle`: the account a handle names, for the
-/// operator's tool. 404 for no handle, a retired one or one without an
+/// approver. 404 for no handle, a retired one or one without an
 /// owner.
 pub async fn get_handle_owner(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
     Path(handle): Path<String>,
 ) -> Result<Json<HandleOwner>, ApprovalError> {
-    require_operator(&app_state, &headers)?;
+    require_approver(&app_state, &headers)?;
     let handle = handle_of(&handle)?;
     let user_id = owner_of(&app_state, &handle)
         .await?

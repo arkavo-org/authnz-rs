@@ -11,7 +11,7 @@ Run on the identity host, where the server's env file is readable:
 `--ticket` is the support ticket reference stored as the reason: 1 to 64
 letters, digits or `. _ : # / -`. Never an email address or a sentence.
 
-Each command signs in as the operator's OIDC client (client_credentials),
+Each command signs in as an approving OIDC client (client_credentials),
 resolves the handle through `GET /admin/handles/:handle`, and shows what it
 found: handle, account id, the approval and its history, every source of
 the publishing entitlement, the suspension and what a token minted now
@@ -198,7 +198,7 @@ def main() -> int:
     p.add_argument("command", choices=("show", "approve", "revoke"))
     p.add_argument("handle")
     p.add_argument("--ticket", help="the support ticket reference (approve, revoke)")
-    p.add_argument("--client", help="the operator's OIDC client id")
+    p.add_argument("--client", help="an approving OIDC client id")
     p.add_argument("--env-file", default=None)
     p.add_argument("--base-url", help="the identity server (default: OIDC_ISSUER)")
     args = p.parse_args()
