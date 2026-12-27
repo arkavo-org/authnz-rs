@@ -63,6 +63,29 @@ paths:
   put that persists refreshed tokens (`put_rotated_patreon_link`) is
   conditional on the same `patreon_user_id` and `linked_at`, so a mint in
   flight across an unlink or relink is dropped (debug log).
+- **A refused refresh removes the stored tokens** (0.69.0, owner decision
+  2026-12-27: a refused token is useless, and personal data kept for no
+  purpose). Only a 400 whose body's `error` is `invalid_grant`
+  (`refresh_error`, `PatreonError::RefreshRefused`). Any other 400 stays
+  `InvalidGrant` (permanent, nothing removed); a 401 is our client's
+  credentials; a 429, a 5xx, a timeout or a transport error is an outage.
+  Never act on anything else.
+  - After the race re-read finds no newer token,
+    `schedule_forget_refused_tokens` waits `PATREON_REFUSAL_SETTLE_SECONDS`
+    (30 s, so a concurrent rotation that spent this mint's token has stored
+    its new one).
+  - `forget_patreon_tokens` then removes `access_token_ct`,
+    `access_token_nonce`, `refresh_token_ct`, `refresh_token_nonce`,
+    `wrapped_dek` and `token_expires_at`, and sets `relink_required_at`, in
+    one `UpdateItem` on the same Patreon user, `linked_at` and
+    `refresh_token_nonce`. The rest of the row and the `patreon#` and
+    `patreon-campaign#` rows stay.
+  - **Access is unchanged.** A refused link already yielded no claim and no
+    owner fallback. A marked link yields the same without calling Patreon
+    (`materialize_from_link_inner` stops at once, `owner_fallback` is
+    `None`), and `/entities` still answers 503.
+  - Only a new link (a whole-row put) clears it; unlink and account deletion
+    remove the row as before.
 - **`state` is the client's to verify, never the server's.** The link
   endpoint takes no `state`, and the scheme bounce
   (`GET /oauth/:client/patreon`, `main.rs`) holds none: it forwards
@@ -102,7 +125,10 @@ paths:
   membership-derived entitlements. A link last seen owning a campaign whose
   read fails or misses the mint deadline gets `owner_fallback`: its stored
   campaign and tiers, no memberships (built before the Patreon work is
-  spawned), cached for `PATREON_FAILURE_CACHE_TTL_SECONDS` (60 s). Any other
+  spawned), cached for `PATREON_FAILURE_CACHE_TTL_SECONDS` (60 s). Never
+  after a permanent error (`is_permanent_auth_or_config_error`: a refused
+  refresh or code, a 401 at the token endpoint, a missing client, a token
+  that does not open) and never for a link marked `relink_required_at`. Any other
   link fails closed with no claim, and that it gave nothing is remembered for
   the same 60 s (`patreon:unavailable:<uid>`), so its mints do not each wait
   for Patreon: a mint still omits the claim and `/entities` still answers

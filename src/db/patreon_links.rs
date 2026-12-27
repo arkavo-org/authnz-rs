@@ -13,7 +13,8 @@ use super::patreon_campaigns::campaign_link_pk;
 use super::{DynamoDBError, DynamoDBStore};
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{Delete, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::primitives::Blob;
+use aws_sdk_dynamodb::types::{AttributeValue, Delete, Put, TransactWriteItem, Update};
 use uuid::Uuid;
 
 /// `provider` of a Patreon account link (`patreon#<patreon_user_id>`).
@@ -96,6 +97,59 @@ impl DynamoDBStore {
             patreon_user_id,
             linked_at,
         }))
+    }
+
+    /// Remove a refused link's sealed tokens and token expiry, and mark it as
+    /// needing a new link (`relink_required_at`), in one conditional
+    /// `UpdateItem`: only while the row is the same link and still holds the
+    /// refresh token Patreon refused (its `refresh_token_nonce`). A rotation,
+    /// relink or unlink meanwhile fails the condition: `Ok(false)`, nothing
+    /// removed. The rest of the row (role, campaign, tiers, scopes) and the
+    /// `identity_links` rows stay, so who holds the Patreon account does not
+    /// change, and a rotation's put (conditional on the nonce) cannot bring
+    /// the tokens back.
+    pub async fn forget_patreon_tokens(
+        &self,
+        user_id: &Uuid,
+        patreon_user_id: &str,
+        linked_at: i64,
+        refresh_token_nonce: &[u8],
+        now: i64,
+    ) -> Result<bool, DynamoDBError> {
+        if refresh_token_nonce.is_empty() {
+            return Ok(false);
+        }
+        let table = &self.patreon_tokens_table;
+        let result = self
+            .client
+            .update_item()
+            .table_name(table)
+            .key("user_id", s(&user_id.to_string()))
+            .condition_expression(
+                "attribute_exists(user_id) AND patreon_user_id = :pid AND linked_at = :la \
+                 AND refresh_token_nonce = :rn",
+            )
+            .update_expression(
+                "SET #relink = :now REMOVE access_token_ct, access_token_nonce, \
+                 refresh_token_ct, refresh_token_nonce, wrapped_dek, token_expires_at",
+            )
+            .expression_attribute_names("#relink", super::RELINK_REQUIRED_AT)
+            .expression_attribute_values(":pid", s(patreon_user_id))
+            .expression_attribute_values(":la", n(linked_at))
+            .expression_attribute_values(
+                ":rn",
+                AttributeValue::B(Blob::new(refresh_token_nonce.to_vec())),
+            )
+            .expression_attribute_values(":now", n(now))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e) => match classify(e, table) {
+                DynamoDBError::ConditionalConflict => Ok(false),
+                other => Err(other),
+            },
+        }
     }
 
     /// Delete an `identity_links` row, unless it is another account's (the
@@ -343,6 +397,7 @@ mod tests {
             linked_at: 1,
             last_verified_at: None,
             owned_tiers: OwnedCampaignTiers::default(),
+            relink_required_at: None,
         }
     }
 
@@ -620,5 +675,157 @@ mod tests {
 
         assert_eq!(account_of(&store, &pid).await, Some(other));
         assert_eq!(owner_of(&store, &cid).await, Some(other));
+    }
+
+    /// A refused link written as a live one, and its tokens removed.
+    async fn refused(store: &DynamoDBStore, link: &PatreonLink) {
+        store.write_patreon_link(link, None).await.unwrap();
+        assert!(
+            store
+                .forget_patreon_tokens(
+                    &link.user_id,
+                    &link.patreon_user_id,
+                    link.linked_at,
+                    &link.refresh_token_nonce,
+                    50,
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    /// The removal takes only the tokens of the link Patreon refused, while
+    /// the row still holds the refresh token it refused, and keeps the rest
+    /// of the row and the account link.
+    #[tokio::test]
+    async fn forgetting_refused_tokens_removes_only_the_tokens_of_that_link() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let me = Uuid::new_v4();
+        let (pid, cid) = (unique('7'), unique('9'));
+        let mut mine = link(me, &pid, Some(&cid));
+        mine.owned_tiers.ids = vec!["11".into()];
+        mine.owned_tiers.slugs = vec!["gold".into()];
+        store.write_patreon_link(&mine, None).await.unwrap();
+        let forget = |pid: &str, linked_at: i64, nonce: &[u8]| {
+            let (store, pid, nonce) = (&store, pid.to_string(), nonce.to_vec());
+            async move {
+                store
+                    .forget_patreon_tokens(&me, &pid, linked_at, &nonce, 50)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Another refresh token, another link or another Patreon account:
+        // nothing is removed.
+        assert!(!forget(&pid, 1, &[9; 12]).await);
+        assert!(!forget(&pid, 2, &mine.refresh_token_nonce).await);
+        assert!(!forget(&unique('8'), 1, &mine.refresh_token_nonce).await);
+        assert!(!forget(&pid, 1, &[]).await);
+        let kept = store.get_patreon_link(me).await.unwrap().unwrap();
+        assert_eq!(kept.relink_required_at, None);
+        assert_eq!(kept.refresh_token_nonce, mine.refresh_token_nonce);
+
+        assert!(forget(&pid, 1, &mine.refresh_token_nonce).await);
+        let gone = store.get_patreon_link(me).await.unwrap().unwrap();
+        assert_eq!(gone.relink_required_at, Some(50));
+        for token in [
+            &gone.access_token_ct,
+            &gone.access_token_nonce,
+            &gone.refresh_token_ct,
+            &gone.refresh_token_nonce,
+            &gone.wrapped_dek,
+        ] {
+            assert!(token.is_empty());
+        }
+        assert_eq!(gone.token_expires_at, 0);
+        // What the link is and owned is kept, and so is the account link.
+        assert_eq!(gone.patreon_user_id, pid);
+        assert_eq!(gone.campaign_id.as_deref(), Some(cid.as_str()));
+        assert_eq!(gone.role, "creator");
+        assert_eq!(gone.scopes, mine.scopes);
+        assert_eq!(gone.linked_at, 1);
+        assert_eq!(gone.owned_tiers.ids, mine.owned_tiers.ids);
+        assert_eq!(gone.owned_tiers.slugs, mine.owned_tiers.slugs);
+        assert_eq!(account_of(&store, &pid).await, Some(me));
+        let reference = store.get_patreon_link_ref(&me).await.unwrap().unwrap();
+        assert_eq!(
+            (reference.patreon_user_id, reference.linked_at),
+            (pid.clone(), 1)
+        );
+        // Once removed, a repeat removes nothing.
+        assert!(!forget(&pid, 1, &mine.refresh_token_nonce).await);
+    }
+
+    /// A rotation in flight when the tokens were removed cannot bring them
+    /// back: its put is conditional on the refresh token it replaced.
+    #[tokio::test]
+    async fn a_rotation_cannot_bring_back_refused_tokens() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let mine = link(Uuid::new_v4(), &unique('7'), None);
+        refused(&store, &mine).await;
+        let mut rotated = mine.clone();
+        rotated.refresh_token_nonce = vec![8; 12];
+        assert!(
+            !store
+                .put_rotated_patreon_link(&rotated, Some(&mine.refresh_token_nonce))
+                .await
+                .unwrap()
+        );
+        let row = store.get_patreon_link(mine.user_id).await.unwrap().unwrap();
+        assert!(row.relink_required_at.is_some());
+        assert!(row.refresh_token_ct.is_empty());
+    }
+
+    /// A new link replaces a refused one whole: its tokens, and no marker.
+    #[tokio::test]
+    async fn a_new_link_clears_a_refusal() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let mine = link(Uuid::new_v4(), &unique('7'), None);
+        refused(&store, &mine).await;
+        let previous = store
+            .get_patreon_link_ref(&mine.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut again = mine.clone();
+        again.linked_at = 2;
+        assert_eq!(
+            store
+                .write_patreon_link(&again, Some(&previous))
+                .await
+                .unwrap(),
+            PatreonLinkWrite::Linked
+        );
+        let row = store.get_patreon_link(mine.user_id).await.unwrap().unwrap();
+        assert_eq!(row.relink_required_at, None);
+        assert_eq!(row.refresh_token_ct, mine.refresh_token_ct);
+        assert_eq!(row.linked_at, 2);
+    }
+
+    /// A refused link unlinks like any other, account link included.
+    #[tokio::test]
+    async fn a_refused_link_unlinks() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let pid = unique('7');
+        let mine = link(Uuid::new_v4(), &pid, None);
+        refused(&store, &mine).await;
+        assert!(store.unlink_patreon(&mine.user_id).await.unwrap().is_some());
+        assert!(
+            store
+                .get_patreon_link(mine.user_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(account_of(&store, &pid).await, None);
     }
 }

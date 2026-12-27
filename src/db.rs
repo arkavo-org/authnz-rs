@@ -606,6 +606,9 @@ impl DynamoDBStore {
         if let Some(name) = &link.owned_tiers.name {
             item_builder = item_builder.item(OWNED_CAMPAIGN_NAME, AttributeValue::S(name.clone()));
         }
+        if let Some(at) = link.relink_required_at {
+            item_builder = item_builder.item(RELINK_REQUIRED_AT, AttributeValue::N(at.to_string()));
+        }
         item_builder
     }
 
@@ -2940,6 +2943,9 @@ const OWNED_TIER_SLUGS: &str = "campaign_tier_slugs";
 /// fallback) only.
 const OWNED_TIER_LADDER: &str = "campaign_tiers";
 const OWNED_CAMPAIGN_NAME: &str = "campaign_name";
+/// Set when Patreon refused the link's refresh token and its sealed tokens
+/// were removed (`forget_patreon_tokens`). A new link's whole-row put drops it.
+pub(crate) const RELINK_REQUIRED_AT: &str = "relink_required_at";
 
 fn string_list(values: &[String]) -> AttributeValue {
     AttributeValue::L(values.iter().cloned().map(AttributeValue::S).collect())
@@ -3070,12 +3076,25 @@ fn item_to_patreon_link(
         .unwrap_or_default();
     let patreon_user_id = read_string(item, "patreon_user_id")?;
     let scopes = read_string(item, "scopes")?;
-    let access_token_ct = read_bytes(item, "access_token_ct")?;
-    let access_token_nonce = read_bytes(item, "access_token_nonce")?;
-    let refresh_token_ct = read_bytes(item, "refresh_token_ct")?;
-    let refresh_token_nonce = read_bytes(item, "refresh_token_nonce")?;
-    let wrapped_dek = read_bytes(item, "wrapped_dek")?;
-    let token_expires_at = read_i64(item, "token_expires_at")?;
+    // A refused link holds no tokens: read them as empty, never as an error,
+    // so the link still reads (and yields nothing) until a new link.
+    let relink_required_at = match item.get(RELINK_REQUIRED_AT) {
+        None => None,
+        Some(_) => Some(read_i64(item, RELINK_REQUIRED_AT)?),
+    };
+    let token_bytes = |key: &str| match relink_required_at {
+        Some(_) => Ok(Vec::new()),
+        None => read_bytes(item, key),
+    };
+    let access_token_ct = token_bytes("access_token_ct")?;
+    let access_token_nonce = token_bytes("access_token_nonce")?;
+    let refresh_token_ct = token_bytes("refresh_token_ct")?;
+    let refresh_token_nonce = token_bytes("refresh_token_nonce")?;
+    let wrapped_dek = token_bytes("wrapped_dek")?;
+    let token_expires_at = match relink_required_at {
+        Some(_) => 0,
+        None => read_i64(item, "token_expires_at")?,
+    };
     let linked_at = read_i64(item, "linked_at")?;
     let last_verified_at = match item.get("last_verified_at") {
         None => None,
@@ -3116,6 +3135,7 @@ fn item_to_patreon_link(
         linked_at,
         last_verified_at,
         owned_tiers,
+        relink_required_at,
     })
 }
 
@@ -3552,6 +3572,7 @@ pub(crate) mod tests {
             linked_at: 1,
             last_verified_at: None,
             owned_tiers: Default::default(),
+            relink_required_at: None,
         }
     }
 

@@ -622,6 +622,11 @@ pub enum PatreonError {
     Api(String),
     #[error("Patreon rejected the access token (expired or revoked)")]
     Unauthorized,
+    /// Patreon refused the link's refresh token (`invalid_grant`), or an
+    /// earlier refusal already removed the stored tokens: the link needs a
+    /// new link. Never a timeout, a 5xx or a rate limit.
+    #[error("Patreon refused the link's refresh token; it needs a new link")]
+    RefreshRefused,
     #[error("KMS error: {0}")]
     Kms(String),
     #[error("Crypto error: {0}")]
@@ -652,7 +657,9 @@ impl IntoResponse for PatreonError {
             // with the *caller's* request to us → surface as BAD_GATEWAY. In
             // the materialization path this is caught and triggers a refresh
             // before it can become a response.
-            PatreonError::Api(_) | PatreonError::Unauthorized => StatusCode::BAD_GATEWAY,
+            PatreonError::Api(_) | PatreonError::Unauthorized | PatreonError::RefreshRefused => {
+                StatusCode::BAD_GATEWAY
+            }
             PatreonError::LinkConflict => StatusCode::CONFLICT,
             PatreonError::Kms(_)
             | PatreonError::Crypto(_)
@@ -677,6 +684,7 @@ impl IntoResponse for PatreonError {
             PatreonError::Superseded => "the account's Patreon link changed meanwhile; link again",
             PatreonError::Api(_) => "upstream Patreon request failed",
             PatreonError::Unauthorized => "Patreon rejected the access token",
+            PatreonError::RefreshRefused => "Patreon refused the link; link Patreon again",
             PatreonError::Kms(_) | PatreonError::Crypto(_) | PatreonError::Db(_) => {
                 "internal error"
             }
@@ -719,6 +727,11 @@ pub struct PatreonLink {
     /// a creator keeps when a tier fetch fails, and in its fallback snapshot.
     /// Empty until the first fetch after linking.
     pub owned_tiers: OwnedCampaignTiers,
+    /// When Patreon refused this link's refresh token and the stored tokens
+    /// were removed ([`forget_refused_tokens`]). The token fields are then
+    /// empty, the link yields nothing and Patreon is never asked again; only
+    /// a new link clears it.
+    pub relink_required_at: Option<i64>,
 }
 
 // --------- Linking endpoint ---------
@@ -883,6 +896,7 @@ pub async fn patreon_link_handler(
             .map_or(now, |p| now.max(p.linked_at.saturating_add(1))),
         last_verified_at: Some(now),
         owned_tiers: OwnedCampaignTiers::default(),
+        relink_required_at: None,
     };
 
     // 4. Claim the Patreon account, store the tokens and give up what the
@@ -1116,6 +1130,8 @@ fn merge_refreshed_link(
         linked_at: old.linked_at,
         last_verified_at: old.last_verified_at,
         owned_tiers: old.owned_tiers.clone(),
+        // Fresh tokens: a link holding them needs no new link.
+        relink_required_at: None,
     }
 }
 
@@ -1188,21 +1204,43 @@ async fn refresh_access_token(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if status == reqwest::StatusCode::BAD_REQUEST {
-            return Err(PatreonError::InvalidGrant);
-        }
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(PatreonError::Unauthorized);
-        }
-        return Err(PatreonError::Api(format!(
-            "refresh endpoint returned {}: {}",
-            status,
-            truncate(&body, 256)
-        )));
+        return Err(refresh_error(status, &body));
     }
     resp.json::<PatreonTokenResponse>()
         .await
         .map_err(|e| PatreonError::Api(format!("refresh JSON parse: {}", e)))
+}
+
+/// Classify a refused refresh. Only a 400 whose body names `invalid_grant`
+/// (RFC 6749 §5.2) is Patreon refusing the refresh token itself
+/// ([`PatreonError::RefreshRefused`], which removes the stored tokens). Any
+/// other 400 is still permanent but removes nothing; a 401 is about our
+/// client's credentials; anything else (429, 5xx) is an outage.
+fn refresh_error(status: reqwest::StatusCode, body: &str) -> PatreonError {
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        return if oauth_error_code(body).as_deref() == Some("invalid_grant") {
+            PatreonError::RefreshRefused
+        } else {
+            PatreonError::InvalidGrant
+        };
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return PatreonError::Unauthorized;
+    }
+    PatreonError::Api(format!(
+        "refresh endpoint returned {}: {}",
+        status,
+        truncate(body, 256)
+    ))
+}
+
+/// The `error` member of an OAuth error body, if the body is one.
+fn oauth_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("error")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Build the link-time `/identity` URL from a base. With the `campaigns`
@@ -1716,6 +1754,7 @@ fn is_permanent_auth_or_config_error(err: &PatreonError) -> bool {
     matches!(
         err,
         PatreonError::InvalidGrant
+            | PatreonError::RefreshRefused
             | PatreonError::Unauthorized
             | PatreonError::NotConfigured
             | PatreonError::Crypto(_)
@@ -1939,6 +1978,10 @@ pub(crate) fn claim_snapshot(
 /// [`PATREON_FAILURE_CACHE_TTL_SECONDS`]. `None` for a link last seen owning
 /// no campaign, which fails closed with no claim at all.
 fn owner_fallback(link: &PatreonLink, now: i64) -> Option<ArkavoPatreon> {
+    // Refused by Patreon: permanent, so never a fallback.
+    if link.relink_required_at.is_some() {
+        return None;
+    }
     // Enforce the 24h staleness cap whenever `last_verified_at` is recorded.
     // Pre-0.42.1 rows without `last_verified_at` remain eligible until their
     // first post-upgrade materialization records it.
@@ -2092,6 +2135,73 @@ async fn persist_rotated_tokens(
              already consumed; subsequent refreshes will fail until the user re-links",
             user_id, e
         ),
+    }
+}
+
+/// How long a refusal waits before the stored tokens are removed. A
+/// concurrent mint that rotated the refresh token (spending the one this
+/// mint sent) has stored its new token by then, and the removal is
+/// conditional on the refresh token this mint read, so it removes nothing.
+#[cfg(not(test))]
+const PATREON_REFUSAL_SETTLE_SECONDS: u64 = 30;
+#[cfg(test)]
+const PATREON_REFUSAL_SETTLE_SECONDS: u64 = 0;
+
+/// Patreon refused `link`'s refresh token (`invalid_grant`): remove the
+/// stored tokens in the background, after [`PATREON_REFUSAL_SETTLE_SECONDS`].
+/// A refused token is useless and is personal data kept for no purpose
+/// (owner decision 2026-12-27). Access is unchanged: a refused link already
+/// yields no claim and no owner fallback, before and after the removal.
+fn schedule_forget_refused_tokens(app_state: &AppState, link: &PatreonLink) {
+    let app = app_state.clone();
+    let link = link.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(
+            PATREON_REFUSAL_SETTLE_SECONDS,
+        ))
+        .await;
+        forget_refused_tokens(&app, &link).await;
+    });
+}
+
+/// Remove `link`'s stored tokens and mark it as needing a new link, if its
+/// row still holds the refresh token Patreon refused. `true` when it did.
+async fn forget_refused_tokens(app_state: &AppState, link: &PatreonLink) -> bool {
+    match app_state
+        .db_store
+        .forget_patreon_tokens(
+            &link.user_id,
+            &link.patreon_user_id,
+            link.linked_at,
+            &link.refresh_token_nonce,
+            Utc::now().timestamp(),
+        )
+        .await
+    {
+        Ok(true) => {
+            info!(
+                "Patreon refused the refresh token of patreon_user_id_prefix={}; its stored \
+                 tokens are removed and the link needs a new link",
+                subject_prefix(&link.patreon_user_id)
+            );
+            true
+        }
+        Ok(false) => {
+            debug!(
+                "Patreon link of user {} was rotated, relinked or unlinked after the refusal; \
+                 nothing removed",
+                link.user_id
+            );
+            false
+        }
+        Err(e) => {
+            warn!(
+                "Removing the refused Patreon tokens of user {} failed: {}; the next refusal \
+                 tries again",
+                link.user_id, e
+            );
+            false
+        }
     }
 }
 
@@ -2273,6 +2383,11 @@ async fn materialize_from_link_inner(
     state: &PatreonState,
     link: &PatreonLink,
 ) -> Result<(ArkavoPatreon, Option<PatreonLink>), MaterializeFailure> {
+    // The tokens are gone: the same outcome as the refusal that removed them,
+    // without asking Patreon again.
+    if link.relink_required_at.is_some() {
+        return Err(PatreonError::RefreshRefused.into());
+    }
     let sealer = state.sealer.as_ref().ok_or(PatreonError::NotConfigured)?;
 
     let access_plain = open_patreon_token(
@@ -2445,7 +2560,7 @@ async fn fetch_identity_with_refresh(
                     .await
                 {
                     Ok(t) => t,
-                    Err(PatreonError::InvalidGrant) => {
+                    Err(refused @ (PatreonError::InvalidGrant | PatreonError::RefreshRefused)) => {
                         // A concurrent mint may have already rotated this single-use
                         // refresh token. Re-read `patreon_tokens`: if the same link
                         // now carries a newer `refresh_token_nonce`, retry `/identity`
@@ -2481,7 +2596,12 @@ async fn fetch_identity_with_refresh(
                                 Err(err) => Err(err.into()),
                             };
                         }
-                        return Err(PatreonError::InvalidGrant.into());
+                        if matches!(refused, PatreonError::RefreshRefused)
+                            && let Some(app) = app_state
+                        {
+                            schedule_forget_refused_tokens(app, link);
+                        }
+                        return Err(refused.into());
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -3815,6 +3935,7 @@ mod tests {
             owned_tiers: Default::default(),
             linked_at: now,
             last_verified_at: Some(now),
+            relink_required_at: None,
         }
     }
 
@@ -5604,5 +5725,339 @@ mod tests {
         );
         // The old Patreon account is free for another Arkavo account.
         assert_eq!(link(other, old.clone()).await, StatusCode::OK);
+    }
+
+    // ---- A refused refresh removes the stored tokens (owner decision 2026-12-27)
+
+    const INVALID_GRANT: &str =
+        r#"{"error":"invalid_grant","error_description":"refresh token is invalid"}"#;
+
+    #[test]
+    fn only_invalid_grant_in_a_400_is_a_refusal_of_the_refresh_token() {
+        use reqwest::StatusCode as S;
+        let other = r#"{"error":"invalid_request"}"#;
+        let look_alike = r#"{"error":"invalid_grant_type"}"#;
+        assert!(matches!(
+            refresh_error(S::BAD_REQUEST, INVALID_GRANT),
+            PatreonError::RefreshRefused
+        ));
+        for body in [other, look_alike, "not json", "", r#"{"error":7}"#] {
+            assert!(
+                matches!(
+                    refresh_error(S::BAD_REQUEST, body),
+                    PatreonError::InvalidGrant
+                ),
+                "{body}"
+            );
+        }
+        // About our client, a rate limit or an outage: never a refusal of
+        // the link's token, whatever the body says.
+        assert!(matches!(
+            refresh_error(S::UNAUTHORIZED, INVALID_GRANT),
+            PatreonError::Unauthorized
+        ));
+        for status in [
+            S::TOO_MANY_REQUESTS,
+            S::INTERNAL_SERVER_ERROR,
+            S::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(matches!(
+                refresh_error(status, INVALID_GRANT),
+                PatreonError::Api(_)
+            ));
+        }
+        assert!(is_permanent_auth_or_config_error(
+            &PatreonError::RefreshRefused
+        ));
+    }
+
+    /// A Patreon that refuses the stored access token (`Bearer old-access`)
+    /// at `/identity`, answers any other token, and answers a refresh with
+    /// `status_line` and `body` after `token_delay_ms`. Counts every
+    /// request. Returns `(token_url, identity_url, hits)`.
+    async fn spawn_refusing_patreon(
+        status_line: &'static str,
+        body: &'static str,
+        token_delay_ms: u64,
+    ) -> (String, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (status_line, body) = if req.starts_with("POST") {
+                        tokio::time::sleep(std::time::Duration::from_millis(token_delay_ms)).await;
+                        (status_line, body)
+                    } else if req.contains("Bearer old-access") {
+                        ("HTTP/1.1 401 Unauthorized", "")
+                    } else {
+                        ("HTTP/1.1 200 OK", r#"{"data":{"id":"p"}}"#)
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        (format!("{base}/token"), format!("{base}/v2/identity"), hits)
+    }
+
+    struct RefusalCase {
+        store: Arc<crate::db::DynamoDBStore>,
+        app_state: AppState,
+        state: PatreonState,
+        /// A creator's link, stored, with its account link.
+        link: PatreonLink,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A stored creator link whose access token Patreon refuses, and a
+    /// Patreon answering its refresh as given (`timeout_ms` is the client's).
+    /// `None` without a local DynamoDB.
+    async fn refusal_case(
+        status_line: &'static str,
+        body: &'static str,
+        token_delay_ms: u64,
+        timeout_ms: u64,
+    ) -> Option<RefusalCase> {
+        let store = Arc::new(crate::db::tests::local_store()?);
+        let app_state = crate::test_helpers::build_test_app_state_with_store(store.clone());
+        let sealer = TokenSealer::Plaintext;
+        let mut link = creator_link_with_token(&sealer, b"old-access", "").await;
+        link.patreon_user_id = format!("p-{}", Uuid::new_v4().simple());
+        link.owned_tiers.ids = vec!["11".into()];
+        store.put_patreon_link(&link).await.unwrap();
+        store
+            .link_identity(link.user_id, "patreon", &link.patreon_user_id)
+            .await
+            .unwrap();
+        let (token_url, identity_url, hits) =
+            spawn_refusing_patreon(status_line, body, token_delay_ms).await;
+        let http = crate::pq_tls::http_client_builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .unwrap();
+        let state = enabled_state(&sealer, http, token_url, identity_url);
+        Some(RefusalCase {
+            store,
+            app_state,
+            state,
+            link,
+            hits,
+        })
+    }
+
+    impl RefusalCase {
+        /// Materialize the link as stored when the case began; it must fail.
+        async fn materialize_fails(&self) -> MaterializeFailure {
+            materialize_from_link_inner(Some(&self.app_state), &self.state, &self.link)
+                .await
+                .err()
+                .expect("the refresh fails")
+        }
+
+        /// The stored row once a removal has had time to run (at once in
+        /// tests: [`PATREON_REFUSAL_SETTLE_SECONDS`] is 0).
+        async fn stored(&self) -> PatreonLink {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            self.store
+                .get_patreon_link(self.link.user_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        /// Nothing was removed: the row holds the tokens it held.
+        async fn assert_tokens_kept(&self) {
+            let row = self.stored().await;
+            assert_eq!(row.relink_required_at, None);
+            assert_eq!(row.access_token_ct, self.link.access_token_ct);
+            assert_eq!(row.refresh_token_ct, self.link.refresh_token_ct);
+            assert_eq!(row.refresh_token_nonce, self.link.refresh_token_nonce);
+            assert_eq!(row.wrapped_dek, self.link.wrapped_dek);
+        }
+
+        fn patreon_calls(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Patreon refuses the refresh token (`invalid_grant`): the tokens are
+    /// removed and the link marked, its campaign and account link kept, and
+    /// it yields what a refusal yielded before: nothing, no owner fallback.
+    /// After that Patreon is never asked again.
+    #[tokio::test]
+    async fn a_refused_refresh_removes_the_stored_tokens() {
+        let Some(case) = refusal_case("HTTP/1.1 400 Bad Request", INVALID_GRANT, 0, 2000).await
+        else {
+            return;
+        };
+        let failure = case.materialize_fails().await;
+        assert!(matches!(failure.error, PatreonError::RefreshRefused));
+        assert!(failure.fallback.is_none());
+        assert_eq!(case.patreon_calls(), 2, "identity 401, then the refresh");
+
+        let row = case.stored().await;
+        assert!(row.relink_required_at.is_some());
+        assert!(row.access_token_ct.is_empty() && row.refresh_token_ct.is_empty());
+        assert!(row.wrapped_dek.is_empty() && row.refresh_token_nonce.is_empty());
+        assert_eq!(row.campaign_id, case.link.campaign_id);
+        assert_eq!(row.owned_tiers.ids, case.link.owned_tiers.ids);
+        assert_eq!(row.role, "creator");
+        assert_eq!(
+            case.store
+                .get_identity_link("patreon", &case.link.patreon_user_id)
+                .await
+                .unwrap(),
+            Some(case.link.user_id)
+        );
+
+        // The marked link: no fallback, no claim, and no call to Patreon.
+        assert!(owner_fallback(&row, Utc::now().timestamp()).is_none());
+        let again = materialize_from_link_inner(Some(&case.app_state), &case.state, &row)
+            .await
+            .err()
+            .expect("a refused link yields nothing");
+        assert!(matches!(again.error, PatreonError::RefreshRefused));
+        assert!(again.fallback.is_none());
+        assert!(matches!(
+            materialize_for_user_resolved(&case.app_state, &case.state, case.link.user_id).await,
+            Materialized::Unavailable
+        ));
+        assert_eq!(case.patreon_calls(), 2);
+    }
+
+    /// Any other 400 from the token endpoint is still permanent (no claim,
+    /// no fallback, as before) but removes nothing.
+    #[tokio::test]
+    async fn another_refusal_of_the_refresh_keeps_the_tokens() {
+        let Some(case) = refusal_case(
+            "HTTP/1.1 400 Bad Request",
+            r#"{"error":"invalid_request"}"#,
+            0,
+            2000,
+        )
+        .await
+        else {
+            return;
+        };
+        let failure = case.materialize_fails().await;
+        assert!(matches!(failure.error, PatreonError::InvalidGrant));
+        assert!(failure.fallback.is_none());
+        case.assert_tokens_kept().await;
+    }
+
+    /// A 401 from the token endpoint is about our client's credentials, not
+    /// the link's token, even when the body names `invalid_grant`.
+    #[tokio::test]
+    async fn a_401_from_the_token_endpoint_keeps_the_tokens() {
+        let Some(case) = refusal_case("HTTP/1.1 401 Unauthorized", INVALID_GRANT, 0, 2000).await
+        else {
+            return;
+        };
+        let failure = case.materialize_fails().await;
+        assert!(matches!(failure.error, PatreonError::Unauthorized));
+        assert!(failure.fallback.is_none());
+        case.assert_tokens_kept().await;
+    }
+
+    /// A rate limit is an outage: the creator keeps its fallback, as before,
+    /// and nothing is removed.
+    #[tokio::test]
+    async fn a_rate_limited_refresh_keeps_the_tokens() {
+        let Some(case) =
+            refusal_case("HTTP/1.1 429 Too Many Requests", INVALID_GRANT, 0, 2000).await
+        else {
+            return;
+        };
+        let failure = case.materialize_fails().await;
+        assert!(matches!(failure.error, PatreonError::Api(_)));
+        assert!(failure.fallback.is_some());
+        case.assert_tokens_kept().await;
+    }
+
+    /// A 5xx is an outage too.
+    #[tokio::test]
+    async fn a_failing_token_endpoint_keeps_the_tokens() {
+        for status_line in [
+            "HTTP/1.1 500 Internal Server Error",
+            "HTTP/1.1 503 Service Unavailable",
+        ] {
+            let Some(case) = refusal_case(status_line, INVALID_GRANT, 0, 2000).await else {
+                return;
+            };
+            let failure = case.materialize_fails().await;
+            assert!(
+                matches!(failure.error, PatreonError::Api(_)),
+                "{status_line}"
+            );
+            assert!(failure.fallback.is_some(), "{status_line}");
+            case.assert_tokens_kept().await;
+        }
+    }
+
+    /// A refresh that times out removes nothing.
+    #[tokio::test]
+    async fn a_timed_out_refresh_keeps_the_tokens() {
+        let Some(case) = refusal_case("HTTP/1.1 400 Bad Request", INVALID_GRANT, 3000, 300).await
+        else {
+            return;
+        };
+        let failure = case.materialize_fails().await;
+        assert!(matches!(failure.error, PatreonError::Api(_)));
+        assert!(failure.fallback.is_some());
+        case.assert_tokens_kept().await;
+    }
+
+    /// The refresh token this mint sent was spent by another mint that
+    /// rotated it first: Patreon refuses it, but the row holds newer tokens,
+    /// which this mint uses. Nothing is removed, then or by a removal that
+    /// was scheduled before the rotation landed.
+    #[tokio::test]
+    async fn a_refusal_after_another_mint_rotated_the_token_removes_nothing() {
+        let Some(case) = refusal_case("HTTP/1.1 400 Bad Request", INVALID_GRANT, 0, 2000).await
+        else {
+            return;
+        };
+        let (access, refresh) = seal_patreon_pair(
+            &TokenSealer::Plaintext,
+            &case.link.user_id,
+            b"new-access",
+            b"new-refresh",
+        )
+        .await
+        .unwrap();
+        let mut rotated = case.link.clone();
+        rotated.access_token_ct = access.ciphertext;
+        rotated.access_token_nonce = access.nonce;
+        rotated.refresh_token_ct = refresh.ciphertext;
+        rotated.refresh_token_nonce = refresh.nonce;
+        rotated.wrapped_dek = access.wrapped_dek;
+        assert!(
+            case.store
+                .put_rotated_patreon_link(&rotated, Some(&case.link.refresh_token_nonce))
+                .await
+                .unwrap()
+        );
+
+        let read =
+            materialize_from_link_inner(Some(&case.app_state), &case.state, &case.link).await;
+        assert!(read.is_ok(), "the newer tokens answer");
+        assert!(!forget_refused_tokens(&case.app_state, &case.link).await);
+        let row = case.stored().await;
+        assert_eq!(row.relink_required_at, None);
+        assert_eq!(row.refresh_token_nonce, rotated.refresh_token_nonce);
     }
 }
