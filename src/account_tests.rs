@@ -413,7 +413,10 @@ async fn a_deleted_accounts_handle_is_never_issued_again() {
         .await
         .unwrap();
     assert!(!p.store.handle_has_row(&handle).await.unwrap());
-    p.store.claim_handle_row(&handle, &uid).await.unwrap();
+    p.store
+        .claim_handle_row(&handle, &uid, "did:key:z6Mkunclaimed")
+        .await
+        .unwrap();
     assert!(p.store.handle_has_row(&handle).await.unwrap());
     assert_eq!(p.store.handle_owner(&handle).await, Some(uid.to_string()));
 
@@ -439,6 +442,51 @@ async fn a_deleted_accounts_handle_is_never_issued_again() {
     assert_eq!(p.store.handle_owner(&handle).await, Some(other.to_string()));
     let row = p.store.raw_handle_item(&handle).await.unwrap();
     assert!(!row.contains_key("retired_at"));
+}
+
+/// A handle row from before 0.6.0 names no owner. Deleting the account it
+/// was written for (the row holds the account's DID) claims and retires it,
+/// so the DID stops resolving. One that holds another DID is left alone.
+#[tokio::test]
+async fn deletion_retires_a_handle_row_from_before_owners_were_recorded() {
+    let Some(p) = Plane::new().await else { return };
+    let app = router(&p);
+    let handle_of = |uid: Uuid| {
+        let store = p.store.clone();
+        async move { store.get_user_by_id(&uid).await.unwrap().unwrap().handle }
+    };
+    let (uid, cwt) = p.user(&[]).await;
+    let handle = handle_of(uid).await;
+    let did = p.store.get_user_by_id(&uid).await.unwrap().unwrap().did;
+    p.store.put_legacy_handle_row(&handle, &did).await;
+    assert_eq!(p.store.handle_owner(&handle).await, None);
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    retired_at(&p, &handle).await;
+
+    // A row that holds another DID was not written for this account.
+    let (uid, cwt) = p.user(&[]).await;
+    let handle = handle_of(uid).await;
+    p.store
+        .put_legacy_handle_row(&handle, "did:key:z6Mksomeoneelse")
+        .await;
+    let (st, _) = delete_account(&app, &cwt).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    crate::account::run_once(
+        &p.store,
+        &patreon_off(),
+        &crate::apple_tokens::AppleTokens::disabled(),
+        &uid,
+    )
+    .await
+    .unwrap();
+    let row = p.store.raw_handle_item(&handle).await.unwrap();
+    assert!(!row.contains_key("retired_at"));
+    assert!(!row.contains_key("user_id"));
+    assert_eq!(
+        row.get("did").and_then(|v| v.as_s().ok()).map(String::as_str),
+        Some("did:key:z6Mksomeoneelse")
+    );
 }
 
 /// Every OIDC path that trusts a token refuses a deleted account's.

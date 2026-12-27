@@ -151,8 +151,10 @@ paths:
   does not touch the row (#132)
 - **Claimed, then retired** (account deletion). Before the tombstone,
   `claim_handle_row` (`SET user_id` on `attribute_not_exists(handle) OR
-  user_id = :uid`; a failure fails the request) makes sure the handle has a
-  row, so no registrant is issued it once the tombstone frees the username.
+  user_id = :uid OR (attribute_not_exists(user_id) AND
+  attribute_not_exists(retired_at) AND did = :did)`, the account's DID; a
+  failure fails the request) makes sure the handle has a row, so no
+  registrant is issued it once the tombstone frees the username.
   Then `retire_handle_if_owned` (request, best effort, and the sweep), one
   `UpdateItem` on `user_id = :uid OR attribute_exists(retired_at)`, sets
   `retired_at = if_not_exists(...)` and removes `did` and `user_id`. It never
@@ -162,6 +164,13 @@ paths:
   404. `put_handle` refuses a retired row.
 - **Issued once**: `start_register` refuses a new username (409) whose
   handle has a row of any kind (`handle_has_row`, consistent read).
+- **Rows from before 0.6.0** hold only `handle` and `did` (no `user_id`).
+  `get_handle_owner` never reads them as an account's. Deletion claims one
+  only when its `did` is the account's (0.67.1), then retires it; before
+  0.67.1 it kept its `did`, and the public `resolveHandle` Lambda (`did`
+  alone) answered it. `scripts/backfill-handle-owners.py` records the owner
+  on each whose one live account has that handle and that DID (dry run by
+  default, counts only).
 
 ### device_bindings table
 - **Primary Key**: device_id (String) - Key ID from App Attest

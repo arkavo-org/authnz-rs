@@ -443,13 +443,17 @@ impl DynamoDBStore {
     /// with only `user_id` when there was none (an account registered without
     /// a did:webvh signer); the resolveHandle Lambda reads no `did` from it
     /// and answers 404, and the account's own `put_handle` may still fill it.
-    /// A row that is another account's, retired, or a legacy seed with no
-    /// `user_id` is left as it is: it already keeps the handle from being
+    /// A row written before handles recorded their owner (0.6.0) is claimed
+    /// when the DID it holds is the account's (`did`): it was written for
+    /// this account, and claiming it lets the retirement remove that DID.
+    /// A row that is another account's, retired, or holds another DID with
+    /// no `user_id` is left as it is: it already keeps the handle from being
     /// issued.
     pub async fn claim_handle_row(
         &self,
         handle: &str,
         user_id: &Uuid,
+        did: &str,
     ) -> Result<(), DynamoDBError> {
         let result = self
             .client
@@ -457,9 +461,14 @@ impl DynamoDBStore {
             .table_name(&self.handles_table)
             .key("handle", s(&handle.to_lowercase()))
             .update_expression("SET #uid = :uid")
-            .condition_expression("attribute_not_exists(handle) OR #uid = :uid")
+            .condition_expression(
+                "attribute_not_exists(handle) OR #uid = :uid OR (attribute_not_exists(#uid) \
+                 AND attribute_not_exists(retired_at) AND #did = :did)",
+            )
             .expression_attribute_names("#uid", "user_id")
+            .expression_attribute_names("#did", "did")
             .expression_attribute_values(":uid", s(&user_id.to_string()))
+            .expression_attribute_values(":did", s(did))
             .send()
             .await;
         match result {
@@ -500,8 +509,8 @@ impl DynamoDBStore {
         match result {
             Ok(_) => Ok(()),
             Err(e) => match classify(e, &self.handles_table) {
-                // Absent, someone else's, or a legacy seed: not ours to
-                // retire.
+                // Absent, someone else's, or a legacy seed the claim did not
+                // take (another DID): not ours to retire.
                 DynamoDBError::ConditionalConflict => Ok(()),
                 other => Err(other),
             },
