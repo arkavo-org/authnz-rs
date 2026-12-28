@@ -1396,7 +1396,7 @@ mod paths {
                 .into_iter()
                 .collect(),
             market_links: Vec::new(),
-            approved: false,
+            approval: None,
         }
     }
 

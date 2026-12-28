@@ -7,12 +7,15 @@
 //!
 //! - `publishing_approval` (Map): the current record. `handle`, `reason`
 //!   (a ticket reference), `adult_confirmed` (BOOL, always `true`),
-//!   `granted_by`, `granted_at`; a revocation adds `removed_by`,
-//!   `removed_at`, `removal_reason`. The approval holds while the map is
-//!   present, readable and has no `removed_at`.
+//!   `granted_by`, `granted_at`, and `expires_at` (0.70.0) when the approval
+//!   has an end; a revocation adds `removed_by`, `removed_at`,
+//!   `removal_reason`. The approval holds while the map is present, readable
+//!   and has no `removed_at`, and until its `expires_at` if it has one.
 //! - `publishing_approval_history` (List of Map): every earlier record,
-//!   oldest first. An approval over a revoked record appends that record
-//!   here in the same conditional write, so a revocation is never lost. The
+//!   oldest first. A new approval over a revoked, lapsed or replaced record
+//!   appends that record here in the same conditional write, so no record is
+//!   ever lost. A record replaced while it still held keeps its fields as
+//!   they were: it is history because a newer record took its place. The
 //!   tombstone drops both.
 
 use super::agent_state::{classify, n, s};
@@ -38,6 +41,10 @@ pub struct ApprovalRecord {
     pub granted_by: String,
     /// Unix time of the approval.
     pub granted_at: i64,
+    /// Unix time the approval ends, if it has an end (0.70.0). It holds
+    /// while now is before it. `None`: until revoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,9 +54,29 @@ pub struct ApprovalRecord {
 }
 
 impl ApprovalRecord {
-    /// Whether this record approves now.
-    pub fn is_active(&self) -> bool {
-        self.removed_at.is_none()
+    /// Whether this record approves at `now`: not revoked, and before its
+    /// end if it has one.
+    pub fn is_active_at(&self, now: i64) -> bool {
+        self.removed_at.is_none() && Approval::ends(self.expires_at).holds_at(now)
+    }
+}
+
+/// An unrevoked approval as a mint reads it: only its end matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Approval {
+    /// Unix time the approval ends; `None` for no end.
+    pub expires_at: Option<i64>,
+}
+
+impl Approval {
+    fn ends(expires_at: Option<i64>) -> Self {
+        Self { expires_at }
+    }
+
+    /// Whether it holds at `now`: always without an end, otherwise only
+    /// strictly before it.
+    pub fn holds_at(&self, now: i64) -> bool {
+        self.expires_at.is_none_or(|end| now < end)
     }
 }
 
@@ -61,18 +88,22 @@ pub struct ApprovalState {
 }
 
 impl ApprovalState {
-    pub fn is_approved(&self) -> bool {
-        self.current.as_ref().is_some_and(ApprovalRecord::is_active)
+    pub fn is_approved_at(&self, now: i64) -> bool {
+        self.current.as_ref().is_some_and(|r| r.is_active_at(now))
     }
 }
 
 /// Outcome of [`DynamoDBStore::grant_publishing_approval`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalGrant {
-    /// The approval was written.
+    /// The approval was written; the account had none in force.
     Granted(ApprovalRecord),
-    /// The account is already approved; the stored record is kept unchanged
-    /// and returned.
+    /// The approval was written in place of one still in force with
+    /// another end (an extension, or a change to or from no end); that
+    /// record is now the newest in the history.
+    Replaced(ApprovalRecord),
+    /// The account is already approved with no end and this approval has
+    /// none either; the stored record is kept unchanged and returned.
     AlreadyApproved(ApprovalRecord),
     /// No live `credentials` row for this user.
     UserNotFound,
@@ -99,6 +130,9 @@ fn to_attr(r: &ApprovalRecord) -> AttributeValue {
     );
     m.insert("granted_by".to_string(), s(&r.granted_by));
     m.insert("granted_at".to_string(), n(r.granted_at));
+    if let Some(v) = r.expires_at {
+        m.insert("expires_at".to_string(), n(v));
+    }
     if let Some(v) = &r.removed_by {
         m.insert("removed_by".to_string(), s(v));
     }
@@ -124,11 +158,14 @@ pub(super) fn from_attr(v: &AttributeValue) -> Result<ApprovalRecord, DynamoDBEr
             .and_then(|v| v.parse::<i64>().ok())
     };
     let missing = |k: &str| DynamoDBError::Internal(format!("{ATTR} missing {k}"));
-    // A present but unreadable `removed_at` must not read as "not revoked".
-    if m.contains_key("removed_at") && num("removed_at").is_none() {
-        return Err(DynamoDBError::Internal(format!(
-            "{ATTR} has an unreadable removed_at"
-        )));
+    // A present but unreadable `removed_at` must not read as "not revoked",
+    // nor an unreadable `expires_at` as "no end".
+    for k in ["removed_at", "expires_at"] {
+        if m.contains_key(k) && num(k).is_none() {
+            return Err(DynamoDBError::Internal(format!(
+                "{ATTR} has an unreadable {k}"
+            )));
+        }
     }
     // An approval stands only with the approver's confirmation on it.
     if m.get("adult_confirmed").and_then(|v| v.as_bool().ok()) != Some(&true) {
@@ -140,25 +177,28 @@ pub(super) fn from_attr(v: &AttributeValue) -> Result<ApprovalRecord, DynamoDBEr
         adult_confirmed: true,
         granted_by: text("granted_by").ok_or_else(|| missing("granted_by"))?,
         granted_at: num("granted_at").ok_or_else(|| missing("granted_at"))?,
+        expires_at: num("expires_at"),
         removed_by: text("removed_by"),
         removed_at: num("removed_at"),
         removal_reason: text("removal_reason"),
     })
 }
 
-/// Whether a `credentials` item holds an approval now. Fails closed: an
-/// absent, malformed or revoked record is not an approval.
-pub(super) fn is_approved_item(item: &HashMap<String, AttributeValue>) -> bool {
+/// A `credentials` item's unrevoked approval, with its end. Fails closed:
+/// an absent, malformed or revoked record is `None`. Whether it holds is
+/// [`Approval::holds_at`] the mint's time.
+pub(super) fn approval_of_item(item: &HashMap<String, AttributeValue>) -> Option<Approval> {
     match item.get(ATTR).map(from_attr) {
-        None => false,
-        Some(Ok(r)) => r.is_active(),
+        None => None,
+        Some(Ok(r)) if r.removed_at.is_none() => Some(Approval::ends(r.expires_at)),
+        Some(Ok(_)) => None,
         Some(Err(e)) => {
             let id = item
                 .get("user_id")
                 .and_then(|v| v.as_s().ok())
                 .map_or("?", String::as_str);
             log::warn!("publishing approval of {id} is unreadable, read as not held: {e}");
-            false
+            None
         }
     }
 }
@@ -213,10 +253,11 @@ impl DynamoDBStore {
             .map(|(_, st)| st))
     }
 
-    /// Approve. A repeat while approved keeps the first record. An approval
-    /// over a revoked record moves that record to the history in the same
-    /// write, conditional on the record still being the one read, so two
-    /// approvals cannot both archive it.
+    /// Approve, as of `grant.granted_at`. A repeat with no end while an
+    /// approval with no end holds keeps the first record. Any other approval
+    /// is written: over a revoked, lapsed or still-holding record, which
+    /// moves to the history in the same write, conditional on the record
+    /// still being the one read, so two approvals cannot both archive it.
     pub async fn grant_publishing_approval(
         &self,
         user_id: &Uuid,
@@ -225,9 +266,13 @@ impl DynamoDBStore {
         let Some((raw, state)) = self.read_publishing_approval(user_id).await? else {
             return Ok(ApprovalGrant::UserNotFound);
         };
-        if let Some(cur) = state.current.filter(ApprovalRecord::is_active) {
-            return Ok(ApprovalGrant::AlreadyApproved(cur));
-        }
+        let now = grant.granted_at;
+        let replacing = match state.current.filter(|r| r.is_active_at(now)) {
+            Some(cur) if cur.expires_at.is_none() && grant.expires_at.is_none() => {
+                return Ok(ApprovalGrant::AlreadyApproved(cur));
+            }
+            held => held.is_some(),
+        };
         let req = self
             .client
             .update_item()
@@ -242,34 +287,47 @@ impl DynamoDBStore {
                     "{} AND attribute_not_exists(#a)",
                     super::account::LIVE_ROW
                 )),
-            // `from_attr` read it as revoked, so `granted_at` and `removed_at`
-            // are both there: they name this record.
+            // The record as read, named by its `granted_at`, its revocation
+            // (or none) and its end (or none), so the write archives exactly
+            // the record this decision was made on.
             Some(old) => {
                 let ApprovalRecord {
                     granted_at,
                     removed_at,
+                    expires_at,
                     ..
                 } = from_attr(&old)?;
-                req.update_expression(
-                    "SET #a = :new, #h = list_append(if_not_exists(#h, :empty), :old)",
-                )
-                .condition_expression(format!(
-                    "{} AND #a.#ga = :ga AND #a.#ra = :ra",
-                    super::account::LIVE_ROW
-                ))
-                .expression_attribute_names("#h", HISTORY_ATTR)
-                .expression_attribute_names("#ga", "granted_at")
-                .expression_attribute_names("#ra", "removed_at")
-                .expression_attribute_values(":empty", AttributeValue::L(Vec::new()))
-                .expression_attribute_values(":old", AttributeValue::L(vec![old]))
-                .expression_attribute_values(":ga", n(granted_at))
-                .expression_attribute_values(
-                    ":ra",
-                    n(removed_at.expect("a record that is not active has removed_at")),
-                )
+                let mut cond = format!("{} AND #a.#ga = :ga", super::account::LIVE_ROW);
+                let mut req = req
+                    .update_expression(
+                        "SET #a = :new, #h = list_append(if_not_exists(#h, :empty), :old)",
+                    )
+                    .expression_attribute_names("#h", HISTORY_ATTR)
+                    .expression_attribute_names("#ga", "granted_at")
+                    .expression_attribute_names("#ra", "removed_at")
+                    .expression_attribute_names("#ea", "expires_at")
+                    .expression_attribute_values(":empty", AttributeValue::L(Vec::new()))
+                    .expression_attribute_values(":old", AttributeValue::L(vec![old]))
+                    .expression_attribute_values(":ga", n(granted_at));
+                match removed_at {
+                    Some(v) => {
+                        cond.push_str(" AND #a.#ra = :ra");
+                        req = req.expression_attribute_values(":ra", n(v));
+                    }
+                    None => cond.push_str(" AND attribute_not_exists(#a.#ra)"),
+                }
+                match expires_at {
+                    Some(v) => {
+                        cond.push_str(" AND #a.#ea = :ea");
+                        req = req.expression_attribute_values(":ea", n(v));
+                    }
+                    None => cond.push_str(" AND attribute_not_exists(#a.#ea)"),
+                }
+                req.condition_expression(cond)
             }
         };
         match req.send().await {
+            Ok(_) if replacing => Ok(ApprovalGrant::Replaced(grant.clone())),
             Ok(_) => Ok(ApprovalGrant::Granted(grant.clone())),
             Err(e) => match classify(e, &self.credentials_table) {
                 // Deleted, or the record changed since the read.
@@ -345,6 +403,7 @@ mod tests {
             adult_confirmed: true,
             granted_by: by.into(),
             granted_at: at,
+            expires_at: None,
             removed_by: None,
             removed_at: None,
             removal_reason: None,
@@ -357,14 +416,14 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .approved
+            .approved_at(chrono::Utc::now().timestamp())
     }
 
     #[test]
     fn attr_roundtrip_active_and_revoked() {
         let a = approval("client:ops", 1_700_000_000);
         assert_eq!(from_attr(&to_attr(&a)).unwrap(), a);
-        assert!(a.is_active());
+        assert!(a.is_active_at(1_700_000_000));
         let r = ApprovalRecord {
             removed_by: Some("client:ops".into()),
             removed_at: Some(1_700_000_100),
@@ -372,24 +431,61 @@ mod tests {
             ..a
         };
         assert_eq!(from_attr(&to_attr(&r)).unwrap(), r);
-        assert!(!r.is_active());
+        assert!(!r.is_active_at(1_700_000_000));
+    }
+
+    #[test]
+    fn an_end_holds_until_its_second_and_not_at_it() {
+        let end = 1_700_000_000 + 90 * 86_400;
+        let a = ApprovalRecord {
+            expires_at: Some(end),
+            ..approval("client:ops", 1_700_000_000)
+        };
+        assert_eq!(from_attr(&to_attr(&a)).unwrap(), a);
+        assert!(a.is_active_at(end - 1));
+        assert!(!a.is_active_at(end));
+        assert!(!a.is_active_at(end + 1));
+        // No end: it holds whenever it is not revoked.
+        assert!(approval("client:ops", 1).is_active_at(i64::MAX));
+        assert!(Approval { expires_at: None }.holds_at(i64::MAX));
+        assert!(
+            !Approval {
+                expires_at: Some(5)
+            }
+            .holds_at(5)
+        );
     }
 
     #[test]
     fn a_malformed_record_is_not_an_approval() {
         let item = |v: AttributeValue| HashMap::from([(ATTR.to_string(), v)]);
-        assert!(!is_approved_item(&HashMap::new()));
-        assert!(!is_approved_item(&item(AttributeValue::S("x".into()))));
-        assert!(!is_approved_item(&item(AttributeValue::M(HashMap::new()))));
+        let held = |i: &HashMap<String, AttributeValue>| approval_of_item(i).is_some();
+        assert!(!held(&HashMap::new()));
+        assert!(!held(&item(AttributeValue::S("x".into()))));
+        assert!(!held(&item(AttributeValue::M(HashMap::new()))));
         let good = match to_attr(&approval("client:ops", 1)) {
             AttributeValue::M(m) => m,
             _ => unreachable!(),
         };
-        assert!(is_approved_item(&item(AttributeValue::M(good.clone()))));
-        // An unreadable revocation must not read as "never revoked".
+        assert_eq!(
+            approval_of_item(&item(AttributeValue::M(good.clone()))),
+            Some(Approval { expires_at: None })
+        );
+        // An unreadable revocation must not read as "never revoked", nor an
+        // unreadable end as "no end".
+        for k in ["removed_at", "expires_at"] {
+            let mut m = good.clone();
+            m.insert(k.into(), AttributeValue::S("soon".into()));
+            assert!(!held(&item(AttributeValue::M(m))), "{k}");
+        }
         let mut m = good.clone();
-        m.insert("removed_at".into(), AttributeValue::S("soon".into()));
-        assert!(!is_approved_item(&item(AttributeValue::M(m))));
+        m.insert("expires_at".into(), n(9));
+        assert_eq!(
+            approval_of_item(&item(AttributeValue::M(m))),
+            Some(Approval {
+                expires_at: Some(9)
+            })
+        );
         // Without the approver's confirmation it is no approval.
         for confirmed in [None, Some(AttributeValue::Bool(false))] {
             let mut m = good.clone();
@@ -397,7 +493,7 @@ mod tests {
             if let Some(v) = confirmed {
                 m.insert("adult_confirmed".into(), v);
             }
-            assert!(!is_approved_item(&item(AttributeValue::M(m))));
+            assert!(!held(&item(AttributeValue::M(m))));
         }
     }
 
@@ -461,7 +557,88 @@ mod tests {
         let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
         assert_eq!(st.current, Some(second));
         assert_eq!(st.history, vec![revoked]);
-        assert!(st.is_approved());
+        assert!(st.is_approved_at(1_700_000_300));
+        assert!(approved(&store, &id).await);
+    }
+
+    #[tokio::test]
+    async fn an_end_is_extended_replaced_and_followed_after_it_lapses() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let user = || async {
+            store
+                .create_user(
+                    &format!("appr-{}", &Uuid::new_v4().simple().to_string()[..12]),
+                    "did:key:z6MkPublishingApprovalTest",
+                )
+                .await
+                .expect("create user")
+                .user_id
+        };
+        let now = chrono::Utc::now().timestamp();
+        let ends = |at: i64, end: Option<i64>| ApprovalRecord {
+            expires_at: end,
+            ..approval("client:ops", at)
+        };
+
+        // Extension before it lapses: the new record replaces the old one,
+        // which moves to the history unchanged.
+        let id = user().await;
+        let first = ends(now - 100, Some(now + 1_000));
+        assert_eq!(
+            store.grant_publishing_approval(&id, &first).await.unwrap(),
+            ApprovalGrant::Granted(first.clone())
+        );
+        assert!(approved(&store, &id).await);
+        let longer = ends(now, Some(now + 90 * 86_400));
+        assert_eq!(
+            store.grant_publishing_approval(&id, &longer).await.unwrap(),
+            ApprovalGrant::Replaced(longer.clone())
+        );
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(st.current, Some(longer.clone()));
+        assert_eq!(st.history, vec![first]);
+        assert!(approved(&store, &id).await);
+
+        // No end over an end replaces it too; a second "no end" is the
+        // same approval and keeps the record.
+        let open = ends(now + 1, None);
+        assert_eq!(
+            store.grant_publishing_approval(&id, &open).await.unwrap(),
+            ApprovalGrant::Replaced(open.clone())
+        );
+        assert_eq!(
+            store
+                .grant_publishing_approval(&id, &ends(now + 2, None))
+                .await
+                .unwrap(),
+            ApprovalGrant::AlreadyApproved(open.clone())
+        );
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(st.history.len(), 2);
+        assert_eq!(st.history[1], longer);
+
+        // A lapsed approval grants nothing, and a new one follows it as a
+        // fresh approval with the lapsed record in the history.
+        let id = user().await;
+        let lapsed = ends(now - 200, Some(now - 100));
+        assert_eq!(
+            store.grant_publishing_approval(&id, &lapsed).await.unwrap(),
+            ApprovalGrant::Granted(lapsed.clone())
+        );
+        assert!(!approved(&store, &id).await);
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert!(!st.is_approved_at(now));
+        assert!(st.is_approved_at(now - 150));
+        let again = ends(now, Some(now + 90 * 86_400));
+        assert_eq!(
+            store.grant_publishing_approval(&id, &again).await.unwrap(),
+            ApprovalGrant::Granted(again.clone())
+        );
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(st.current, Some(again));
+        assert_eq!(st.history, vec![lapsed]);
         assert!(approved(&store, &id).await);
     }
 

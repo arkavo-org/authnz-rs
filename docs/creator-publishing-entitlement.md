@@ -310,6 +310,14 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - **Precedence.** A publishing suspension withholds it, as it does every
   source. An approval and a membership are independent: revoking one leaves
   the other granting, and the token carries the FQN once.
+- **A term (0.70.0).** An approval may be given for a number of days
+  (`days`, 1 to 366), counted from the moment it is granted. Each mint
+  compares the end with its own time, so the approval stops granting by
+  itself at its end, with nothing to run: a lapsed approval grants nothing,
+  like a revoked one, and is kept as it was. An approval given no term holds
+  until it is revoked, as before 0.70.0. Approving again before the end
+  replaces the term with a new one starting then; approving after it
+  approves afresh. Either way the earlier record moves to `history`.
 - **Timing.** A mint reads the approval with the rest of the publishing
   state, with a strongly consistent read, so the next token minted after an
   approval carries the FQN, and the next one minted after a revocation does
@@ -323,7 +331,7 @@ command-line tool is `scripts/publishing-approval.py` (below).
 | Request | Body | Answers |
 |---|---|---|
 | `GET /admin/handles/:handle` | none | `200 {handle, user_id}`; `404` for a handle nobody holds, a retired one or one without an owner; `400` for a value that is not a handle |
-| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true}` | `201` approved; `200` already approved (the first record is kept and returned) |
+| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true, "days": 90}` (`days` optional) | `201` approved, also when it replaces an approval still in force (an extension, or a change to or from no end); `200` already approved with no end and no `days` given (the first record is kept and returned) |
 | `DELETE /admin/users/:id/publishing-approval` | `{"reason": "…"}` | `200`, whether or not the account was approved |
 | `GET /admin/users/:id/publishing-approval` | none | `200` |
 
@@ -341,6 +349,10 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - `adult_confirmed` must be `true`, otherwise `400`: the approver confirms
   the person is 18 or older, and the confirmation is stored with the
   approval.
+- `days`, when given, is a whole number from 1 to 366, otherwise `400`. The
+  record then carries `expires_at`, the Unix time `days` × 86,400 seconds
+  after `granted_at`; it holds while now is before it. `null` or absent:
+  no end.
 - An account that doesn't exist or was deleted is `404`. A concurrent change
   is `409`; retry.
 
@@ -367,9 +379,11 @@ source beside the approval:
 ```
 
 - A revocation adds `removed_by`, `removed_at` and `removal_reason` to
-  `record` and sets `approved` to `false`. An approval after a revocation
-  moves that record to `history` (oldest first). Nothing is deleted except by
-  account deletion.
+  `record` and sets `approved` to `false`. A record past its `expires_at`
+  has `approved` `false` too, with no removal fields: it lapsed. An approval
+  after a revocation or a lapse, or one that replaces a record still in
+  force, moves that record to `history` (oldest first). Nothing is deleted
+  except by account deletion.
 - `sources`: whether each source grants now. `patreon` and `market` are
   `null` when Patreon or the market could not be asked. `publishing` is what
   a token minted now carries: `false` while suspended, `null` when no source
@@ -393,7 +407,7 @@ file is readable:
 
 ```bash
 python3 scripts/publishing-approval.py show    <handle>
-python3 scripts/publishing-approval.py approve <handle> --ticket <ticket>
+python3 scripts/publishing-approval.py approve <handle> --ticket <ticket> [--days 90]
 python3 scripts/publishing-approval.py revoke  <handle> --ticket <ticket>
 ```
 
@@ -402,7 +416,9 @@ It signs in as the first client on `PUBLISHING_APPROVAL_CLIENT_IDS` (or
 every source, the suspension and what a token minted now carries. `approve`
 and `revoke` then ask, in the terminal, for the handle to be typed again, and
 `approve` for the approver's confirmation that the person is 18 or older,
-before they change anything. It never prints the client secret or the token.
+before they change anything. `--days` gives the approval its term; `show`
+prints the end date and the days left, or that it has none. It never prints
+the client secret or the token.
 
 ### Lapse timing
 
@@ -415,6 +431,10 @@ expire, which is at most 1 hour.
 - A suspension takes effect at the very next mint, because the suspension is
   read with a strongly consistent read. Already-issued tokens still keep the
   entitlement until they expire, up to 1 hour.
+- An approval with a term stops granting at the first mint at or after its
+  end, with no cache in between: the end is on the account row, read with a
+  strongly consistent read. Already-issued tokens keep the entitlement until
+  they expire, up to 1 hour.
 - Content that is already published stays up until a moderator takes it down
   (tdf-iroh-s3#17).
 

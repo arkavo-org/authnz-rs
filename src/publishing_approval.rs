@@ -21,7 +21,11 @@
 //! the permanent handle, never by the changeable username. `reason` is a
 //! ticket reference, never free text, so no personal data lands on the row.
 //! The approver confirms the person is 18 or older (`adult_confirmed`), which
-//! is stored with the approval.
+//! is stored with the approval. `days` (0.70.0), 1 to
+//! [`APPROVAL_MAX_DAYS`](crate::constants::APPROVAL_MAX_DAYS), gives the
+//! approval an end that many days after it is granted; every mint compares
+//! the end with its own time, so the approval lapses by itself. Without
+//! `days` it holds until revoked.
 //!
 //! Every approval and revocation is recorded on the `credentials` row
 //! (`db/publishing_approval.rs`: who, when, why; a revocation is kept). That
@@ -31,7 +35,7 @@
 
 use crate::AppState;
 use crate::app_store::{Grant, app_store_active};
-use crate::constants::APPROVAL_REASON_MAX_LEN;
+use crate::constants::{APPROVAL_MAX_DAYS, APPROVAL_REASON_MAX_LEN};
 use crate::db::{
     ApprovalGrant, ApprovalRecord, ApprovalRevocation, ApprovalState, DynamoDBError, HandleRowState,
 };
@@ -74,6 +78,8 @@ pub struct ApprovalRequest {
     pub handle: Option<String>,
     pub reason: Option<String>,
     pub adult_confirmed: Option<bool>,
+    /// The approval's term in days from now; absent for no end.
+    pub days: Option<serde_json::Value>,
 }
 
 /// Body of `DELETE`.
@@ -196,6 +202,20 @@ pub(crate) fn ticket_reference(raw: Option<String>) -> Result<String, ApprovalEr
     }
 }
 
+/// The approval's term: `None` for no end, otherwise a whole number of days
+/// from 1 to [`APPROVAL_MAX_DAYS`].
+pub(crate) fn term_days(raw: Option<&serde_json::Value>) -> Result<Option<i64>, ApprovalError> {
+    let Some(v) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match v.as_i64() {
+        Some(d) if (1..=APPROVAL_MAX_DAYS).contains(&d) => Ok(Some(d)),
+        _ => Err(ApprovalError::BadRequest(format!(
+            "days must be a whole number from 1 to {APPROVAL_MAX_DAYS}, or absent for no end"
+        ))),
+    }
+}
+
 /// A handle as the handles table keys it: lowercase letters, digits, `.`
 /// and `-`, at most [`MAX_HANDLE_LEN`].
 fn handle_of(raw: &str) -> Result<String, ApprovalError> {
@@ -294,7 +314,7 @@ async fn view(
         _ => Some(false),
     };
     let sources = Sources {
-        approval: crate::publishing::approvals_on(app_state) && state.approved,
+        approval: crate::publishing::approvals_on(app_state) && state.approved_at(now),
         patreon: patreon_ok,
         app_store: app_store_ok,
         market: market_ok,
@@ -317,7 +337,7 @@ async fn view(
     Ok(ApprovalView {
         user_id,
         handle: account.handle,
-        approved: approval.is_approved(),
+        approved: approval.is_approved_at(now),
         record: approval.current,
         history: approval.history,
         sources,
@@ -327,10 +347,13 @@ async fn view(
 }
 
 /// `PUT /admin/users/:id/publishing-approval` `{"handle", "reason",
-/// "adult_confirmed": true}`: approve. 201 with the new record; 200 with the
-/// first record when the account is already approved (that record is
-/// kept); 400 for a handle that is not this account's, a reason that is not
-/// a ticket reference or no confirmation; 404 for no live account.
+/// "adult_confirmed": true, "days"?}`: approve, until revoked or for `days`
+/// from now. 201 with the new record, also when it replaces one still in
+/// force (an extension, or a change to or from no end); 200 with the first
+/// record when the account is already approved with no end and no `days` is
+/// given (that record is kept); 400 for a handle that is not this
+/// account's, a reason that is not a ticket reference, no confirmation or a
+/// `days` out of range; 404 for no live account.
 pub async fn put_publishing_approval(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<PatreonState>,
@@ -340,6 +363,7 @@ pub async fn put_publishing_approval(
 ) -> Result<Response, ApprovalError> {
     let claims = require_approver(&app_state, &headers)?;
     let reason = ticket_reference(req.reason)?;
+    let days = term_days(req.days.as_ref())?;
     if req.adult_confirmed != Some(true) {
         return Err(ApprovalError::BadRequest(
             "adult_confirmed must be true: the approver confirms the person is 18 or older".into(),
@@ -351,12 +375,14 @@ pub async fn put_publishing_approval(
             "handle is not this account's".into(),
         ));
     }
+    let granted_at = Utc::now().timestamp();
     let grant = ApprovalRecord {
         handle,
         reason,
         adult_confirmed: true,
         granted_by: claims.sub.clone(),
-        granted_at: Utc::now().timestamp(),
+        granted_at,
+        expires_at: days.map(|d| granted_at + d * 86_400),
         removed_by: None,
         removed_at: None,
         removal_reason: None,
@@ -366,10 +392,19 @@ pub async fn put_publishing_approval(
         .grant_publishing_approval(&user_id, &grant)
         .await?
     {
-        ApprovalGrant::Granted(_) => {
+        outcome @ (ApprovalGrant::Granted(_) | ApprovalGrant::Replaced(_)) => {
             info!(
-                "audit publishing_approval outcome=approved user_id={} granted_by={}",
-                user_id, grant.granted_by
+                "audit publishing_approval outcome={} user_id={} granted_by={} expires_at={}",
+                if matches!(outcome, ApprovalGrant::Replaced(_)) {
+                    "replaced"
+                } else {
+                    "approved"
+                },
+                user_id,
+                grant.granted_by,
+                grant
+                    .expires_at
+                    .map_or_else(|| "none".to_string(), |t| t.to_string())
             );
             StatusCode::CREATED
         }

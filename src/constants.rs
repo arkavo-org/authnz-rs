@@ -735,6 +735,9 @@ pub const MODERATOR_REASON_MAX_LEN: usize = 1024;
 /// The longest `reason` of a publishing approval or its revocation: a
 /// ticket reference, never free text (`publishing_approval::ticket_reference`).
 pub const APPROVAL_REASON_MAX_LEN: usize = 64;
+/// The longest term a publishing approval may be given, in days (0.70.0). An
+/// approval given no term holds until revoked.
+pub const APPROVAL_MAX_DAYS: i64 = 366;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

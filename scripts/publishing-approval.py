@@ -4,12 +4,18 @@
 Run on the identity host, where the server's env file is readable:
 
     python3 scripts/publishing-approval.py show    <handle>
-    python3 scripts/publishing-approval.py approve <handle> --ticket SUP-123
+    python3 scripts/publishing-approval.py approve <handle> --ticket SUP-123 [--days 90]
     python3 scripts/publishing-approval.py revoke  <handle> --ticket SUP-124
 
 `<handle>` is the account's full, permanent handle, never its username.
 `--ticket` is the support ticket reference stored as the reason: 1 to 64
 letters, digits or `. _ : # / -`. Never an email address or a sentence.
+
+`--days N` (1 to 366) gives the approval an end N days from now: it stops
+granting by itself then, with nothing to run. Without it the approval holds
+until revoked. Approving again with `--days` before the end replaces the
+term with a new one starting now; after the end it approves afresh. Either
+way the earlier record is kept in the history.
 
 Each command signs in as an approving OIDC client (client_credentials),
 resolves the handle through `GET /admin/handles/:handle`, and shows what it
@@ -39,6 +45,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,6 +57,7 @@ ENV_FILE_CANDIDATES = (
     ),
 )
 TICKET = re.compile(r"^[A-Za-z0-9._:#/-]{1,64}$")
+MAX_DAYS = 366
 HANDLE = re.compile(r"^[a-z0-9.-]{1,253}$")
 
 
@@ -149,23 +157,50 @@ def fail(what: str, status: int, body) -> None:
     raise SystemExit(f"{what}: HTTP {status} {body if isinstance(body, str) else json.dumps(body)}")
 
 
+def when(t) -> str:
+    if not isinstance(t, int):
+        return "?"
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+
+
+def term(rec: dict, now: int) -> str:
+    """The approval's end in plain words."""
+    end = rec.get("expires_at")
+    if end is None:
+        return "no end date: it holds until revoked"
+    if not isinstance(end, int):
+        return "an unreadable end date"
+    day = when(end)[:10]
+    if end <= now:
+        return f"ended on {day}"
+    left = (end - now) // 86_400
+    if left == 0:
+        return f"ends on {day}, in less than a day"
+    return f"ends on {day}, {left} day{'s' if left != 1 else ''} left"
+
+
 def show(view: dict) -> None:
-    def when(t):
-        if not isinstance(t, int):
-            return "?"
-        return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    now = int(time.time())
 
     print(f"handle:      {view.get('handle')}")
     print(f"account id:  {view.get('user_id')}")
     rec = view.get("record")
     if rec:
+        if view.get("approved"):
+            status = "APPROVED"
+        elif rec.get("removed_at") is not None:
+            status = "revoked"
+        else:
+            status = "lapsed"
         line = (
-            f"approval:    {'APPROVED' if view.get('approved') else 'revoked'}"
+            f"approval:    {status}"
             f" (ticket {rec.get('reason')}, by {rec.get('granted_by')} at {when(rec.get('granted_at'))}"
             f", 18+ confirmed: {'yes' if rec.get('adult_confirmed') is True else 'no'})"
         )
         print(line)
-        if rec.get("removed_at") is not None:
+        if rec.get("removed_at") is None:
+            print(f"             {term(rec, now)}")
+        else:
             print(
                 f"             revoked by {rec.get('removed_by')} at {when(rec.get('removed_at'))}"
                 f" (ticket {rec.get('removal_reason')})"
@@ -198,6 +233,11 @@ def main() -> int:
     p.add_argument("command", choices=("show", "approve", "revoke"))
     p.add_argument("handle")
     p.add_argument("--ticket", help="the support ticket reference (approve, revoke)")
+    p.add_argument(
+        "--days",
+        type=int,
+        help=f"approve for this many days from now, 1 to {MAX_DAYS} (default: no end date)",
+    )
     p.add_argument("--client", help="an approving OIDC client id")
     p.add_argument("--env-file", default=None)
     p.add_argument("--base-url", help="the identity server (default: OIDC_ISSUER)")
@@ -213,6 +253,11 @@ def main() -> int:
             )
         if not sys.stdin.isatty():
             raise SystemExit(f"{args.command} asks for confirmation: run it in a terminal")
+    if args.days is not None:
+        if args.command != "approve":
+            raise SystemExit("--days goes with approve only")
+        if not 1 <= args.days <= MAX_DAYS:
+            raise SystemExit(f"--days must be 1 to {MAX_DAYS}")
 
     env_file = args.env_file or default_env_file()
     if not os.path.isfile(env_file):
@@ -251,18 +296,29 @@ def main() -> int:
 
     print()
     if args.command == "approve":
-        if view.get("approved"):
-            print("already approved: nothing to do")
+        rec = view.get("record") or {}
+        held = bool(view.get("approved"))
+        if held and args.days is None and rec.get("expires_at") is None:
+            print("already approved with no end date: nothing to do")
             return 0
-        if not confirm(f"Approve {handle} to publish? Type the handle to confirm: ", handle):
+        if args.days is None:
+            what = "with no end date"
+        else:
+            end = int(time.time()) + args.days * 86_400
+            what = f"for {args.days} day{'s' if args.days != 1 else ''}, until {when(end)[:10]}"
+        if held:
+            print(f"The current approval {term(rec, int(time.time()))}.")
+            print(f"Approving replaces it with a new one {what}, starting now.")
+        if not confirm(f"Approve {handle} to publish {what}? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")
             return 1
         if not confirm("Has the person confirmed they are 18 or older? Type yes: ", "yes"):
             print("not confirmed: nothing changed")
             return 1
-        status, view = api.call(
-            "PUT", path, {"handle": handle, "reason": args.ticket, "adult_confirmed": True}
-        )
+        body = {"handle": handle, "reason": args.ticket, "adult_confirmed": True}
+        if args.days is not None:
+            body["days"] = args.days
+        status, view = api.call("PUT", path, body)
         if status not in (200, 201) or not isinstance(view, dict):
             fail("approval", status, view)
     else:

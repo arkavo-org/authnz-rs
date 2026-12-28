@@ -242,7 +242,7 @@ pub(crate) async fn load_sources(
     // grants it): the lifetime tier grants both.
     let publish_open = !publish_granted
         && state.suspension.is_none()
-        && !(approvals_on(app_state) && state.approved);
+        && !(approvals_on(app_state) && state.approved_at(now));
     let claims = async {
         match market {
             Some(source) if (publish_open || !pass_granted) && !state.market_links.is_empty() => {
@@ -466,7 +466,7 @@ fn publishing(
     let app_store_ok = app_store_cfg
         .is_some_and(|cfg| app_store_active(cfg, Grant::Publish, &state.app_store, now));
     let market_ok = market_grants(market, ENTITLEMENT_CREATOR_PUBLISH);
-    let approval_ok = approvals_on && state.approved;
+    let approval_ok = approvals_on && state.approved_at(now);
     // A suspension decides first: the answer is "no" whatever the sources
     // say, so a market that could not be checked (it may have been asked
     // for the account's online play) is never a suspended account's unknown.

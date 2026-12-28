@@ -210,9 +210,12 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
 "Publishing approval"; the command-line tool is `scripts/publishing-approval.py`.
 
 - A fourth publishing source, the same FQN, never the source or reason in
-  the token. Read as `PublishingState::approved` in the one
+  the token. Read as `PublishingState::approval` in the one
   `get_publishing_state` read (fail closed: absent, malformed, revoked or
-  without `adult_confirmed: true` is not held). Counts only while
+  without `adult_confirmed: true` is not held), and asked only through
+  `PublishingState::approved_at(now)`, which also applies the term: an
+  approval with `expires_at` holds strictly before it (0.70.0). Never read
+  the field without a time. Counts only while
   `PUBLISHING_APPROVAL_CLIENT_IDS` is non-empty (`publishing::approvals_on`),
   like a membership whose source is unconfigured; that also keeps a
   Patreon-only deployment's no-read path. A suspension withholds it.
@@ -230,9 +233,16 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
   `APPROVAL_REASON_MAX_LEN` (64) of `[A-Za-z0-9._:#/-]`), so no email or
   free text lands on the row. `adult_confirmed` must be `true` and is stored.
+  `days` (`term_days`: 1 to `APPROVAL_MAX_DAYS`, 366) sets `expires_at` =
+  `granted_at` + days × 86,400; absent is no end, as before 0.70.0, so an
+  approval made without it never lapses.
 - Storage follows the moderator role's (`db/publishing_approval.rs`): the
   current record, a revocation recorded on it, a re-approval moving the
-  revoked record to the history in the same conditional write. **The row is
+  revoked, lapsed or replaced record to the history in the same conditional
+  write (on the read record's `granted_at`, `removed_at` and `expires_at`).
+  A repeat with no end over a holding record with no end keeps it
+  (`AlreadyApproved`, 200); any other approval over a holding record
+  replaces it (`Replaced`, 201). **The row is
   the audit record**; the `audit publishing_approval` line (info, no ticket)
   appears only where info logging is on. The tombstone drops both.
 - The view (`GET`, and the answer of `PUT` and `DELETE`) shows every

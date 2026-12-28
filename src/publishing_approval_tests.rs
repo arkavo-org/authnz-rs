@@ -909,3 +909,193 @@ async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+impl Fixture {
+    /// `PUT` with `days` (any JSON, so out-of-range values reach the route).
+    async fn approve_for(&self, days: Value) -> (StatusCode, Value) {
+        let mut body = self.approve_body();
+        body["days"] = days;
+        send(
+            &self.router(),
+            req(
+                "PUT",
+                self.uri(),
+                Some(&self.service_token(APPROVER)),
+                Some(body),
+            ),
+        )
+        .await
+    }
+
+    async fn view(&self) -> Value {
+        let (s, v) = send(
+            &self.router(),
+            req("GET", self.uri(), Some(&self.service_token(APPROVER)), None),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// Put a record in force that ended a second ago, in place of the
+    /// current one: time passing, without waiting for it.
+    async fn lapse(&self) {
+        let now = Utc::now().timestamp();
+        let lapsed = crate::db::ApprovalRecord {
+            handle: self.handle.clone(),
+            reason: "SUP-1".into(),
+            adult_confirmed: true,
+            granted_by: format!("client:{APPROVER}"),
+            granted_at: now - 90 * 86_400,
+            expires_at: Some(now - 1),
+            removed_by: None,
+            removed_at: None,
+            removal_reason: None,
+        };
+        self.store
+            .grant_publishing_approval(&self.user_id, &lapsed)
+            .await
+            .unwrap();
+    }
+}
+
+/// A term of 90 days ends 90 days after the approval, and the approval
+/// stops granting by itself once it ends: the next mint lacks the value and
+/// the view says so.
+#[tokio::test]
+async fn a_term_ends_the_approval_by_itself() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let granted_at = v["record"]["granted_at"].as_i64().unwrap();
+    assert_eq!(
+        v["record"]["expires_at"].as_i64(),
+        Some(granted_at + 90 * 86_400)
+    );
+    assert_eq!(v["approved"], true);
+    assert!(f.publishes().await);
+
+    f.lapse().await;
+    assert!(!f.publishes().await);
+    let v = f.view().await;
+    assert_eq!(v["approved"], false);
+    assert_eq!(v["sources"]["approval"], false);
+    assert_eq!(v["publishing"], false);
+    assert!(v["record"]["expires_at"].as_i64().unwrap() <= Utc::now().timestamp());
+    // Lapsed, not revoked.
+    assert!(v["record"].get("removed_at").is_none());
+}
+
+/// Extending before the end writes a new record in its place; approving
+/// again after it lapsed does too. Every earlier record is kept.
+#[tokio::test]
+async fn a_term_is_extended_before_it_ends_and_renewed_after() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, first) = f.approve_for(json!(30)).await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let granted_at = v["record"]["granted_at"].as_i64().unwrap();
+    assert_eq!(
+        v["record"]["expires_at"].as_i64(),
+        Some(granted_at + 90 * 86_400)
+    );
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+    assert_eq!(v["history"][0], first["record"]);
+    assert!(f.publishes().await);
+
+    f.lapse().await;
+    assert!(!f.publishes().await);
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approved"], true);
+    assert_eq!(v["history"].as_array().unwrap().len(), 3);
+    assert!(f.publishes().await);
+}
+
+/// An approval given no term is the one before 0.70.0: it has no end, and a
+/// repeat keeps the first record.
+#[tokio::test]
+async fn an_approval_without_a_term_has_no_end() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(Value::Null).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(v["record"].get("expires_at").is_none(), "{v}");
+    let (s, again) = send(
+        &f.router(),
+        req(
+            "PUT",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(f.approve_body()),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["record"], v["record"]);
+    assert_eq!(again["history"], json!([]));
+    assert!(f.publishes().await);
+}
+
+#[tokio::test]
+async fn a_term_out_of_range_is_refused() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let max = crate::constants::APPROVAL_MAX_DAYS;
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(max + 1),
+        json!("90"),
+        json!(1.5),
+        json!(true),
+    ] {
+        let (s, v) = f.approve_for(bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert!(!f.publishes().await);
+    let (s, v) = f.approve_for(json!(max)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+/// A suspension withholds an approval with a term like any other.
+#[tokio::test]
+async fn a_suspension_wins_over_an_approval_with_a_term() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(f.publishes().await);
+    f.suspend().await;
+    assert!(!f.publishes().await);
+    let v = f.view().await;
+    assert_eq!(v["sources"]["approval"], true);
+    assert_eq!(v["publishing"], false);
+    f.store
+        .lift_publishing_suspension(&f.user_id)
+        .await
+        .unwrap();
+    assert!(f.publishes().await);
+}
+
+#[test]
+fn a_term_is_whole_days_within_the_bound() {
+    use super::term_days;
+    assert_eq!(term_days(None).unwrap(), None);
+    assert_eq!(term_days(Some(&Value::Null)).unwrap(), None);
+    assert_eq!(term_days(Some(&json!(90))).unwrap(), Some(90));
+    assert_eq!(term_days(Some(&json!(1))).unwrap(), Some(1));
+    let max = crate::constants::APPROVAL_MAX_DAYS;
+    assert_eq!(term_days(Some(&json!(max))).unwrap(), Some(max));
+    for bad in [json!(0), json!(max + 1), json!(-5), json!("1"), json!(2.5)] {
+        assert!(term_days(Some(&bad)).is_err(), "{bad}");
+    }
+}

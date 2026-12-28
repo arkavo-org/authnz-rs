@@ -114,9 +114,19 @@ pub struct PublishingState {
     /// The account's market.arkavo.com purchases (checkout session ids,
     /// sorted), from `market_links` (#141).
     pub market_links: Vec<String>,
-    /// An operator's publishing approval holds (`publishing_approval`, read
-    /// fail closed: absent, malformed or revoked is `false`).
-    pub approved: bool,
+    /// An operator's unrevoked publishing approval, with its end
+    /// (`publishing_approval`, read fail closed: absent, malformed or
+    /// revoked is `None`). Whether it holds depends on the time: read it
+    /// through [`PublishingState::approved_at`].
+    pub approval: Option<super::publishing_approval::Approval>,
+}
+
+impl PublishingState {
+    /// Whether an approval holds at `now`: unrevoked, and before its end if
+    /// it has one.
+    pub fn approved_at(&self, now: i64) -> bool {
+        self.approval.is_some_and(|a| a.holds_at(now))
+    }
 }
 
 fn environment_str(e: Environment) -> &'static str {
@@ -972,7 +982,7 @@ impl PublishingState {
             suspension,
             app_store,
             market_links: super::market::links_from_item(item)?,
-            approved: super::publishing_approval::is_approved_item(item),
+            approval: super::publishing_approval::approval_of_item(item),
         })
     }
 }
@@ -1541,7 +1551,7 @@ mod tests {
                 suspension: None,
                 app_store: vec![],
                 market_links: vec![],
-                approved: false,
+                approval: None,
             })
         );
 
@@ -1561,7 +1571,7 @@ mod tests {
                 suspension: Some(sus),
                 app_store: vec![r],
                 market_links: vec![],
-                approved: false,
+                approval: None,
             })
         );
         assert_eq!(

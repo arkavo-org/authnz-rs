@@ -115,16 +115,20 @@ paths:
 - **publishing_approval** (Map, optional; 0.67.0): an operator's
   publishing approval: `handle`, `reason` (a ticket reference),
   `adult_confirmed` (BOOL, `true`), `granted_by` (`client:<id>`),
-  `granted_at` (N); a revocation adds `removed_by`, `removed_at` (N),
-  `removal_reason`. Held while present, readable, `adult_confirmed` is
-  `true` and there is no `removed_at`. Written like `moderator`: one
-  conditional `UpdateItem` on `LIVE_ROW AND attribute_not_exists`, or over a
-  revoked record on its `granted_at` and `removed_at`, appending it to
+  `granted_at` (N), `expires_at` (N, optional; 0.70.0, the approval's end);
+  a revocation adds `removed_by`, `removed_at` (N), `removal_reason`. Held
+  while present, readable, `adult_confirmed` is `true`, there is no
+  `removed_at`, and the mint's time is before `expires_at` when there is
+  one (an unreadable `expires_at` is not held). Written like `moderator`:
+  one conditional `UpdateItem` on `LIVE_ROW AND attribute_not_exists`, or
+  over an existing record on its `granted_at`, `removed_at` and
+  `expires_at` (each equal, or absent as read), appending it to
   **publishing_approval_history** (List of Map, oldest first) in the same
   write; revoked by `SET` of the removal fields on `LIVE_ROW AND
   attribute_exists AND attribute_not_exists(removed_at)`. Read in
-  `get_publishing_state` (`PublishingState::approved`). Never deleted by a
-  request; the tombstone drops both (`db/publishing_approval.rs`).
+  `get_publishing_state` (`PublishingState::approval`, asked through
+  `approved_at(now)`). Never deleted by a request; the tombstone drops both
+  (`db/publishing_approval.rs`).
 - **apple_linked_at** (Number, unix **milliseconds**, optional; 0.42.0):
   present while the account may have an Apple link; every passkey auth
   token carries its presence as `arkavo_apple_linked`
