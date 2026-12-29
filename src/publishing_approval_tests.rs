@@ -909,3 +909,429 @@ async fn a_handle_from_before_handles_recorded_owners_still_resolves() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+impl Fixture {
+    /// `PUT` with `days` (any JSON, so out-of-range values reach the route).
+    async fn approve_for(&self, days: Value) -> (StatusCode, Value) {
+        let mut body = self.approve_body();
+        body["days"] = days;
+        self.put(body).await
+    }
+
+    /// `PUT` the approval's usual body with `extra` fields merged in.
+    async fn approve_with(&self, extra: Value) -> (StatusCode, Value) {
+        let mut body = self.approve_body();
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        self.put(body).await
+    }
+
+    async fn put(&self, body: Value) -> (StatusCode, Value) {
+        send(
+            &self.router(),
+            req(
+                "PUT",
+                self.uri(),
+                Some(&self.service_token(APPROVER)),
+                Some(body),
+            ),
+        )
+        .await
+    }
+
+    async fn view(&self) -> Value {
+        let (s, v) = send(
+            &self.router(),
+            req("GET", self.uri(), Some(&self.service_token(APPROVER)), None),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// Put a record in force that ended a second ago, in place of the
+    /// current one: time passing, without waiting for it.
+    async fn lapse(&self) {
+        let now = Utc::now().timestamp();
+        let lapsed = crate::db::ApprovalRecord {
+            handle: self.handle.clone(),
+            reason: "SUP-1".into(),
+            adult_confirmed: true,
+            granted_by: format!("client:{APPROVER}"),
+            granted_at: now - 90 * 86_400,
+            expires_at: Some(now - 1),
+            removed_by: None,
+            removed_at: None,
+            removal_reason: None,
+        };
+        self.store
+            .grant_publishing_approval(&self.user_id, &lapsed, false)
+            .await
+            .unwrap();
+    }
+}
+
+/// A term of 90 days ends 90 days after the approval, and the approval
+/// stops granting by itself once it ends: the next mint lacks the value and
+/// the view says so.
+#[tokio::test]
+async fn a_term_ends_the_approval_by_itself() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let granted_at = v["record"]["granted_at"].as_i64().unwrap();
+    assert_eq!(
+        v["record"]["expires_at"].as_i64(),
+        Some(granted_at + 90 * 86_400)
+    );
+    assert_eq!(v["approved"], true);
+    assert!(f.publishes().await);
+
+    f.lapse().await;
+    assert!(!f.publishes().await);
+    let v = f.view().await;
+    assert_eq!(v["approved"], false);
+    assert_eq!(v["sources"]["approval"], false);
+    assert_eq!(v["publishing"], false);
+    assert!(v["record"]["expires_at"].as_i64().unwrap() <= Utc::now().timestamp());
+    // Lapsed, not revoked.
+    assert!(v["record"].get("removed_at").is_none());
+}
+
+/// Extending before the end writes a new record in its place; approving
+/// again after it lapsed does too. Every earlier record is kept.
+#[tokio::test]
+async fn a_term_is_extended_before_it_ends_and_renewed_after() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, first) = f.approve_for(json!(30)).await;
+    assert_eq!(s, StatusCode::CREATED, "{first}");
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let granted_at = v["record"]["granted_at"].as_i64().unwrap();
+    assert_eq!(
+        v["record"]["expires_at"].as_i64(),
+        Some(granted_at + 90 * 86_400)
+    );
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+    assert_eq!(v["history"][0], first["record"]);
+    assert!(f.publishes().await);
+
+    f.lapse().await;
+    assert!(!f.publishes().await);
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approved"], true);
+    assert_eq!(v["history"].as_array().unwrap().len(), 3);
+    assert!(f.publishes().await);
+}
+
+/// An approval given no term is the one before 0.70.0: it has no end, and a
+/// repeat keeps the first record.
+#[tokio::test]
+async fn an_approval_without_a_term_has_no_end() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.put(f.approve_body()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(v["record"].get("expires_at").is_none(), "{v}");
+    let (s, again) = send(
+        &f.router(),
+        req(
+            "PUT",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(f.approve_body()),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["record"], v["record"]);
+    assert_eq!(again["history"], json!([]));
+    assert!(f.publishes().await);
+}
+
+#[tokio::test]
+async fn a_term_out_of_range_is_refused() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let max = crate::constants::APPROVAL_MAX_DAYS;
+    for bad in [
+        json!(0),
+        json!(-1),
+        json!(max + 1),
+        json!("90"),
+        json!(1.5),
+        json!(true),
+        Value::Null,
+    ] {
+        let (s, v) = f.approve_for(bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    assert!(!f.publishes().await);
+    let (s, v) = f.approve_for(json!(max)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+/// A suspension withholds an approval with a term like any other.
+#[tokio::test]
+async fn a_suspension_wins_over_an_approval_with_a_term() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(f.publishes().await);
+    f.suspend().await;
+    assert!(!f.publishes().await);
+    let v = f.view().await;
+    assert_eq!(v["sources"]["approval"], true);
+    assert_eq!(v["publishing"], false);
+    f.store
+        .lift_publishing_suspension(&f.user_id)
+        .await
+        .unwrap();
+    assert!(f.publishes().await);
+}
+
+#[test]
+fn a_term_is_whole_days_within_the_bound() {
+    use super::term_days;
+    assert_eq!(term_days(None).unwrap(), None);
+    assert!(term_days(Some(&Value::Null)).is_err(), "null is no term");
+    assert_eq!(term_days(Some(&json!(90))).unwrap(), Some(90));
+    assert_eq!(term_days(Some(&json!(1))).unwrap(), Some(1));
+    let max = crate::constants::APPROVAL_MAX_DAYS;
+    assert_eq!(term_days(Some(&json!(max))).unwrap(), Some(max));
+    for bad in [json!(0), json!(max + 1), json!(-5), json!("1"), json!(2.5)] {
+        assert!(term_days(Some(&bad)).is_err(), "{bad}");
+    }
+}
+
+/// A field the route does not know is refused, so a misspelt term never
+/// stores an approval without an end; so is a `null` term, and only an
+/// absent `days` means no end.
+#[tokio::test]
+async fn an_unknown_field_or_a_null_term_is_refused() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    for extra in [
+        json!({"day": 90}),
+        json!({"Days": 90}),
+        json!({"expires_at": 1}),
+        json!({"days": 90, "note": "x"}),
+    ] {
+        let (s, v) = f.approve_with(extra.clone()).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{extra}: {v}");
+    }
+    for extra in [json!({"days": null}), json!({"no_end": null})] {
+        let (s, v) = f.approve_with(extra.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{extra}: {v}");
+    }
+    assert!(f.view().await.get("record").is_none());
+    assert!(!f.publishes().await);
+
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-2", "days": 1})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+/// Over an approval in force that has an end, an approval without one is
+/// refused unless it says `no_end: true`: a caller repeating a request that
+/// names no term cannot make a dated approval endless.
+#[tokio::test]
+async fn removing_an_end_must_be_asked_for() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, dated) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{dated}");
+    let (s, v) = f.put(f.approve_body()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "end_in_force", "{v}");
+    assert_eq!(f.view().await["record"], dated["record"], "nothing written");
+
+    for bad in [
+        json!({"no_end": false}),
+        json!({"no_end": "true"}),
+        json!({"no_end": true, "days": 30}),
+    ] {
+        let (s, v) = f.approve_with(bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+
+    let (s, v) = f.approve_with(json!({"no_end": true})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(v["record"].get("expires_at").is_none(), "{v}");
+    assert_eq!(v["history"][0], dated["record"]);
+    // With no end in force, `no_end` and the plain request are the same.
+    let (s, again) = f.approve_with(json!({"no_end": true})).await;
+    assert_eq!(s, StatusCode::OK, "{again}");
+    assert_eq!(again["record"], v["record"]);
+
+    // A lapsed approval is not in force: no flag is needed after it.
+    f.lapse().await;
+    let (s, v) = f.put(f.approve_body()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+/// A record whose end cannot be read: the view says so and grants nothing,
+/// and a revocation clears it, so it is repaired through the routes.
+#[tokio::test]
+async fn an_unreadable_end_is_shown_and_cleared_by_a_revocation() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(90)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    f.store.damage_publishing_approval_end(&f.user_id).await;
+    let v = f.view().await;
+    assert_eq!(v["record_unreadable"], true, "{v}");
+    assert_eq!(v["approved"], false);
+    assert!(!f.publishes().await);
+    // It may have had an end: an approval over it must say whether it has.
+    let (s, v) = f.put(f.approve_body()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "record_unreadable", "{v}");
+
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-3"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.get("record_unreadable").is_none(), "{v}");
+    assert_eq!(v["history_unreadable"], 1, "{v}");
+    let (s, v) = f.approve_for(json!(30)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert!(f.publishes().await);
+}
+
+/// The caller is checked before the body: a request without a valid token
+/// gets 401 whatever its body, never a 422 naming the fields.
+#[tokio::test]
+async fn the_caller_is_checked_before_the_body() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    for method in ["PUT", "DELETE"] {
+        let (s, v) = send(
+            &f.router(),
+            req(method, f.uri(), None, Some(json!({"day": 90, "handle": 1}))),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method}: {v}");
+        let text = v.to_string();
+        assert!(!text.contains("day") && !text.contains("handle"), "{text}");
+    }
+}
+
+/// A lapsed approval is revoked through the route like one in force, and
+/// the record says who closed it.
+#[tokio::test]
+async fn a_lapsed_approval_is_revoked_through_the_route() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(30)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    f.lapse().await;
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-4"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["record"]["removal_reason"], "SUP-4", "{v}");
+    assert!(v["record"]["expires_at"].is_i64(), "{v}");
+}
+
+/// Approvals per account are bounded per hour, so a caller cannot push the
+/// history's records past its bound quickly; a revocation is never limited.
+#[tokio::test]
+async fn approvals_per_account_are_limited_and_revocations_are_not() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let max = crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR;
+    for k in 0..max {
+        let (s, v) = f.approve_for(json!(30 + k)).await;
+        assert_eq!(s, StatusCode::CREATED, "{k}: {v}");
+    }
+    let resp = f
+        .router()
+        .oneshot(req(
+            "PUT",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(
+                json!({"handle": f.handle, "reason": "SUP-1", "adult_confirmed": true, "days": 5}),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=3600).contains(&retry), "{retry}");
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-2"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["approved"], false);
+}
+
+/// Each 409 names its case in a machine-readable code.
+#[tokio::test]
+async fn each_conflict_carries_its_code() {
+    use super::ApprovalError;
+    for (e, code) in [
+        (ApprovalError::Conflict, "changed_concurrently"),
+        (ApprovalError::WouldRemoveEnd, "end_in_force"),
+        (ApprovalError::RecordUnreadable, "record_unreadable"),
+    ] {
+        let resp = axum::response::IntoResponse::into_response(e);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"], code);
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+}

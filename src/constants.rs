@@ -735,6 +735,20 @@ pub const MODERATOR_REASON_MAX_LEN: usize = 1024;
 /// The longest `reason` of a publishing approval or its revocation: a
 /// ticket reference, never free text (`publishing_approval::ticket_reference`).
 pub const APPROVAL_REASON_MAX_LEN: usize = 64;
+/// The longest term a publishing approval may be given, in days (0.70.0). An
+/// approval given no term holds until revoked.
+pub const APPROVAL_MAX_DAYS: i64 = 366;
+/// The most records a publishing approval's history holds (0.70.0). A
+/// change that would add one past it drops the oldest in the same write, so
+/// no caller can grow the account row until its writes fail, and no
+/// approval or revocation is refused for it.
+pub const APPROVAL_HISTORY_MAX: usize = 100;
+/// Approvals (`PUT /admin/users/:id/publishing-approval` requests that
+/// reach the store) per account per hour, in process (0.70.0). Each can add
+/// a history record, so this bounds how fast a caller can push records past
+/// [`APPROVAL_HISTORY_MAX`]: a full turnover takes at least ten hours.
+/// Revocations are never limited.
+pub const APPROVALS_PER_ACCOUNT_PER_HOUR: u32 = 10;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

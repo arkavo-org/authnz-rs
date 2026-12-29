@@ -41,6 +41,8 @@ jobs:
           cargo test --features webvh --bin authnz-rs webvh::
           # Production builds with http3; this is its listener's test.
           cargo test --features http3 --bin authnz-rs http3_
+      - name: Test the publishing approval tool
+        run: python3 -I scripts/test_publishing_approval.py
   # RustSec advisories and crate sources (deny.toml). Every advisory fails
   # the build unless deny.toml ignores it with a reason. cargo-deny is the
   # release binary, pinned by SHA-256: the cargo-deny action's image ships a

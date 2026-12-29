@@ -4023,6 +4023,9 @@ pub(crate) mod tests {
             refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
                 crate::constants::REFRESH_SESSIONS_PER_HOUR,
             )),
+            approval_grants: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR,
+            )),
             owner_kas_relay_client_ids: Arc::new(vec![]),
             activity_owner_client_ids: Arc::new(vec![]),
             device_key_client_ids: Arc::new(vec![]),
@@ -4613,6 +4616,9 @@ pub(crate) mod tests {
             patreon_links: Arc::new(crate::edge::AccountLimiter::new(5)),
             refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
                 crate::constants::REFRESH_SESSIONS_PER_HOUR,
+            )),
+            approval_grants: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR,
             )),
             owner_kas_relay_client_ids: Arc::new(vec![]),
             activity_owner_client_ids: Arc::new(vec![]),

@@ -310,6 +310,18 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - **Precedence.** A publishing suspension withholds it, as it does every
   source. An approval and a membership are independent: revoking one leaves
   the other granting, and the token carries the FQN once.
+- **A term (0.70.0).** An approval may be given for a number of days
+  (`days`, 1 to 366), counted from the moment it is granted. Each mint
+  compares the end with its own time, so the approval stops granting by
+  itself at its end, with nothing to run: a lapsed approval grants nothing,
+  like a revoked one, and is kept as it was. An approval given no term holds
+  until it is revoked, as before 0.70.0. Approving again before the end
+  replaces the term with a new one starting then; approving after it
+  approves afresh. Either way the earlier record moves to `history`.
+  Removing the end of an approval in force must be asked for
+  (`"no_end": true`): a request that names neither is refused, so a caller
+  that does not know about terms cannot make a dated approval endless by
+  repeating its usual request.
 - **Timing.** A mint reads the approval with the rest of the publishing
   state, with a strongly consistent read, so the next token minted after an
   approval carries the FQN, and the next one minted after a revocation does
@@ -323,7 +335,7 @@ command-line tool is `scripts/publishing-approval.py` (below).
 | Request | Body | Answers |
 |---|---|---|
 | `GET /admin/handles/:handle` | none | `200 {handle, user_id}`; `404` for a handle nobody holds, a retired one or one without an owner; `400` for a value that is not a handle |
-| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true}` | `201` approved; `200` already approved (the first record is kept and returned) |
+| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true, "days": 90}`; `days` optional, or `"no_end": true` in its place | `201` approved, also when it replaces an approval still in force (an extension, or a change to or from no end); `200` already approved with no end and no `days` given (the first record is kept and returned); `409` with a code, below (nothing is written) |
 | `DELETE /admin/users/:id/publishing-approval` | `{"reason": "…"}` | `200`, whether or not the account was approved |
 | `GET /admin/users/:id/publishing-approval` | none | `200` |
 
@@ -341,8 +353,43 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - `adult_confirmed` must be `true`, otherwise `400`: the approver confirms
   the person is 18 or older, and the confirmation is stored with the
   approval.
-- An account that doesn't exist or was deleted is `404`. A concurrent change
-  is `409`; retry.
+- `days`, when given, is a whole number from 1 to 366, otherwise `400`
+  (`null` included). The record then carries `expires_at`, the Unix time
+  `days` × 86,400 seconds after `granted_at`; it holds while now is before
+  it. Absent: no end.
+- `no_end`, when given, must be `true` and comes without `days`, otherwise
+  `400`. It says that no end is meant; it is needed only over an approval in
+  force that has one.
+- Any other field, in the `PUT` or the `DELETE`, is refused with `422`: a
+  misspelt `days` never stores an approval without an end. The caller is
+  checked first: without a valid token the answer is `401`, whatever the
+  body.
+- An account that doesn't exist or was deleted is `404`.
+- Each `409` writes nothing and says why in
+  `{"error": "<code>", "message": "…"}`:
+
+  | `error` | When | What to do |
+  |---|---|---|
+  | `end_in_force` | `PUT` with neither `days` nor `no_end` over an approval in force that has an end | send `days` for a new end, or `no_end: true` to remove it |
+  | `record_unreadable` | `PUT` with neither `days` nor `no_end` over a stored record that cannot be read (it may have had an end) | the same |
+  | `changed_concurrently` | the record changed while the request was being written | read the account again, then retry |
+
+- The history keeps the newest 100 records. A change that would add one
+  past that drops the oldest in the same write, so no approval or
+  revocation is ever refused for it. **A dropped record is then only in
+  the log**: one line per record at error level, which is written unless
+  `RUST_LOG` hides errors:
+
+  ```
+  audit publishing_approval_history outcome=dropped user_id=<uuid> granted_by=client:<id> granted_at=<unix> expires_at=<unix or -> ticket=<ticket> removed_by=<… or -> removed_at=<unix or -> removal_ticket=<ticket or ->
+  ```
+
+  An entry that cannot be read is logged as `outcome=dropped_unreadable`
+  with its stored value, escaped and cut.
+- At most 10 approvals (`PUT`s that reach the store) per account per hour:
+  past that `429 {"error": "rate_limited"}` with `Retry-After`, so a
+  caller cannot push the history's records out quickly (a full turnover
+  takes at least ten hours). Revocations are never limited.
 
 Each answer of the three account routes is the account's state, every
 source beside the approval:
@@ -357,7 +404,8 @@ source beside the approval:
     "reason": "SUP-1234",
     "adult_confirmed": true,
     "granted_by": "client:<id>",
-    "granted_at": 1796000000
+    "granted_at": 1796000000,
+    "expires_at": 1803776000
   },
   "history": [],
   "sources": {"approval": true, "patreon": false, "app_store": false, "market": false},
@@ -366,10 +414,26 @@ source beside the approval:
 }
 ```
 
+- `expires_at` is present only on an approval with a term (here 90 days).
 - A revocation adds `removed_by`, `removed_at` and `removal_reason` to
-  `record` and sets `approved` to `false`. An approval after a revocation
-  moves that record to `history` (oldest first). Nothing is deleted except by
-  account deletion.
+  `record` and sets `approved` to `false`. A record past its `expires_at`
+  has `approved` `false` too, with no removal fields: it lapsed. A
+  `DELETE` revokes a lapsed record like one in force, so it shows who
+  closed it. A revocation is one write that a concurrent approval cannot
+  make fail: it revokes whichever record is current.
+- An approval after a revocation or a lapse, or one that replaces a record
+  still in force, moves that record to `history` (oldest first). Nothing is
+  deleted except by account deletion and the 100-record bound.
+- A stored record that cannot be read (a damaged row, or a stored value
+  that is not a map) grants nothing. The answer then has no `record` and
+  says `"record_unreadable": true`. A `DELETE` moves it to the history as
+  stored, with the revocation's who, when and why added (a value that is
+  not a map is kept under `stored`; an earlier revocation that cannot be
+  read is kept under `prior_removed_by`, `prior_removed_at` and
+  `prior_removal_reason`), and so does a new approval (which must send
+  `days` or `no_end`). History entries that cannot be read, or a history that is
+  not a list, are left out of `history` and counted in
+  `history_unreadable`; they are kept. Both fields appear only when set.
 - `sources`: whether each source grants now. `patreon` and `market` are
   `null` when Patreon or the market could not be asked. `publishing` is what
   a token minted now carries: `false` while suspended, `null` when no source
@@ -393,7 +457,7 @@ file is readable:
 
 ```bash
 python3 scripts/publishing-approval.py show    <handle>
-python3 scripts/publishing-approval.py approve <handle> --ticket <ticket>
+python3 scripts/publishing-approval.py approve <handle> --ticket <ticket> [--days 90]
 python3 scripts/publishing-approval.py revoke  <handle> --ticket <ticket>
 ```
 
@@ -402,7 +466,24 @@ It signs in as the first client on `PUBLISHING_APPROVAL_CLIENT_IDS` (or
 every source, the suspension and what a token minted now carries. `approve`
 and `revoke` then ask, in the terminal, for the handle to be typed again, and
 `approve` for the approver's confirmation that the person is 18 or older,
-before they change anything. It never prints the client secret or the token.
+before they change anything. `--days` gives the approval its term; `show`
+prints the end and about how many days are left, or that it has none.
+After an approval the tool checks the answer: with `--days` it must be
+`201` with `expires_at` exactly `days` × 86,400 seconds after `granted_at`.
+Otherwise (a server from before 0.70.0 ignores `days` and stores an
+approval with no end) it prints an error naming the `revoke` to run and
+exits with status 3. The command it prints is the full one, with
+`--client`, `--env-file` and `--base-url`, quoted for the shell. When the
+answer is a server error, never comes or is not a view, the tool reads
+the account again and looks for its own record: one that was not there
+before the request, written by its client with its ticket, wherever it is
+now (it never compares clocks). When it finds it, it checks the end as
+above. When it does not, or cannot read the account, it never says that
+nothing changed: the request may still be applied, so it says to run
+`show` and exits with status 4. A revocation is checked the same way. Approving without `--days` over an approval in force
+that has an end, or over an unreadable record, says so, then sends
+`no_end`. `revoke` revokes any record not yet revoked: in force, lapsed or
+unreadable. It never prints the client secret or the token.
 
 ### Lapse timing
 
@@ -415,6 +496,10 @@ expire, which is at most 1 hour.
 - A suspension takes effect at the very next mint, because the suspension is
   read with a strongly consistent read. Already-issued tokens still keep the
   entitlement until they expire, up to 1 hour.
+- An approval with a term stops granting at the first mint at or after its
+  end, with no cache in between: the end is on the account row, read with a
+  strongly consistent read. Already-issued tokens keep the entitlement until
+  they expire, up to 1 hour.
 - Content that is already published stays up until a moderator takes it down
   (tdf-iroh-s3#17).
 
@@ -634,3 +719,22 @@ of the first three `APP_STORE_*` variables (App Store), `MARKET_ISSUER`
 the entitlement from that source. Stored suspensions, links and approvals
 are harmless and can stay. A binary from before the approval ignores the
 approval attributes.
+
+**Rolling back past 0.70.0 removes every term.** A binary from before 0.70.0
+does not read `expires_at`: every approval with a term holds until revoked
+again, and one that lapsed grants again. Before such a rollback, revoke
+every unrevoked approval with a term, lapsed ones included, or fix forward
+instead. No route lists them (`show` takes one handle). Stop approving
+first (no approval with `days` between the scan and the rollback), then
+find them in the `credentials` table, read-only:
+
+```bash
+aws dynamodb scan --table-name <credentials table> --consistent-read \
+  --filter-expression 'attribute_exists(#a.#e) AND attribute_not_exists(#a.#r)' \
+  --projection-expression 'user_id, #a.#h' \
+  --expression-attribute-names '{"#a":"publishing_approval","#e":"expires_at","#r":"removed_at","#h":"handle"}'
+```
+
+then run `revoke` for each handle it prints (a record without a handle is
+named by its `user_id`). After the rollback, an approval
+given with `--days` gets no end: the tool says so and exits with status 3.

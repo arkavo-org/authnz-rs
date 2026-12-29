@@ -210,9 +210,12 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
 "Publishing approval"; the command-line tool is `scripts/publishing-approval.py`.
 
 - A fourth publishing source, the same FQN, never the source or reason in
-  the token. Read as `PublishingState::approved` in the one
+  the token. Read as `PublishingState::approval` in the one
   `get_publishing_state` read (fail closed: absent, malformed, revoked or
-  without `adult_confirmed: true` is not held). Counts only while
+  without `adult_confirmed: true` is not held), and asked only through
+  `PublishingState::approved_at(now)`, which also applies the term: an
+  approval with `expires_at` holds strictly before it (0.70.0). Never read
+  the field without a time. Counts only while
   `PUBLISHING_APPROVAL_CLIENT_IDS` is non-empty (`publishing::approvals_on`),
   like a membership whose source is unconfigured; that also keeps a
   Patreon-only deployment's no-read path. A suspension withholds it.
@@ -230,14 +233,66 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   names nobody. `reason` is a ticket reference (`ticket_reference`: 1 to
   `APPROVAL_REASON_MAX_LEN` (64) of `[A-Za-z0-9._:#/-]`), so no email or
   free text lands on the row. `adult_confirmed` must be `true` and is stored.
+  `days` (`term_days`: 1 to `APPROVAL_MAX_DAYS`, 366) sets `expires_at` =
+  `granted_at` + days × 86,400; absent is no end, as before 0.70.0, so an
+  approval made without it never lapses. The body is `deny_unknown_fields`
+  (422) and `days: null` is 400 (`present`), so only an absent `days` means
+  no end. Over an approval in force that has an end, no `days` is 409
+  `end_in_force` unless the body says `"no_end": true`
+  (`ApprovalGrant::WouldRemoveEnd`): a caller unaware of terms never makes
+  one endless by repeating itself; over an unreadable record likewise, 409
+  `record_unreadable`. Every 409 is `{error, message}` (`changed_concurrently`
+  for a race); the moderation caller in arkavo-rs treats any 409 as "look
+  it up again". The PUT and DELETE take the body as
+  `Result<Json<_>, JsonRejection>` and check the caller first, so a
+  request without a token is 401, never a 422 naming fields.
 - Storage follows the moderator role's (`db/publishing_approval.rs`): the
   current record, a revocation recorded on it, a re-approval moving the
-  revoked record to the history in the same conditional write. **The row is
+  revoked, lapsed or replaced record to the history in the same conditional
+  write (`archive_current`), conditional on the **whole stored map** and
+  the **whole history** as read (`#a = :cur`, `#h = :oh` or absent): keyed
+  on fields, approvals in one second with one term archived one record
+  twice and lost another. The history is written whole: at
+  `APPROVAL_HISTORY_MAX` (100) the oldest entries are dropped in the same
+  write, never refused, each logged at **error** level as one
+  `audit publishing_approval_history outcome=dropped` line with who, when,
+  ticket and term (`dropped_line`, its only record from then on); a
+  history that is not a list becomes its first entry. Approvals are
+  limited per account (`APPROVALS_PER_ACCOUNT_PER_HOUR`, 10, `approval_grants`
+  in `AppState`, 429 `rate_limited`), so a full turnover takes ten hours;
+  revocations never are. **A revocation is one write no approval can block**
+  (`attribute_type(#a, M) AND attribute_not_exists(#a.#ra)`, `ALL_NEW`; a
+  stored value that is not a map fails it and is cleared, never a 500): it
+  revokes whichever record is current, lapsed ones too; refused means none
+  unrevoked was there at that moment, so `NotApproved`. A record that
+  cannot be read never fails the read: the view says `record_unreadable`
+  (`history_unreadable` counts the history's), it grants nothing, and a
+  revocation (`UnreadableCleared`, the only path that retries,
+  `REVOKE_ATTEMPTS`) or an approval moves it to the history as stored, the
+  revocation's fields added (`with_revocation`; an earlier unreadable
+  revocation kept under `prior_*`). Stress tests race each path, and
+  `hooks::set_before_clear` (test only) makes the clearing lose its race
+  on demand (`db/publishing_approval.rs`).
+  A repeat with no end over a holding record with no end keeps it
+  (`AlreadyApproved`, 200); any other approval over a holding record
+  replaces it (`Replaced`, 201). **The row is
   the audit record**; the `audit publishing_approval` line (info, no ticket)
   appears only where info logging is on. The tombstone drops both.
 - The view (`GET`, and the answer of `PUT` and `DELETE`) shows every
   source's state beside the approval (`patreon`/`market` `null` when they
   could not be asked), the suspension and what a mint now carries.
+- `scripts/publishing-approval.py` checks the `PUT`'s answer: with `--days`
+  it must be 201 with `expires_at` = `granted_at` + days × 86,400, else an
+  error with the full quoted `revoke` command and exit 3 (an older server
+  ignores `days`). A 5xx, no answer or a body that is not a view re-reads
+  the account and finds its own record by comparing with the view read
+  before the request (`new_ours`, never a clock); not found or not
+  readable is exit 4, never "nothing changed". `revoke` acts on any unrevoked record, lapsed and
+  unreadable included. Tested against a stub server by
+  `scripts/test_publishing_approval.py` (CI). **A rollback past 0.70.0
+  makes every dated approval endless and lapsed ones grant again**: revoke
+  them first (the contract's Rollback paragraph has the read-only scan
+  that finds them), or fix forward.
 
 ## moderator.rs: The moderator role (#182)
 
