@@ -605,6 +605,56 @@ async fn an_account_that_may_publish_gets_the_pass_and_no_other_entitlement() {
     assert!(f.decode(&body, AUDIENCE).online_play);
 }
 
+/// With an App Store pass a game token needs nothing from the market: it
+/// carries no publishing, so the lookup is not made for it.
+#[tokio::test]
+async fn a_pass_holders_game_token_asks_the_market_nothing() {
+    use crate::app_store::{AppStoreApp, AppStoreConfig, Environment, Grant};
+    use crate::db::{AppStoreRecord, GraceUpdate};
+    const PASS: &str = "com.example.game.pass.monthly";
+
+    let Some(mut f) = Fixture::fresh().await else {
+        return;
+    };
+    let market = crate::market::subscription::tests::Harness::new().await;
+    f.state.market = Arc::new(Some(market.source_for_state()));
+    market.hold_lifetime(&f.user);
+    let mut cfg = AppStoreConfig::for_tests(Vec::new());
+    cfg.apps.push(AppStoreApp {
+        bundle_id: "com.example.game".into(),
+        app_apple_id: 4_242,
+        products: HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
+        environments: [Environment::Production].into(),
+    });
+    f.state.app_store = Arc::new(Some(cfg));
+    let now = Utc::now().timestamp();
+    let otid = Uuid::new_v4().as_u128().to_string();
+    f.store
+        .put_app_store_state(
+            &f.user,
+            &AppStoreRecord {
+                original_transaction_id: otid.clone(),
+                transaction_id: Some(otid),
+                product_id: PASS.into(),
+                environment: Environment::Production,
+                purchase_at: None,
+                expires_at: now + 3600,
+                grace_expires_at: None,
+                revoked_at: None,
+                last_signed_at: now,
+                will_renew: None,
+            },
+            GraceUpdate::Keep,
+        )
+        .await
+        .unwrap();
+    let (st, _, body) = f.mint(AUDIENCE).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["onlinePlay"], true);
+    assert_eq!(market.hits(), 0, "no lookup for a game token");
+}
+
 // --------- Game sessions ---------
 
 async fn post_to(

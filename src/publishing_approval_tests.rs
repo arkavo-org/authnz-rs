@@ -1369,3 +1369,82 @@ fn the_market_source_reads_both_market_answers() {
         );
     }
 }
+
+/// An App Store pass for `user` (online play), active for an hour.
+async fn with_pass(f: &mut Fixture) {
+    use crate::app_store::{AppStoreApp, Grant};
+    const PASS: &str = "com.example.game.pass.monthly";
+    let mut cfg = AppStoreConfig::for_tests(Vec::new());
+    cfg.apps.push(AppStoreApp {
+        bundle_id: "com.example.game".into(),
+        app_apple_id: 4_242,
+        products: std::collections::HashMap::from([(PASS.to_string(), Grant::OnlinePlay)]),
+        creator_access_prefix: None,
+        environments: [Environment::Production].into(),
+    });
+    f.state.app_store = Arc::new(Some(cfg));
+    let now = Utc::now().timestamp();
+    let otid = Uuid::new_v4().as_u128().to_string();
+    f.store
+        .put_app_store_state(
+            &f.user_id,
+            &AppStoreRecord {
+                original_transaction_id: otid.clone(),
+                transaction_id: Some(otid),
+                product_id: PASS.into(),
+                environment: Environment::Production,
+                purchase_at: None,
+                expires_at: now + 3600,
+                grace_expires_at: None,
+                revoked_at: None,
+                last_signed_at: now,
+                will_renew: None,
+            },
+            GraceUpdate::Keep,
+        )
+        .await
+        .unwrap();
+}
+
+/// A sign-in asks the market about publishing even when an App Store pass
+/// already grants online play: a lifetime answer is the account's only
+/// publishing source.
+#[tokio::test]
+async fn a_sign_in_publishes_from_a_lifetime_answer_beside_a_pass() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    let market = crate::market::subscription::tests::Harness::new().await;
+    f.state.market = Arc::new(Some(market.source_for_state()));
+    with_pass(&mut f).await;
+    market.hold_lifetime(&f.user_id);
+    assert!(f.publishes().await);
+    assert_eq!(market.hits(), 1);
+}
+
+/// The view's `market` source reads the lookup: a lifetime answer is shown
+/// as granting, and a lookup that fails as unknown, never "no".
+#[tokio::test]
+async fn the_view_shows_the_lookups_answer() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    let market = crate::market::subscription::tests::Harness::new().await;
+    f.state.market = Arc::new(Some(market.source_for_state()));
+    let view = |f: &Fixture| {
+        let (router, uri, token) = (f.router(), f.uri(), f.service_token(APPROVER));
+        async move { send(&router, req("GET", uri, Some(&token), None)).await }
+    };
+    market.hold_lifetime(&f.user_id);
+    let (s, v) = view(&f).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["sources"]["market"], true, "{v}");
+    assert_eq!(v["publishing"], true, "{v}");
+
+    let (other, _) = account(&f.store).await;
+    f.user_id = other;
+    market.answer_status(&other, 503);
+    let (s, v) = view(&f).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["sources"]["market"], Value::Null, "{v}");
+}

@@ -419,6 +419,20 @@ impl Harness {
             .with_lookup_token(LookupToken::parse(Some(&self.token)).unwrap().unwrap())
     }
 
+    /// From now on the market answers that it holds a lifetime membership
+    /// for `account`.
+    pub(crate) fn hold_lifetime(&self, account: &Uuid) {
+        self.answer(
+            account,
+            Answer::Active(self.claim(account, json!({ "tier": "lifetime" }))),
+        );
+    }
+
+    /// From now on the market answers `status` about `account`.
+    pub(crate) fn answer_status(&self, account: &Uuid, status: u16) {
+        self.answer(account, Answer::Status(status));
+    }
+
     /// From now on the market answers that `account` holds a paid term.
     pub(crate) fn subscribe(&self, account: &Uuid) {
         self.answer(account, Answer::Active(self.claim(account, json!({}))));
@@ -677,6 +691,151 @@ async fn a_lifetime_holder_is_unconfirmed_while_the_market_is_down() {
         h.source.subscription(&holder, false).await,
         Subscription::Unavailable
     );
+}
+
+/// A market on a bare socket that answers every request with `response`,
+/// then holds the connection open for `hold` before closing it.
+async fn raw_market(response: Vec<u8>, hold: Duration) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_raw(listener, response, hold)
+}
+
+/// Serve `response` on `listener` (see [`raw_market`]); its base URL.
+fn serve_raw(listener: tokio::net::TcpListener, response: Vec<u8>, hold: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                return;
+            };
+            let response = response.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = conn.write_all(&response).await;
+                tokio::time::sleep(hold).await;
+                let _ = conn.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+/// A source that asks the market at `base`, pinning `key`.
+fn source_at(base: &str, key: &SigningKey) -> MarketSource {
+    MarketSource::new(MarketConfig::for_tests(base, AUDIENCE, key))
+        .unwrap()
+        .with_lookup_token(LookupToken::parse(Some(&token_text())).unwrap().unwrap())
+}
+
+/// A `409` whose body never arrives is no answer: an outage, which stops
+/// the lookups, never one account's failure that every account then waits
+/// on. A readable `409` that is not `unconfirmed` keeps the breaker closed.
+#[tokio::test]
+async fn a_409_without_a_readable_body_is_an_outage() {
+    let key = key();
+    let stalled = b"HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{\"err"
+        .to_vec();
+    let base = raw_market(
+        stalled,
+        Duration::from_secs(MARKET_FETCH_DEADLINE_SECONDS + 5),
+    )
+    .await;
+    let source = source_at(&base, &key);
+    assert_eq!(
+        source.subscription(&Uuid::new_v4(), false).await,
+        Subscription::Unavailable
+    );
+    let breaker = source
+        .subscriptions
+        .as_ref()
+        .unwrap()
+        .breaker
+        .lock()
+        .unwrap()
+        .0;
+    assert!(breaker > Utc::now().timestamp(), "the breaker opened");
+
+    let h = Harness::new().await;
+    for answer in [
+        Answer::Json(409, json!({ "error": "term_unconfirmed" })),
+        Answer::Status(409),
+    ] {
+        h.close_breaker();
+        assert_eq!(
+            h.source.subscription(&h.with(answer), false).await,
+            Subscription::Unavailable
+        );
+        assert!(!h.breaker_open(), "one account's failure");
+    }
+}
+
+/// An answer larger than the cap is refused even when it carries no length.
+#[tokio::test]
+async fn an_answer_over_the_cap_without_a_length_is_refused() {
+    let key = key();
+    let account = Uuid::new_v4();
+    // The claim names the market's issuer, its address: bind first.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let cfg = MarketConfig::for_tests(&base, AUDIENCE, &key);
+    let claim = sign(&key, &payload(&cfg, &account, json!({})));
+    let body = json!({ "claim": claim, "pad": "x".repeat(MARKET_CLAIM_MAX_BYTES) }).to_string();
+    assert!(body.len() > MARKET_CLAIM_MAX_BYTES);
+    let mut response =
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+            .to_vec();
+    response.extend_from_slice(format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len()).as_bytes());
+    let served = serve_raw(listener, response, Duration::ZERO);
+    let source = source_at(&served, &key);
+    assert_eq!(
+        source.subscription(&account, false).await,
+        Subscription::Unavailable
+    );
+}
+
+/// A failure never replaces an answer still cached, an unconfirmed
+/// purchase included; only a stored answer changes whether the account's
+/// last answer was lifetime, and an older answer refused changes nothing.
+#[test]
+fn only_a_stored_answer_moves_the_last_lifetime() {
+    let lookup = SubscriptionLookup::new(LookupToken::parse(Some(&token_text())).unwrap().unwrap());
+    let last_lifetime = |a: &Uuid| {
+        lookup.unless_last_lifetime(a, Subscription::Unavailable) == Subscription::Unconfirmed
+    };
+    let t0 = 1_800_000_000;
+
+    let holder = Uuid::new_v4();
+    lookup.record(&holder, Subscription::Lifetime, t0, 1);
+    lookup.record(&holder, Subscription::Unconfirmed, t0, 2);
+    assert_eq!(lookup.cached(&holder, t0), Some(Subscription::Lifetime));
+    assert!(last_lifetime(&holder));
+
+    // A term's answer never enters the set, and clears it.
+    let term = Uuid::new_v4();
+    lookup.record(&term, Subscription::Active, t0, 3);
+    assert!(!last_lifetime(&term));
+    lookup.record(
+        &holder,
+        Subscription::Active,
+        t0 + MARKET_CACHE_TTL_SECONDS,
+        4,
+    );
+    assert!(!last_lifetime(&holder));
+
+    // An older answer, refused, changes nothing.
+    let later = Uuid::new_v4();
+    lookup.record(&later, Subscription::None, t0, 6);
+    lookup.record(&later, Subscription::Lifetime, t0, 5);
+    assert_eq!(lookup.cached(&later, t0), Some(Subscription::None));
+    assert!(!last_lifetime(&later));
 }
 
 #[tokio::test]

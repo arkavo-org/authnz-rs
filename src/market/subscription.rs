@@ -145,15 +145,16 @@ impl Subscription {
 enum Fetched {
     /// The market answered: a verified `200`, or `404`.
     Answer(Subscription),
-    /// A `200` whose claim does not verify, or a `409` that is not
-    /// `unconfirmed`. A failure for this account only: the market is up, so
-    /// the breaker stays closed.
+    /// A `200` whose claim does not verify, or a `409` whose readable body
+    /// is not `unconfirmed`. A failure for this account only: the market is
+    /// up, so the breaker stays closed.
     Unverified,
     /// `409` `{"error":"unconfirmed"}`: the market holds a purchase for this
     /// account it cannot confirm right now. This account's failure only.
     Unconfirmed,
-    /// No usable response: unreachable, timed out, any other status, or a
-    /// body that is not the answer. Opens the breaker for every account.
+    /// No usable response: unreachable, timed out, any other status, a body
+    /// that is not the answer, or a `409` whose body cannot be read. Opens
+    /// the breaker for every account.
     Outage,
 }
 
@@ -434,10 +435,13 @@ impl MarketSource {
                 struct Refusal {
                     error: String,
                 }
-                let unconfirmed = read_body(response, account)
-                    .await
-                    .and_then(|b| serde_json::from_slice::<Refusal>(&b).ok())
-                    .is_some_and(|r| r.error == "unconfirmed");
+                // A body that cannot be read is no answer at all: an outage,
+                // as for a 200, so the next accounts do not each wait for it.
+                let Some(body) = read_body(response, account).await else {
+                    return Fetched::Outage;
+                };
+                let unconfirmed = serde_json::from_slice::<Refusal>(&body)
+                    .is_ok_and(|r| r.error == "unconfirmed");
                 if unconfirmed {
                     warn!("market subscription lookup for {account}: purchase unconfirmed");
                     return Fetched::Unconfirmed;

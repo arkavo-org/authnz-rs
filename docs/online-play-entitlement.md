@@ -115,8 +115,8 @@ The account id is the bare lowercase UUID, never the `arkavo:` OIDC `sub`.
 | `200` with a claim that verifies, `tier` `online-play` | grants online play |
 | `200` with a claim that verifies, `tier` `lifetime` (0.71.0) | grants online play and publishing: a lifetime membership the market holds for the account |
 | `404` | grants nothing: no term covers now |
-| `409 {"error":"unconfirmed"}` (0.71.0) | this account's purchase cannot be confirmed right now: grants nothing, publishing is unknown for the account (`GET /entities` 503), and every other account is still asked |
-| `200` with a claim that does not verify, any other `409` | this account's failure: grants nothing, never "none", and every other account is still asked |
+| `409 {"error":"unconfirmed"}` (0.71.0) | this account's **lifetime** purchase cannot be confirmed right now: grants nothing, publishing is unknown for the account (`GET /entities` 503), and every other account is still asked |
+| `200` with a claim that does not verify, any other readable `409` (such as `{"error":"term_unconfirmed"}`) | this account's failure: grants nothing, never "none", and every other account is still asked |
 | `401`, `429`, `5xx`, a redirect, a timeout, a network error | an outage: grants nothing, never "none", and stops lookups for every account for 60 seconds |
 
 A claim verifies when it is signed by a pinned claim key (`alg` ES256, `typ`
@@ -138,9 +138,16 @@ How the lookup is kept from slowing sign-in or hiding a payment:
   but 200, 404 or 409, a body that is not the answer) no account is asked
   for 60 seconds, then one mint probes. A `200` whose claim does not verify,
   and any `409`, is that account's failure alone: it is cached for that
-  account and the breaker stays closed. **The market answers one account's
-  fault with `409 unconfirmed`, never with a 5xx**, which would withhold
-  every lifetime holder's publishing for a minute. Meanwhile the answer is unknown for accounts with
+  account and the breaker stays closed. A `409` whose body cannot be read
+  is an outage. **The market answers one account's passing fault with a
+  `409`, never with a 5xx**, which would withhold every lifetime holder's
+  publishing for a minute:
+  - `{"error":"unconfirmed"}` **only** for a lifetime purchase it cannot
+    confirm right now, since it makes publishing unknown for the account;
+  - another value (such as `term_unconfirmed`) for any other one-account
+    fault, for example a term's payment it cannot read;
+  - never once the answer is known: a refunded purchase is `404`, a term
+    in force is its `200` claim. Meanwhile the answer is unknown for accounts with
   nothing cached, and a cached "active" still grants. An outage costs one
   3-second deadline a minute, not one per sign-in.
 - **A renewal rechecks a cached "none".** `POST /session/refresh`, a passkey

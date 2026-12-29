@@ -217,6 +217,10 @@ market pushes nothing. Contract: arkavo-com/market
   - `iss` is `MARKET_ISSUER` and `aud` is this identity's `OIDC_ISSUER`;
   - `jti` is `market#<checkoutSessionId>`, the purchase the claim was fetched
     for;
+  - it has no `sub` member at all, not even `null` (0.71.0): a claim that
+    names an account is an account lookup's answer and never links. A
+    purchase made for an account by its handle is reported through the
+    account lookup, never through `/claim/<id>` with a `sub`;
   - `tier` is known. `lifetime` grants every paid entitlement, mapped at mint
     and never stored: today the publish FQN;
   - `livemode` is `true` (or `false` with `MARKET_ACCEPT_TEST_MODE=true`) and
@@ -292,7 +296,9 @@ after the cached answer expires (5 minutes). A lookup that fails grants
 nothing. It makes `GET /entities` answer 503 (unknown, as a linked purchase
 that could not be checked does) only for an account the market holds a
 purchase for: one it answers `409 {"error":"unconfirmed"}` about (that
-account's purchase cannot be confirmed right now), or one whose last answer
+account's lifetime purchase cannot be confirmed right now; the market uses
+that value for nothing else, and never once a refund is known: then it
+answers `404`), or one whose last answer
 in this identity process was `lifetime` (a restart forgets it). For every
 other account a failed lookup is no unknown: the lookup is asked for every
 account. The market answers one account's fault with that `409`, never a
@@ -326,8 +332,7 @@ Authorization: Bearer <MARKET_ACCOUNT_TOKEN>
 - **A handle is permanent** and never issued twice: deletion retires it,
   and no other account can take it. So a handle names one account or
   nobody, ever. The lookup is asked by account id; the market also keeps
-  the handle the buyer typed with the purchase (so does the payment
-  processor's record of it).
+  the handle the buyer typed, with the purchase, in its own records only.
 - **The account id is never shown** to the buyer or logged by identity: the
   answer is for the market alone. Identity logs neither the handle nor the
   id.
