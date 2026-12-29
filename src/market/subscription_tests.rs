@@ -110,7 +110,14 @@ fn an_answer_verifies_only_for_the_account_asked_about() {
     let account = Uuid::new_v4();
     let claim = |overrides: Value| sign(&key, &payload(&cfg, &account, overrides));
 
-    assert_eq!(verify_answer(&cfg, &claim(json!({})), &account), Ok(()));
+    assert_eq!(
+        verify_answer(&cfg, &claim(json!({})), &account),
+        Ok(Subscription::Active)
+    );
+    assert_eq!(
+        verify_answer(&cfg, &claim(json!({ "tier": "lifetime" })), &account),
+        Ok(Subscription::Lifetime)
+    );
 
     let other = Uuid::new_v4();
     let cases = [
@@ -128,7 +135,11 @@ fn an_answer_verifies_only_for_the_account_asked_about() {
             ClaimError::WrongAccount,
         ),
         (json!({ "sub": null }), ClaimError::WrongAccount),
-        (json!({ "tier": "lifetime" }), ClaimError::UnknownTier),
+        (
+            json!({ "sub": null, "tier": "lifetime" }),
+            ClaimError::WrongAccount,
+        ),
+        (json!({ "tier": "Lifetime" }), ClaimError::UnknownTier),
         (
             json!({ "tier": "online-play-plus" }),
             ClaimError::UnknownTier,
@@ -185,12 +196,16 @@ fn a_test_mode_answer_verifies_only_while_test_mode_is_on() {
         Err(ClaimError::TestMode)
     );
     cfg.accept_test_mode = true;
-    assert_eq!(verify_answer(&cfg, &claim, &account), Ok(()));
+    assert_eq!(
+        verify_answer(&cfg, &claim, &account),
+        Ok(Subscription::Active)
+    );
 }
 
-/// The two claims share keys, issuer and audience. Neither may pass for the
-/// other: a membership never answers a lookup, and a lookup answer never
-/// links as a purchase.
+/// The two claims share keys, issuer and audience. A membership claim never
+/// answers a lookup: it names no account. A term's answer never links as a
+/// purchase. A lifetime answer names the account and is good only as the
+/// lookup's answer about it.
 #[test]
 fn membership_claims_and_lookup_answers_are_not_interchangeable() {
     let key = key();
@@ -214,22 +229,29 @@ fn membership_claims_and_lookup_answers_are_not_interchangeable() {
         verify_answer(&cfg, &membership, &account),
         Err(ClaimError::WrongAccount)
     );
-    // Even one that names the account is the wrong tier.
+    // A lifetime answer names the account, and only that account.
     let named = sign(
         &key,
-        &payload(
-            &cfg,
-            &account,
-            json!({ "tier": "lifetime", "jti": format!("market#{}", id.as_str()) }),
-        ),
+        &payload(&cfg, &account, json!({ "tier": "lifetime" })),
     );
     assert_eq!(
         verify_answer(&cfg, &named, &account),
-        Err(ClaimError::UnknownTier)
+        Ok(Subscription::Lifetime)
+    );
+    assert_eq!(
+        verify_answer(&cfg, &named, &Uuid::new_v4()),
+        Err(ClaimError::WrongAccount)
+    );
+    assert_eq!(
+        verify_claim(&cfg, &named, &id),
+        Err(ClaimError::WrongPurchase)
     );
 
     let answer = sign(&key, &payload(&cfg, &account, json!({})));
-    assert_eq!(verify_answer(&cfg, &answer, &account), Ok(()));
+    assert_eq!(
+        verify_answer(&cfg, &answer, &account),
+        Ok(Subscription::Active)
+    );
     assert_eq!(
         verify_claim(&cfg, &answer, &id),
         Err(ClaimError::WrongPurchase)
@@ -403,6 +425,11 @@ impl Harness {
         account
     }
 
+    /// End `account`'s cached answer, as if its lifetime had passed.
+    fn expire(&self, account: &Uuid) {
+        self.lookup().cache.lock().unwrap().remove(account);
+    }
+
     /// Close the breaker, as if its window had passed and a probe succeeded.
     fn close_breaker(&self) {
         self.lookup().breaker.lock().unwrap().0 = 0;
@@ -426,8 +453,14 @@ async fn market_answers_map_to_subscriptions() {
             &payload(&h.source.config, &unpinned, json!({})),
         )),
     );
+    let lifetime = Uuid::new_v4();
+    h.answer(
+        &lifetime,
+        Answer::Active(h.claim(&lifetime, json!({ "tier": "lifetime" }))),
+    );
     let cases = [
         (h.subscriber(), Subscription::Active),
+        (lifetime, Subscription::Lifetime),
         (Uuid::new_v4(), Subscription::None),
         (h.with(Answer::Status(401)), Subscription::Unavailable),
         (h.with(Answer::Status(429)), Subscription::Unavailable),
@@ -473,6 +506,33 @@ async fn market_answers_map_to_subscriptions() {
     assert_eq!(
         h.source.subscription(&account, false).await,
         Subscription::Unavailable
+    );
+}
+
+/// A lifetime answer is cached like a term: a refund (the market answering
+/// 404) is seen once the answer's cache ends, never sooner.
+#[tokio::test]
+async fn a_lifetime_answer_is_cached_and_a_refund_ends_it() {
+    let h = Harness::new().await;
+    let account = Uuid::new_v4();
+    h.answer(
+        &account,
+        Answer::Active(h.claim(&account, json!({ "tier": "lifetime" }))),
+    );
+    assert_eq!(
+        h.source.subscription(&account, false).await,
+        Subscription::Lifetime
+    );
+    h.answer(&account, Answer::Status(404));
+    assert_eq!(
+        h.source.subscription(&account, false).await,
+        Subscription::Lifetime,
+        "cached"
+    );
+    h.expire(&account);
+    assert_eq!(
+        h.source.subscription(&account, false).await,
+        Subscription::None
     );
 }
 
@@ -684,7 +744,7 @@ async fn one_accounts_bad_claim_does_not_stop_other_lookups() {
     let wrong_tier = Uuid::new_v4();
     h.answer(
         &wrong_tier,
-        Answer::Active(h.claim(&wrong_tier, json!({ "tier": "lifetime" }))),
+        Answer::Active(h.claim(&wrong_tier, json!({ "tier": "online-play-plus" }))),
     );
     let bad = [
         test_mode,
@@ -1039,8 +1099,11 @@ async fn a_renewal_sees_a_term_paid_since_the_last_mint() {
     );
 }
 
+/// With an App Store pass the lookup is asked only while it can still
+/// decide publishing (a lifetime answer would, 0.71.0), and online play is
+/// granted once.
 #[tokio::test]
-async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
+async fn an_app_store_pass_is_asked_about_only_for_publishing_and_grants_once() {
     use crate::app_store::{AppStoreApp, AppStoreConfig, Environment, Grant};
     use crate::db::{AppStoreRecord, GraceUpdate};
     const PASS: &str = "com.example.game.pass.monthly";
@@ -1057,32 +1120,61 @@ async fn an_app_store_pass_is_not_asked_about_and_grants_once() {
         environments: [Environment::Production].into(),
     });
     f.state.app_store = Arc::new(Some(cfg));
+    let now = Utc::now().timestamp();
+    let with_pass = |account: Uuid| {
+        let store = f.store.clone();
+        async move {
+            let otid = Uuid::new_v4().as_u128().to_string();
+            store
+                .put_app_store_state(
+                    &account,
+                    &AppStoreRecord {
+                        original_transaction_id: otid.clone(),
+                        transaction_id: Some(otid),
+                        product_id: PASS.into(),
+                        environment: Environment::Production,
+                        purchase_at: None,
+                        expires_at: now + 3600,
+                        grace_expires_at: None,
+                        revoked_at: None,
+                        last_signed_at: now,
+                        will_renew: None,
+                    },
+                    GraceUpdate::Keep,
+                )
+                .await
+                .unwrap();
+        }
+    };
     let account = f.user().await;
     f.subscribe(&account);
-    let otid = Uuid::new_v4().as_u128().to_string();
-    let now = Utc::now().timestamp();
-    f.store
-        .put_app_store_state(
-            &account,
-            &AppStoreRecord {
-                original_transaction_id: otid.clone(),
-                transaction_id: Some(otid),
-                product_id: PASS.into(),
-                environment: Environment::Production,
-                purchase_at: None,
-                expires_at: now + 3600,
-                grace_expires_at: None,
-                revoked_at: None,
-                last_signed_at: now,
-                will_renew: None,
-            },
-            GraceUpdate::Keep,
-        )
-        .await
-        .unwrap();
+    with_pass(account).await;
     assert_eq!(
         f.derived(account).await,
         vec![ENTITLEMENT_ONLINE_PLAY.to_string()]
     );
-    assert_eq!(f.h.hits(), 0, "the App Store already grants: no lookup");
+    assert_eq!(f.h.hits(), 1, "publishing is open: asked once");
+
+    // Suspended, publishing is decided and the pass grants online play: the
+    // lookup can change nothing, so it is not made.
+    let suspended = f.user().await;
+    f.subscribe(&suspended);
+    with_pass(suspended).await;
+    f.store
+        .set_publishing_suspension(
+            &suspended,
+            &crate::db::PublishingSuspension {
+                reason: "report upheld".into(),
+                report_id: None,
+                suspended_by: "client:moderation".into(),
+                suspended_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.derived(suspended).await,
+        vec![ENTITLEMENT_ONLINE_PLAY.to_string()]
+    );
+    assert_eq!(f.h.hits(), 1, "nothing left to decide: no lookup");
 }

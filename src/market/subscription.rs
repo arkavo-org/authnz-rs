@@ -1,5 +1,7 @@
 //! The market's account lookup (#151): whether an account holds a prepaid
-//! term of the online-play subscription (the Game Pass).
+//! term of the online-play subscription (the Game Pass) or, since 0.71.0, a
+//! lifetime membership the market recorded for the account at purchase
+//! (the buyer named the account by its handle, `market/account.rs`).
 //!
 //! `GET <issuer>/subscriptions/<account uuid>` with a shared bearer secret
 //! ([`LookupToken`], `MARKET_LOOKUP_TOKEN`). A `200` carries a claim signed
@@ -38,9 +40,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
-/// The claim's `tier` for the subscription. A membership claim's tier
-/// (`lifetime`) is not this one, so it is never taken for a lookup answer.
-const TIER: &str = "online-play";
+/// The claim's `tier` for a prepaid term of the subscription.
+const TIER_TERM: &str = "online-play";
+/// The claim's `tier` for a lifetime membership recorded for the account.
+/// The same tier as a linked membership claim, which never answers a lookup
+/// all the same: it names no account (`sub`).
+const TIER_LIFETIME: &str = "lifetime";
 
 /// Shortest token the market accepts.
 const TOKEN_MIN_LEN: usize = 32;
@@ -87,12 +92,17 @@ pub(super) fn bearer_secret(
     Ok(Some(header))
 }
 
-/// What the market says about one account's subscription.
+/// What the market says about one account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Subscription {
-    /// A verified `200`: a paid term covers now.
+    /// A verified `200` for tier `online-play`: a paid term covers now. It
+    /// grants online play only.
     Active,
-    /// `404`: no term covers now. Also the answer when no lookup is
+    /// A verified `200` for tier `lifetime`: the market holds a lifetime
+    /// membership for the account. It grants what a linked one grants
+    /// ([`super::Tier::entitlements`]): creator publishing and online play.
+    Lifetime,
+    /// `404`: neither covers now. Also the answer when no lookup is
     /// configured: there is no such source.
     None,
     /// The market could not answer (or the breaker is open). Grants nothing,
@@ -103,7 +113,7 @@ pub(crate) enum Subscription {
 impl Subscription {
     fn ttl(self) -> i64 {
         match self {
-            Self::Active | Self::None => MARKET_CACHE_TTL_SECONDS,
+            Self::Active | Self::Lifetime | Self::None => MARKET_CACHE_TTL_SECONDS,
             Self::Unavailable => MARKET_FAILURE_CACHE_TTL_SECONDS,
         }
     }
@@ -258,14 +268,15 @@ impl SubscriptionLookup {
 
 /// Verify the claim of a `200` for `account`: the signature, `alg`, `typ`,
 /// `iss` and `aud` exactly as for a membership claim (the same pinned keys),
-/// then `sub` equal to the account asked about, `tier` `online-play`, and an
-/// accepted `livemode`. A claim for another account never verifies, so a
-/// saved or replayed answer cannot grant the wrong account.
+/// then `sub` equal to the account asked about, `tier` `online-play`
+/// ([`Subscription::Active`]) or `lifetime` ([`Subscription::Lifetime`]),
+/// and an accepted `livemode`. A claim for another account never verifies,
+/// so a saved or replayed answer cannot grant the wrong account.
 pub(crate) fn verify_answer(
     cfg: &MarketConfig,
     jws: &str,
     account: &Uuid,
-) -> Result<(), ClaimError> {
+) -> Result<Subscription, ClaimError> {
     let payload = verified_payload(cfg, jws)?;
     let text = |k: &str| payload.get(k).and_then(Value::as_str);
     // The account id is identity's lowercase hyphenated UUID, compared as
@@ -273,9 +284,11 @@ pub(crate) fn verify_answer(
     if text("sub") != Some(account.hyphenated().to_string().as_str()) {
         return Err(ClaimError::WrongAccount);
     }
-    if text("tier") != Some(TIER) {
-        return Err(ClaimError::UnknownTier);
-    }
+    let held = match text("tier") {
+        Some(TIER_TERM) => Subscription::Active,
+        Some(TIER_LIFETIME) => Subscription::Lifetime,
+        _ => return Err(ClaimError::UnknownTier),
+    };
     let livemode = payload
         .get("livemode")
         .and_then(Value::as_bool)
@@ -283,11 +296,11 @@ pub(crate) fn verify_answer(
     if !livemode && !cfg.accept_test_mode {
         return Err(ClaimError::TestMode);
     }
-    Ok(())
+    Ok(held)
 }
 
 impl MarketSource {
-    /// Whether `account` holds a prepaid term now.
+    /// Whether `account` holds a prepaid term or a lifetime membership now.
     ///
     /// Order: the cache, then the breaker, then the market. `recheck` lets a
     /// cached "none" be asked again (a renewal right after a payment),
@@ -384,7 +397,7 @@ impl MarketSource {
             }
         };
         // `until` is not signed: nothing is granted from it, so it is not
-        // read.
+        // read (a lifetime answer has none).
         #[derive(Deserialize)]
         struct Answer {
             claim: String,
@@ -394,7 +407,7 @@ impl MarketSource {
             return Fetched::Outage;
         };
         match verify_answer(&self.config, &claim, account) {
-            Ok(()) => Fetched::Answer(Subscription::Active),
+            Ok(held) => Fetched::Answer(held),
             // A 200 that does not verify is a failure, never "none": this
             // account's alone, since the market did answer.
             Err(e) => {

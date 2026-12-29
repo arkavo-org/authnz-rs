@@ -107,20 +107,24 @@ The account id is the bare lowercase UUID, never the `arkavo:` OIDC `sub`.
 
 | The market answers | Identity |
 |---|---|
-| `200` with a claim that verifies | grants online play |
+| `200` with a claim that verifies, `tier` `online-play` | grants online play |
+| `200` with a claim that verifies, `tier` `lifetime` (0.71.0) | grants online play and publishing: a lifetime membership the market holds for the account |
 | `404` | grants nothing: no term covers now |
 | `200` with a claim that does not verify, `401`, `429`, `5xx`, a redirect, a timeout, a network error | a failure: grants nothing, and is never taken for "none" |
 
 A claim verifies when it is signed by a pinned claim key (`alg` ES256, `typ`
 JWT), its `iss` is `MARKET_ISSUER`, its `aud` is `OIDC_ISSUER`, its `sub` is
-the account identity asked about, its `tier` is `online-play`, and its
-`livemode` is `true` (or test mode is accepted). The body's `until` is not
-signed and is not used. A membership claim never verifies as a lookup answer,
-and a lookup answer never links as a membership.
+the account identity asked about, its `tier` is `online-play` or `lifetime`,
+and its `livemode` is `true` (or test mode is accepted). The body's `until`
+is not signed and is not used. A membership claim names no account, so it
+never verifies as a lookup answer, and a lookup answer never links as a
+membership.
 
 How the lookup is kept from slowing sign-in or hiding a payment:
 
-- **Not asked when an App Store pass already grants.**
+- **Asked only while it can decide something**: not when an App Store pass
+  already grants online play and publishing is settled (an App Store
+  membership grants it, an approval holds or a suspension withholds it).
 - **Cache**, per account, in process: an answer (`200` or `404`) 5 minutes, a
   failure 60 seconds.
 - **Circuit breaker.** After an outage (no response, a timeout, any status
@@ -161,6 +165,12 @@ publishing. The two stay separate paths:
 When the market cannot be reached, a lifetime member's mint goes without
 both until it answers again (60 seconds of failure cache at most between
 tries).
+
+A lifetime membership bought under the account's handle (0.71.0) has no
+link: the market reports it through the account lookup above, with `tier`
+`lifetime`, and it grants the same two values on the same two paths. The
+handle is resolved by `GET /market/accounts/:handle`
+([creator-publishing-entitlement.md](creator-publishing-entitlement.md)).
 
 ## What the app does (App Store)
 

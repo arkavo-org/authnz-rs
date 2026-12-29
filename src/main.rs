@@ -1209,6 +1209,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // market.arkavo.com lifetime membership (#141): link the purchase a
         // pasted claim names to the caller. Auth CWT required.
         .route("/market/link", post(market::link_handler))
+        // The account a handle names, for the market only (0.71.0): its
+        // own bearer secret, MARKET_ACCOUNT_TOKEN.
+        .route(
+            "/market/accounts/:handle",
+            get(market::account::account_handler),
+        )
         // Owner KAS (#146): a token for one owner route, bound to
         // the receiver's request key, so the session token never reaches the
         // owner's phone. Passkey auth CWT required.

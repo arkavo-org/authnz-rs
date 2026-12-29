@@ -62,10 +62,18 @@ paths:
 - **The market's prepaid terms** (`market/subscription.rs`, #151) are the
   second online-play source. With `MARKET_LOOKUP_TOKEN` set, every human
   mint asks `GET <MARKET_ISSUER>/subscriptions/<account uuid>` (bearer
-  token), unless an App Store pass already grants. A `200` whose claim
+  token), unless it can decide nothing (an App Store pass grants online
+  play and publishing is settled). A `200` whose claim
   verifies (the pinned claim keys, `iss`, `aud`, `sub` = the account asked
   about, `tier` `online-play`, accepted `livemode`) grants; `404` grants
-  nothing; anything else is a failure and grants nothing. The body's
+  nothing; anything else is a failure and grants nothing. Since 0.71.0 the
+  claim may carry `tier` `lifetime` (`Subscription::Lifetime`): a
+  membership bought under the account's handle, which grants publishing
+  (the market source, `publishing::publishing`) and online play, as a
+  linked one does. So the lookup is also asked while publishing is open
+  (`publish_open`), not only for online play. A failed lookup is never
+  `market_unavailable`, for publishing either: it is asked for every
+  account. The body's
   `until` is unsigned and never used. Rules:
   - An answer is cached 5 min, a failure 60 s, per account, in process.
   - **Circuit breaker:** after an **outage** (no response, a timeout, any
@@ -386,6 +394,17 @@ arks (the read and prune) and the Arkavo app (register, sign out).
   answer and no other source grants.
 - A checkout session id is the purchase's bearer secret: never log it
   (`SessionId::log_ref`, a hash prefix, names it in logs).
+- **`GET /market/accounts/:handle`** (0.71.0, `market/account.rs`): the
+  market turns a handle a buyer typed into the account id before checkout.
+  Its own bearer secret `MARKET_ACCOUNT_TOKEN` (digest, constant time;
+  never another market secret's value), never a service client (a
+  client-credentials token carries far more). `200 {account_id}` only for a
+  live account (`publishing_approval::handle_owner`, the approval's
+  resolution, then `is_account_live`); `404 not_found` for anything else,
+  one body, never sooner than `MARKET_ACCOUNT_NOT_FOUND_MIN_MILLIS` (250);
+  `MARKET_ACCOUNT_LOOKUPS_PER_MINUTE` (600) in all, counted after the
+  secret (429 `Retry-After`), a circuit breaker only. Logs neither the
+  handle nor the id.
 - Deletion: the sweep's link step removes `market#` rows (they carry
   `user_id`); the tombstone drops `market_links`. The purchase is then free
   for another account.

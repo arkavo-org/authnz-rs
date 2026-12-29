@@ -16,8 +16,10 @@ been approved:
 - it has an active App Store Creator Membership (the auto-renewable
   subscription, bought in Arkavo Creator and bound to the account through
   `POST /app-store/transactions`); or
-- it has linked a lifetime membership bought on market.arkavo.com
-  (`POST /market/link`) that the market still vouches for; or
+- it holds a lifetime membership bought on market.arkavo.com that the
+  market still vouches for: one linked to it (`POST /market/link`), or one
+  bought for it under its handle (0.71.0), which the market reports for the
+  account; or
 - a moderator or an operator approved it
   (`PUT /admin/users/:id/publishing-approval`), and the approval has not been
   revoked.
@@ -276,6 +278,47 @@ market pushes nothing. Contract: arkavo-com/market
   the id's SHA-256 (`market link outcome=… market_ref=… status=…`).
 - **Deleting the account** frees the purchase: the sweep's link step removes
   the `market#` row, and the tombstone drops `market_links`.
+
+**Bought under a handle (0.71.0).** A buyer may instead type the handle of
+an existing account before paying. The market resolves it, records the
+purchase for that account, and reports it through the account lookup
+([online-play-entitlement.md](online-play-entitlement.md), "The market
+source"): a `200` whose verified claim names the account (`sub`) with
+`tier` `lifetime` grants publishing and online play, exactly as a linked
+membership does, and a suspension still withholds publishing. Nothing is
+stored at identity: no link row, no `market_links` entry. After a refund
+the market stops reporting it, and the entitlement goes at the first mint
+after the cached answer expires (5 minutes). A lookup that fails grants
+nothing and, unlike a linked purchase that could not be checked, never
+makes `GET /entities` answer 503: the lookup is asked for every account.
+
+The market resolves the handle with:
+
+```
+GET /market/accounts/<handle>
+Authorization: Bearer <MARKET_ACCOUNT_TOKEN>
+```
+
+| Answer | When |
+|---|---|
+| `200 {"account_id": "<uuid>"}` | the handle names a live account. The handle is read as typed, trimmed and in any letter case; it must be the account's full handle, never a username. |
+| `404 {"error": "not_found"}` | anything else: no such handle, a retired one, a deleted account, or text that is no handle. The same body for each, and never sooner than 250 ms after the request arrived, so neither tells the cases apart. |
+| `401`, no body | no `Authorization`, or another secret. |
+| `429 {"error": "rate_limited"}` with `Retry-After` | more than 600 answers in the minute, in all. |
+| `503 {"error": "unavailable"}` | `MARKET_ACCOUNT_TOKEN` is not set, or the store could not be read. |
+
+- **The secret** is the market's own, for this route only: at least 32
+  printable ASCII characters, no spaces, never the value of
+  `MARKET_LOOKUP_TOKEN` or `MARKET_DELETION_TOKEN` (an equal value leaves
+  the route off). It is compared as a digest in constant time and never
+  logged.
+- **A handle is permanent** and never issued twice: deletion retires it,
+  and no other account can take it. So a handle names one account or
+  nobody, ever. The market stores the account id, never the handle: the
+  lookup is asked by id.
+- **The account id is never shown** to the buyer or logged by identity: the
+  answer is for the market alone. Identity logs neither the handle nor the
+  id.
 
 ### Publishing approval
 
