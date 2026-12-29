@@ -258,8 +258,14 @@ def revoked_since(before, after) -> bool:
     if not isinstance(after, dict):
         return False
     if isinstance(before, dict) and before.get("record_unreadable"):
-        return not after.get("record_unreadable") and (after.get("history_unreadable") or 0) > (
-            before.get("history_unreadable") or 0
+        # Cleared: gone from the current record, into the history, and no
+        # approval in force in its place. Another approval also archives
+        # it, so a current record not yet revoked is not this revocation.
+        current = after.get("record")
+        return (
+            not after.get("record_unreadable")
+            and (after.get("history_unreadable") or 0) > (before.get("history_unreadable") or 0)
+            and (not isinstance(current, dict) or current.get("removed_at") is not None)
         )
     rec = before.get("record") if isinstance(before, dict) else None
     if not isinstance(rec, dict):

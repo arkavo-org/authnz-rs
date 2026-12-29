@@ -373,6 +373,16 @@ class ApprovalToolTest(unittest.TestCase):
                 code, out, err = self.revoke()
                 self.assertEqual(code, 4, out + err)
 
+    def test_another_approval_archiving_an_unreadable_record_is_not_a_revocation(self):
+        # The DELETE fails and stores nothing; meanwhile another client's
+        # approval archives the unreadable record and stands in its place.
+        S.current, S.unreadable = self.lapsed(), True
+        S.answer, S.store, S.replaced_by_other = "500", "never", True
+        code, out, err = self.revoke()
+        self.assertEqual(code, 4, out + err)
+        self.assertNotIn("is revoked", err)
+        self.assertEqual(S.history_unreadable, 1, "archived by the other approval")
+
     def test_a_revocation_that_cannot_be_checked_is_unknown(self):
         S.current, S.answer, S.get_fails_after_change = self.lapsed(), "drop", True
         code, out, err = self.revoke()
