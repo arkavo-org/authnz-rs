@@ -40,10 +40,12 @@ use crate::AppState;
 use crate::app_store::{Grant, app_store_active};
 use crate::constants::{APPROVAL_MAX_DAYS, APPROVAL_REASON_MAX_LEN};
 use crate::db::{
-    ApprovalGrant, ApprovalRecord, ApprovalRevocation, ApprovalState, DynamoDBError, HandleRowState,
+    ApprovalGrant, ApprovalRecord, ApprovalRevocation, ApprovalState, DynamoDBError, DynamoDBStore,
+    HandleRowState,
 };
 use crate::entitlements::{EntitlementError, require_service_cwt_for};
 use crate::market::MarketGrant;
+use crate::market::subscription::Subscription;
 use crate::patreon::{Materialized, PatreonState};
 use axum::{
     Json,
@@ -287,21 +289,21 @@ pub(crate) fn term_days(raw: Option<&serde_json::Value>) -> Result<Option<i64>, 
 }
 
 /// A handle as the handles table keys it: lowercase letters, digits, `.`
-/// and `-`, at most [`MAX_HANDLE_LEN`].
-fn handle_of(raw: &str) -> Result<String, ApprovalError> {
+/// and `-`, at most [`MAX_HANDLE_LEN`]. `None`: no handle could be that.
+/// The market's account lookup (`market/account.rs`) reads it the same way.
+pub(crate) fn normalize_handle(raw: &str) -> Option<String> {
     let handle = raw.trim().to_ascii_lowercase();
     let ok = !handle.is_empty()
         && handle.len() <= MAX_HANDLE_LEN
         && handle
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
-    if ok {
-        Ok(handle)
-    } else {
-        Err(ApprovalError::BadRequest(
-            "handle must be the account's full handle".into(),
-        ))
-    }
+    ok.then_some(handle)
+}
+
+fn handle_of(raw: &str) -> Result<String, ApprovalError> {
+    normalize_handle(raw)
+        .ok_or_else(|| ApprovalError::BadRequest("handle must be the account's full handle".into()))
 }
 
 /// The account whose permanent handle `handle` is. A retired handle, or
@@ -311,9 +313,13 @@ fn handle_of(raw: &str) -> Result<String, ApprovalError> {
 /// whose own handle (`UserCredentials::handle`) it is and whose DID it
 /// holds, found through the username the handle was made from
 /// (`<username>` + [`HANDLE_SUFFIX`](crate::constants::HANDLE_SUFFIX)), and
-/// nobody when that account is not the one.
-async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, ApprovalError> {
-    let db = &app_state.db_store;
+/// nobody when that account is not the one. It does not say whether that
+/// account is live. The market's account lookup resolves a handle with it
+/// too, so both routes name the same account.
+pub(crate) async fn handle_owner(
+    db: &DynamoDBStore,
+    handle: &str,
+) -> Result<Option<Uuid>, DynamoDBError> {
     match db.handle_row_owner(handle).await? {
         (HandleRowState::Retired | HandleRowState::Absent, ..) => Ok(None),
         (_, Some(owner), _) => Ok(Some(owner)),
@@ -329,6 +335,10 @@ async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, Ap
         }
         (HandleRowState::Issued, None, None) => Ok(None),
     }
+}
+
+async fn owner_of(app_state: &AppState, handle: &str) -> Result<Option<Uuid>, ApprovalError> {
+    Ok(handle_owner(&app_state.db_store, handle).await?)
 }
 
 /// The account's approval state beside every other source, as a mint would
@@ -370,18 +380,21 @@ async fn view(
         .as_ref()
         .as_ref()
         .is_some_and(|cfg| app_store_active(cfg, Grant::Publish, &state.app_store, now));
+    // The market grants publishing through a linked lifetime membership or
+    // one the account lookup answers; either is enough, and while neither
+    // grants, one that could not be asked leaves it unknown.
     let market_ok = match app_state.market.as_ref().as_ref() {
-        Some(source) if !state.market_links.is_empty() => {
-            match source.grant(&state.market_links).await {
-                MarketGrant::Granted(fqns) => Some(
-                    fqns.iter()
-                        .any(|e| e == crate::constants::ENTITLEMENT_CREATOR_PUBLISH),
-                ),
-                MarketGrant::NotGranted => Some(false),
-                MarketGrant::Unavailable => None,
-            }
+        Some(source) => {
+            let linked = async {
+                if state.market_links.is_empty() {
+                    return MarketGrant::NotGranted;
+                }
+                source.grant(&state.market_links).await
+            };
+            let (linked, answered) = tokio::join!(linked, source.subscription(&user_id, false));
+            market_view(&linked, answered)
         }
-        _ => Some(false),
+        None => Some(false),
     };
     let sources = Sources {
         approval: crate::publishing::approvals_on(app_state) && state.approved_at(now),
@@ -552,6 +565,31 @@ pub async fn delete_publishing_approval(
         ApprovalRevocation::UserNotFound => return Err(ApprovalError::UserNotFound),
     }
     Ok(Json(view(&app_state, &patreon, user_id).await?))
+}
+
+/// The view's `market` source: whether a linked membership or the lookup's
+/// answer grants publishing. Either is enough (`Some(true)`); while neither
+/// does, one that could not be asked leaves it unknown (`None`). A prepaid
+/// term grants online play only.
+fn market_view(linked: &MarketGrant, answered: Subscription) -> Option<bool> {
+    let linked = match linked {
+        MarketGrant::Granted(fqns) => Some(
+            fqns.iter()
+                .any(|e| e == crate::constants::ENTITLEMENT_CREATOR_PUBLISH),
+        ),
+        MarketGrant::NotGranted => Some(false),
+        MarketGrant::Unavailable => None,
+    };
+    let answered = match answered {
+        Subscription::Lifetime => Some(true),
+        Subscription::Active | Subscription::None => Some(false),
+        Subscription::Unavailable | Subscription::Unconfirmed => None,
+    };
+    match (linked, answered) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 
 /// `GET /admin/users/:id/publishing-approval`: the approval, its history,

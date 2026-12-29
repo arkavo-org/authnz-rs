@@ -1467,6 +1467,61 @@ mod paths {
         }
     }
 
+    /// A lifetime membership the account lookup answers (0.71.0) grants what
+    /// a linked one grants, and a suspension removes only publishing.
+    #[tokio::test]
+    async fn a_lifetime_answer_from_the_lookup_grants_both() {
+        let both = decide(
+            account(false, false),
+            MarketGrant::NotGranted,
+            Subscription::Lifetime,
+        )
+        .await;
+        assert_eq!(
+            both.entitlements,
+            fqns(&[ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_ONLINE_PLAY])
+        );
+        assert!(!both.market_unavailable);
+
+        let suspended = decide(
+            account(true, false),
+            MarketGrant::NotGranted,
+            Subscription::Lifetime,
+        )
+        .await;
+        assert_eq!(suspended.entitlements, fqns(&[ENTITLEMENT_ONLINE_PLAY]));
+
+        // Beside a linked membership and a pass, each value once.
+        let all = decide(account(false, true), lifetime(), Subscription::Lifetime).await;
+        assert_eq!(
+            all.entitlements,
+            fqns(&[ENTITLEMENT_CREATOR_PUBLISH, ENTITLEMENT_ONLINE_PLAY])
+        );
+    }
+
+    /// A lookup that could not answer fails closed and, unlike a linked
+    /// purchase the market could not confirm, is never an unknown: it is
+    /// asked for every account.
+    #[tokio::test]
+    async fn an_unanswered_lookup_grants_nothing_and_is_not_an_unknown() {
+        let derived = decide(
+            account(false, false),
+            MarketGrant::NotGranted,
+            Subscription::Unavailable,
+        )
+        .await;
+        assert_eq!(derived, Derived::default());
+        assert_eq!(derived.complete().unwrap(), Vec::<String>::new());
+        // A term grants online play only, never publishing.
+        let term = decide(
+            account(false, false),
+            MarketGrant::NotGranted,
+            Subscription::Active,
+        )
+        .await;
+        assert_eq!(term.entitlements, fqns(&[ENTITLEMENT_ONLINE_PLAY]));
+    }
+
     /// A suspended account now reaches the market (its membership may grant
     /// online play). When the market cannot answer, publishing is still a
     /// definite "no", so `GET /entities` answers 200, not 503.

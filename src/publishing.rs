@@ -184,7 +184,8 @@ pub(crate) enum Sources {
     Read {
         state: Option<PublishingState>,
         market: MarketGrant,
-        /// The market's answer about a prepaid online-play term (#151).
+        /// The market's answer about the account: a prepaid online-play
+        /// term (#151) or a lifetime membership recorded for it (0.71.0).
         subscription: Subscription,
         /// The timestamp captured when `load_sources` evaluated App Store
         /// active status, reused in `derive` so boundary expiry does not drift.
@@ -197,16 +198,19 @@ pub(crate) enum Sources {
 /// market links), then the market's two questions. Called alongside
 /// Patreon's materialization. The membership claims are asked for while they
 /// can still decide publishing (no App Store membership grants it and the
-/// account is not suspended) or online play (no App Store pass grants it);
-/// the subscription lookup is not made when an App Store pass already grants
-/// online play. `recheck`: this mint is a renewal, which may
+/// account is not suspended) or online play (no App Store pass grants it),
+/// and so is the account lookup, whose lifetime answer decides both.
+/// `recheck`: this mint is a renewal, which may
 /// ask again about a subscription cached as "none". `known` is the state this
 /// mint already read with the account row; without it the row is read here.
+/// `publishing_wanted`: false when the caller reads only online play (a game
+/// token), so the market is not asked only to decide publishing.
 pub(crate) async fn load_sources(
     app_state: &AppState,
     user_id: Option<Uuid>,
     known: Option<&PublishingState>,
     recheck: bool,
+    publishing_wanted: bool,
 ) -> Result<Sources, DeriveError> {
     let nothing = |state| Sources::Read {
         state,
@@ -240,7 +244,8 @@ pub(crate) async fn load_sources(
     // membership already grants it, or a suspension withholds it whatever
     // the market says) and online play (unless an App Store pass already
     // grants it): the lifetime tier grants both.
-    let publish_open = !publish_granted
+    let publish_open = publishing_wanted
+        && !publish_granted
         && state.suspension.is_none()
         && !(approvals_on(app_state) && state.approved_at(now));
     let claims = async {
@@ -253,7 +258,9 @@ pub(crate) async fn load_sources(
     };
     let subscription = async {
         match market {
-            Some(source) if !pass_granted => source.subscription(&user_id, recheck).await,
+            Some(source) if publish_open || !pass_granted => {
+                source.subscription(&user_id, recheck).await
+            }
             _ => Subscription::None,
         }
     };
@@ -333,7 +340,7 @@ pub(crate) async fn try_derived_from(
     snap: Option<&ArkavoPatreon>,
     known: Option<&PublishingState>,
 ) -> Result<Vec<String>, DeriveError> {
-    let sources = load_sources(app_state, user_id, known, false).await?;
+    let sources = load_sources(app_state, user_id, known, false, true).await?;
     derive(app_state, user_id, snap, sources).await?.complete()
 }
 
@@ -343,9 +350,11 @@ pub(crate) struct Derived {
     /// The entitlements granted. Each was decided on its own path, so this
     /// is right whatever `market_unavailable` says.
     pub entitlements: Vec<String>,
-    /// A linked market purchase could not be checked and no other source
-    /// grants publishing, so whether the account may publish is unknown.
-    /// A mint goes without it; `GET /entities` answers 503.
+    /// A linked market purchase could not be checked, or the lookup could
+    /// not confirm a lifetime membership ([`Subscription::Unconfirmed`]),
+    /// and no other source grants publishing, so whether the account may
+    /// publish is unknown. A mint goes without it; `GET /entities` answers
+    /// 503.
     pub market_unavailable: bool,
 }
 
@@ -410,6 +419,7 @@ pub(crate) async fn derive(
         approvals_on(app_state),
         &state,
         &market,
+        subscription,
         eval_now,
     );
     if online_play(
@@ -453,7 +463,17 @@ fn market_grants(market: &MarketGrant, fqn: &str) -> bool {
 }
 
 /// The publishing path: Patreon, an App Store publish product, the market
-/// or an operator's approval, any one enough, and withheld by a suspension.
+/// (a linked lifetime membership, or one the account lookup answers) or an
+/// operator's approval, any one enough, and withheld by a suspension.
+///
+/// An account lookup that could not answer grants nothing and, unlike a
+/// linked purchase, is not `market_unavailable`: the lookup is asked for
+/// every account, so an outage must not turn every account without a
+/// purchase into an unknown. It fails closed, as the online-play pass does.
+/// The exception is [`Subscription::Unconfirmed`]: the market said, or
+/// last said, that this account holds a lifetime membership, so its answer
+/// is unknown, as a linked purchase's is.
+#[allow(clippy::too_many_arguments)]
 fn publishing(
     user_id: &Uuid,
     patreon_ok: bool,
@@ -461,11 +481,13 @@ fn publishing(
     approvals_on: bool,
     state: &PublishingState,
     market: &MarketGrant,
+    subscription: Subscription,
     now: i64,
 ) -> Derived {
     let app_store_ok = app_store_cfg
         .is_some_and(|cfg| app_store_active(cfg, Grant::Publish, &state.app_store, now));
-    let market_ok = market_grants(market, ENTITLEMENT_CREATOR_PUBLISH);
+    let market_ok = market_grants(market, ENTITLEMENT_CREATOR_PUBLISH)
+        || subscription == Subscription::Lifetime;
     let approval_ok = approvals_on && state.approved_at(now);
     // A suspension decides first: the answer is "no" whatever the sources
     // say, so a market that could not be checked (it may have been asked
@@ -482,7 +504,8 @@ fn publishing(
     if !patreon_ok && !app_store_ok && !market_ok && !approval_ok {
         return Derived {
             entitlements: Vec::new(),
-            market_unavailable: *market == MarketGrant::Unavailable,
+            market_unavailable: *market == MarketGrant::Unavailable
+                || subscription == Subscription::Unconfirmed,
         };
     }
     if let Some(cfg) = app_store_cfg.filter(|_| app_store_ok) {
@@ -498,13 +521,17 @@ fn publishing(
 
 /// The online-play path: an active App Store record of a product configured
 /// as online-play, a prepaid term the market vouches for
-/// ([`Subscription::Active`]), or a linked lifetime membership (the tier
-/// covers every paid entitlement). A publishing-only source never grants
+/// ([`Subscription::Active`]), or a lifetime membership, linked or answered
+/// by the lookup ([`Subscription::Lifetime`]): the tier covers every paid
+/// entitlement. A publishing-only source never grants
 /// it, and a publishing suspension does not remove it: the suspension is
 /// about publishing, the pass is paid network access.
 ///
-/// A market that could not answer grants nothing and is not an error: an
-/// outage withholds only the pass, at a mint and in `GET /entities` alike.
+/// A market that could not answer grants nothing here and is not an error:
+/// an outage withholds the pass, at a mint and in `GET /entities` alike.
+/// It also withholds a lifetime membership's publishing, which the
+/// publishing path reports as unknown for an account the market said holds
+/// one ([`Subscription::Unconfirmed`]).
 fn online_play(
     user_id: &Uuid,
     app_store_cfg: Option<&crate::app_store::AppStoreConfig>,
@@ -519,7 +546,8 @@ fn online_play(
         log_sandbox_grant("Online-play", user_id, cfg, Grant::OnlinePlay, state, now);
         return true;
     }
-    subscription == Subscription::Active || market_grants(market, ENTITLEMENT_ONLINE_PLAY)
+    matches!(subscription, Subscription::Active | Subscription::Lifetime)
+        || market_grants(market, ENTITLEMENT_ONLINE_PLAY)
 }
 
 // --------- Admin: publishing suspension ---------

@@ -16,8 +16,10 @@ been approved:
 - it has an active App Store Creator Membership (the auto-renewable
   subscription, bought in Arkavo Creator and bound to the account through
   `POST /app-store/transactions`); or
-- it has linked a lifetime membership bought on market.arkavo.com
-  (`POST /market/link`) that the market still vouches for; or
+- it holds a lifetime membership bought on market.arkavo.com that the
+  market still vouches for: one linked to it (`POST /market/link`), or one
+  bought for it under its handle (0.71.0), which the market reports for the
+  account; or
 - a moderator or an operator approved it
   (`PUT /admin/users/:id/publishing-approval`), and the approval has not been
   revoked.
@@ -215,6 +217,10 @@ market pushes nothing. Contract: arkavo-com/market
   - `iss` is `MARKET_ISSUER` and `aud` is this identity's `OIDC_ISSUER`;
   - `jti` is `market#<checkoutSessionId>`, the purchase the claim was fetched
     for;
+  - it has no `sub` member at all, not even `null` (0.71.0): a claim that
+    names an account is an account lookup's answer and never links. A
+    purchase made for an account by its handle is reported through the
+    account lookup, never through `/claim/<id>` with a `sub`;
   - `tier` is known. `lifetime` grants every paid entitlement, mapped at mint
     and never stored: today the publish FQN;
   - `livemode` is `true` (or `false` with `MARKET_ACCEPT_TEST_MODE=true`) and
@@ -276,6 +282,60 @@ market pushes nothing. Contract: arkavo-com/market
   the id's SHA-256 (`market link outcome=… market_ref=… status=…`).
 - **Deleting the account** frees the purchase: the sweep's link step removes
   the `market#` row, and the tombstone drops `market_links`.
+
+**Bought under a handle (0.71.0).** A buyer may instead type the handle of
+an existing account before paying. The market resolves it, records the
+purchase for that account, and reports it through the account lookup
+([online-play-entitlement.md](online-play-entitlement.md), "The market
+source"): a `200` whose verified claim names the account (`sub`) with
+`tier` `lifetime` grants publishing and online play, exactly as a linked
+membership does, and a suspension still withholds publishing. Nothing is
+stored at identity: no link row, no `market_links` entry. After a refund
+the market stops reporting it, and the entitlement goes at the first mint
+after the cached answer expires (5 minutes). A lookup that fails grants
+nothing. It makes `GET /entities` answer 503 (unknown, as a linked purchase
+that could not be checked does) only for an account the market holds a
+purchase for: one it answers `409 {"error":"unconfirmed"}` about (that
+account's lifetime purchase cannot be confirmed right now; the market uses
+that value for nothing else, and never once a refund is known: then it
+answers `404`), or one whose last answer
+in this identity process was `lifetime` (a restart forgets it). For every
+other account a failed lookup is no unknown: the lookup is asked for every
+account. The market answers one account's fault with that `409`, never a
+5xx, which stops the lookups of every account for a minute.
+
+The market resolves the handle with:
+
+```
+GET /market/accounts/<handle>
+Authorization: Bearer <MARKET_ACCOUNT_TOKEN>
+```
+
+| Answer | When |
+|---|---|
+| `200 {"account_id": "<uuid>"}` | the handle names a live account. The handle is read as typed, trimmed and in any letter case; it must be the account's full handle, never a username. |
+| `404 {"error": "not_found"}` | anything else: no such handle, a retired one, a deleted account, or text that is no handle (a path that is not UTF-8 included). The same body for each, and never sooner than 250 ms after the request arrived, so neither tells the cases apart. |
+| `401`, no body | no `Authorization`, or another secret. Checked first. |
+| `429 {"error": "rate_limited"}` with `Retry-After` | more than 1,200 answers in the minute, in all, counted after the secret. |
+| `503 {"error": "unavailable"}` | `MARKET_ACCOUNT_TOKEN` is not set, or the store could not be read: never `404`, so a storage fault is never taken for "no such account" while a payment is recorded. Retry. |
+
+- **The budget**, 1,200 answers a minute, is split by the market: at most
+  300 for buyers' handle checks before checkout, the rest for its checks at
+  Pay and when it records a payment, so a burst of handle checks never
+  refuses a paid purchase its account. The count is per identity process.
+
+- **The secret** is the market's own, for this route only: at least 32
+  printable ASCII characters, no spaces, never the value of
+  `MARKET_LOOKUP_TOKEN` or `MARKET_DELETION_TOKEN` (an equal value leaves
+  the route off). It is compared as a digest in constant time and never
+  logged.
+- **A handle is permanent** and never issued twice: deletion retires it,
+  and no other account can take it. So a handle names one account or
+  nobody, ever. The lookup is asked by account id; the market also keeps
+  the handle the buyer typed, with the purchase, in its own records only.
+- **The account id is never shown** to the buyer or logged by identity: the
+  answer is for the market alone. Identity logs neither the handle nor the
+  id.
 
 ### Publishing approval
 
@@ -389,7 +449,9 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - At most 10 approvals (`PUT`s that reach the store) per account per hour:
   past that `429 {"error": "rate_limited"}` with `Retry-After`, so a
   caller cannot push the history's records out quickly (a full turnover
-  takes at least ten hours). Revocations are never limited.
+  takes at least ten hours). Revocations are never limited. The count is
+  kept in the server process: a restart starts it again, and each process
+  of a deployment counts its own.
 
 Each answer of the three account routes is the account's state, every
 source beside the approval:
@@ -549,6 +611,8 @@ Every setting is an environment variable. In production they go in
 | `MARKET_ISSUER` | The market's issuer (`https://market.arkavo.com`): the claims' `iss` and the base of `<issuer>/claim/<id>`. |
 | `MARKET_CLAIM_KEYS_PATH` | A JWK Set file of the **pinned** P-256 claim keys. Each `kid` must be the key's RFC 7638 thumbprint. |
 | `MARKET_ACCEPT_TEST_MODE` | Optional; `true` accepts Stripe test-mode claims (`cs_test_`, `livemode: false`). Default off. |
+| `MARKET_LOOKUP_TOKEN` | Optional; the secret identity sends on the account lookup (`GET <issuer>/subscriptions/<account>`), which answers a lifetime membership the market recorded for the account (and the Game Pass). Unset ⇒ no lookup. |
+| `MARKET_ACCOUNT_TOKEN` | Optional; the market's secret for `GET /market/accounts/:handle`, never the value of `MARKET_LOOKUP_TOKEN` or `MARKET_DELETION_TOKEN`. Unset ⇒ the route answers 503. Needs `MARKET_ISSUER` and `MARKET_CLAIM_KEYS_PATH`; set without them is an error line at startup. |
 | `PUBLISHING_APPROVAL_CLIENT_IDS` | Comma-separated OIDC client_ids whose service CWTs may approve, revoke and read publishing approvals and resolve handles: the moderation client, an operator's own client, or both. Empty ⇒ 403, and recorded approvals grant nothing. |
 
 - If either `PATREON_PUBLISHER_*` variable is unset or empty, Patreon never

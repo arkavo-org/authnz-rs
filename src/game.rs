@@ -553,18 +553,19 @@ fn device_point(public_key: &[u8]) -> Option<([u8; 32], [u8; 32])> {
 /// Whether the account holds the pass at this mint: derived as for any
 /// token, asking the market again about a cached "none" (a client mints
 /// right after a payment). No Patreon snapshot: no publishing source grants
-/// online play. A failure withholds the pass and the mint goes on.
+/// online play, and the market is not asked only to decide publishing. A
+/// failure withholds the pass and the mint goes on.
 async fn holds_online_play(app_state: &AppState, user: &crate::db::UserCredentials) -> bool {
     let user_id = user.user_id;
     let known = user.publishing.as_ref();
-    let sources = match crate::publishing::load_sources(app_state, Some(user_id), known, true).await
-    {
-        Ok(sources) => sources,
-        Err(e) => {
-            warn!("game token: sources unreadable for {user_id}: {e}; no pass in this token");
-            return false;
-        }
-    };
+    let sources =
+        match crate::publishing::load_sources(app_state, Some(user_id), known, true, false).await {
+            Ok(sources) => sources,
+            Err(e) => {
+                warn!("game token: sources unreadable for {user_id}: {e}; no pass in this token");
+                return false;
+            }
+        };
     match crate::publishing::derive(app_state, Some(user_id), None, sources).await {
         Ok(derived) => derived
             .entitlements

@@ -267,6 +267,18 @@ pub const MARKET_DELETION_RETRY_AFTER_MAX_SECONDS: u64 = 300;
 /// 60). So each account may make at most this many link fetches a minute
 /// (429 beyond it), and one account cannot spend the budget mints need.
 pub const MARKET_LINK_FETCHES_PER_MINUTE: u32 = 5;
+/// Answers `GET /market/accounts/:handle` gives in a minute, in all (0.71.0;
+/// 429 beyond it, in process). A circuit breaker: the market, the only
+/// caller, limits its own callers, and the secret is the control. The
+/// market calls it for a buyer's handle check (its own cap: 300 a minute),
+/// at Pay and when recording a payment: the rest of this budget is for those
+/// two, so a burst of handle checks cannot refuse a paid purchase its
+/// account.
+pub const MARKET_ACCOUNT_LOOKUPS_PER_MINUTE: u32 = 1_200;
+/// The soonest `GET /market/accounts/:handle` answers 404, after the request
+/// arrived, so an unknown, a retired and a deleted account's handle take
+/// the same time.
+pub const MARKET_ACCOUNT_NOT_FOUND_MIN_MILLIS: u64 = 250;
 
 /// How many times a minute a renewal may ask the market again about an
 /// account whose cached subscription answer is "none" (#151). An app

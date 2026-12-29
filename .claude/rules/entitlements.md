@@ -62,23 +62,39 @@ paths:
 - **The market's prepaid terms** (`market/subscription.rs`, #151) are the
   second online-play source. With `MARKET_LOOKUP_TOKEN` set, every human
   mint asks `GET <MARKET_ISSUER>/subscriptions/<account uuid>` (bearer
-  token), unless an App Store pass already grants. A `200` whose claim
+  token), unless it can decide nothing (an App Store pass grants online
+  play and publishing is settled). A `200` whose claim
   verifies (the pinned claim keys, `iss`, `aud`, `sub` = the account asked
   about, `tier` `online-play`, accepted `livemode`) grants; `404` grants
-  nothing; anything else is a failure and grants nothing. The body's
+  nothing; anything else is a failure and grants nothing. Since 0.71.0 the
+  claim may carry `tier` `lifetime` (`Subscription::Lifetime`): a
+  membership bought under the account's handle, which grants publishing
+  (the market source, `publishing::publishing`) and online play, as a
+  linked one does. So the lookup is also asked while publishing is open
+  (`publish_open`), not only for online play, and only when the caller
+  wants publishing (`load_sources`' `publishing_wanted`; a game token
+  does not). A failed lookup is not `market_unavailable` (it is asked for
+  every account), except `Subscription::Unconfirmed`: the market answered
+  `409 {"error":"unconfirmed"}`, or the lookup failed for an account whose
+  last stored answer in this process was `lifetime`
+  (`SubscriptionLookup::lifetime`, set and cleared with the cache). That is
+  `market_unavailable` (`GET /entities` 503), and grants nothing. The body's
   `until` is unsigned and never used. Rules:
   - An answer is cached 5 min, a failure 60 s, per account, in process.
   - **Circuit breaker:** after an **outage** (no response, a timeout, any
-    status but 200 or 404, a body that is not the answer) no account is
-    asked for 60 s (`Subscription::Unavailable`, never cached as "none");
-    then one mint probes. A `200` whose claim does not verify is one
-    account's failure: cached for that account, and the breaker stays
-    closed, so one bad claim never stops everyone's lookups. So an outage costs one deadline a minute, not one per sign-in.
+    status but 200, 404 or 409, a body that is not the answer) no account
+    is asked for 60 s (`Subscription::Unavailable`, never cached as "none");
+    then one mint probes. A `200` whose claim does not verify, and any
+    `409`, is one account's failure: cached for that account, and the
+    breaker stays closed, so one account's fault never stops everyone's
+    lookups (with lifetime answers it would withhold their publishing). So an outage costs one deadline a minute, not one per sign-in.
     A cached "active" still grants while the breaker is open.
-  - **An outage withholds only the pass.** The mint succeeds, and so does
-    `GET /entities` (200 without the value): unlike a linked membership
-    claim that cannot be checked, a failed lookup is never a 503. No
-    decision path reads the pass from `/entities`.
+  - **An outage withholds the pass and a lifetime answer's publishing.**
+    The mint succeeds, and so does `GET /entities` (200 without the
+    values) for an account the market never said holds a lifetime
+    membership; an `Unconfirmed` one answers 503, as a linked membership
+    claim that cannot be checked does. No decision path reads the pass from
+    `/entities`.
   - **A renewal rechecks a cached "none"** (`oidc::arkavo_user_claims_rechecking`:
     `POST /session/refresh`, a passkey sign-in, the OIDC refresh grant), at
     most `MARKET_SUBSCRIPTION_RECHECKS_PER_MINUTE` per account, so the
@@ -386,6 +402,23 @@ arks (the read and prune) and the Arkavo app (register, sign out).
   answer and no other source grants.
 - A checkout session id is the purchase's bearer secret: never log it
   (`SessionId::log_ref`, a hash prefix, names it in logs).
+- **`GET /market/accounts/:handle`** (0.71.0, `market/account.rs`): the
+  market turns a handle a buyer typed into the account id before checkout.
+  Its own bearer secret `MARKET_ACCOUNT_TOKEN` (digest, constant time;
+  never another market secret's value), never a service client (a
+  client-credentials token carries far more). `200 {account_id}` only for a
+  live account (`publishing_approval::handle_owner`, the approval's
+  resolution, then `is_account_live`); `404 not_found` for anything else,
+  one body, never sooner than `MARKET_ACCOUNT_NOT_FOUND_MIN_MILLIS` (250);
+  `MARKET_ACCOUNT_LOOKUPS_PER_MINUTE` (1,200) in all, counted after the
+  secret (429 `Retry-After`), a circuit breaker only: the market's buyer
+  checks take at most 300 of it, the rest is for its checks at Pay and
+  when recording a payment. A path that is not UTF-8 is a 404 after the
+  secret (`Result<Path, PathRejection>`). A storage fault is 503, never
+  404. Logs neither the handle nor the id. Its state is printed at startup
+  (`println!`), and a token set while the market is off is an error line.
+- A membership claim with a `sub` never links (`ClaimError::NamesAccount`):
+  an account lookup's answer is never a purchase for another account.
 - Deletion: the sweep's link step removes `market#` rows (they carry
   `user_id`); the tombstone drops `market_links`. The purchase is then free
   for another account.
