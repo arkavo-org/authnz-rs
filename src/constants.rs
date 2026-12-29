@@ -743,6 +743,12 @@ pub const APPROVAL_MAX_DAYS: i64 = 366;
 /// no caller can grow the account row until its writes fail, and no
 /// approval or revocation is refused for it.
 pub const APPROVAL_HISTORY_MAX: usize = 100;
+/// Approvals (`PUT /admin/users/:id/publishing-approval` requests that
+/// reach the store) per account per hour, in process (0.70.0). Each can add
+/// a history record, so this bounds how fast a caller can push records past
+/// [`APPROVAL_HISTORY_MAX`]: a full turnover takes at least ten hours.
+/// Revocations are never limited.
+pub const APPROVALS_PER_ACCOUNT_PER_HOUR: u32 = 10;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 
 /// Maximum age (seconds) of the passkey auth CWT that deletes an account

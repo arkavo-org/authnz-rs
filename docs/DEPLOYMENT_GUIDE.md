@@ -541,6 +541,11 @@ No new variable, table or permission. An approval may carry an end
   fix forward instead. No route lists them: the read-only scan that finds
   their handles is in `docs/creator-publishing-entitlement.md`, under
   "Rollback".
+- The approval history keeps the newest 100 records per account; each
+  record dropped past that is logged at error level as an
+  `audit publishing_approval_history outcome=dropped` line, its only record
+  from then on. Approvals are limited to 10 per account per hour (429 with
+  `Retry-After`); revocations are not.
 - A `409` from the approval routes now carries a code
   (`end_in_force`, `record_unreadable`, `changed_concurrently`). Approving
   without `days` over an approval in force that has an end used to replace

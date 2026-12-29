@@ -176,6 +176,8 @@ pub enum ApprovalError {
          or no_end: true to approve without one"
     )]
     RecordUnreadable,
+    #[error("Too many approvals for this account; retry later")]
+    RateLimited(u64),
     /// The body did not parse, after the caller was checked.
     #[error("{0}")]
     Body(JsonRejection),
@@ -214,6 +216,16 @@ impl IntoResponse for ApprovalError {
                 (StatusCode::CONFLICT, Json(body)).into_response()
             }
             ApprovalError::Body(rejection) => rejection.into_response(),
+            ApprovalError::RateLimited(retry_after) => {
+                let body =
+                    serde_json::json!({"error": "rate_limited", "message": self.to_string()});
+                let mut resp = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from(retry_after),
+                );
+                resp
+            }
             ApprovalError::Database(e) => match *e {
                 DynamoDBError::TableNotExists(table) => (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -413,7 +425,8 @@ async fn view(
 /// the first record when the account is already approved with no end and no
 /// `days` is given (that record is kept); 400 for a handle that is not this
 /// account's, a reason that is not a ticket reference, no confirmation, a
-/// `days` out of range or `null`, or a `no_end` that is not `true`; 409
+/// `days` out of range or `null`, or a `no_end` that is not `true`; 429
+/// `rate_limited` past [`APPROVALS_PER_ACCOUNT_PER_HOUR`](crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR) for the account; 409
 /// `end_in_force` when the approval in force has an end and neither `days`
 /// nor `no_end` is sent, `record_unreadable` when the stored record cannot
 /// be read and neither is sent, `changed_concurrently` on a race; 422 for an
@@ -455,6 +468,11 @@ pub async fn put_publishing_approval(
         ));
     }
     let granted_at = Utc::now().timestamp();
+    // Each approval can add a history record: bound how fast a caller can
+    // push records past the history's bound. Revocations are not limited.
+    if let Err(retry_after) = app_state.approval_grants.admit(&user_id, granted_at) {
+        return Err(ApprovalError::RateLimited(retry_after));
+    }
     let grant = ApprovalRecord {
         handle,
         reason,

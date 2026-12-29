@@ -224,15 +224,50 @@ def approval_mismatch(status: int, view, days: int | None) -> str | None:
     return record_mismatch(view.get("record"), days)
 
 
-def is_ours(rec, client_id: str, ticket: str, since: int) -> bool:
-    """Whether a stored record is the approval this run asked for."""
-    return (
-        isinstance(rec, dict)
-        and rec.get("granted_by") == f"client:{client_id}"
-        and rec.get("reason") == ticket
-        and isinstance(rec.get("granted_at"), int)
-        and rec["granted_at"] >= since - 5
-    )
+def records_of(view) -> list[dict]:
+    """Every readable record of a view: the history, then the current one."""
+    if not isinstance(view, dict):
+        return []
+    out = [r for r in (view.get("history") or []) if isinstance(r, dict)]
+    if isinstance(view.get("record"), dict):
+        out.append(view["record"])
+    return out
+
+
+def record_key(rec: dict) -> tuple:
+    """A record's identity, whatever revocation it gained since."""
+    return tuple(rec.get(k) for k in ("handle", "reason", "granted_by", "granted_at", "expires_at"))
+
+
+def new_ours(before, after, client_id: str, ticket: str) -> list[dict]:
+    """Records in `after` that were not in `before` and that this client
+    wrote with this ticket: the approval this run made, wherever it is now
+    (a newer one may have moved it to the history). Never a clock."""
+    seen = {record_key(r) for r in records_of(before)}
+    return [
+        r
+        for r in records_of(after)
+        if record_key(r) not in seen
+        and r.get("granted_by") == f"client:{client_id}"
+        and r.get("reason") == ticket
+    ]
+
+
+def revoked_since(before, after) -> bool:
+    """Whether what `before` showed as not yet revoked is revoked in `after`."""
+    if not isinstance(after, dict):
+        return False
+    if isinstance(before, dict) and before.get("record_unreadable"):
+        return not after.get("record_unreadable") and (after.get("history_unreadable") or 0) > (
+            before.get("history_unreadable") or 0
+        )
+    rec = before.get("record") if isinstance(before, dict) else None
+    if not isinstance(rec, dict):
+        return False
+    for r in records_of(after):
+        if record_key(r) == record_key(rec):
+            return r.get("removed_at") is not None
+    return False
 
 
 def show(view: dict) -> None:
@@ -421,28 +456,32 @@ def main() -> int:
             body["days"] = args.days
         if removes_end:
             body["no_end"] = True
-        since = int(time.time())
+        before = view
         answer = send("PUT", body)
         if answer is not None and answer[0] in (200, 201) and isinstance(answer[1], dict):
             status, view = answer
             wrong = approval_mismatch(status, view, args.days)
         else:
-            # A refusal is final; a server error or no answer may still
-            # have stored the approval, so read the account again.
-            if answer is not None and answer[0] < 500:
+            # A refusal is final: nothing was written. Anything else (a
+            # server error, no answer, an answer that is not a view) may have
+            # stored the approval, now or later: read the account again and
+            # look for this run's record.
+            if answer is not None and 400 <= answer[0] < 500:
                 fail("approval", *answer)
-            got = "no answer" if answer is None else f"HTTP {answer[0]}"
+            got = "no answer" if answer is None else f"HTTP {answer[0]} without a view"
             view = reread()
             if view is None:
                 return uncertain("approval", f"{got}, and the account could not be read again")
-            rec = view.get("record")
-            if not is_ours(rec, client_id, args.ticket, since):
+            ours = new_ours(before, view, client_id, args.ticket)
+            if not ours:
                 print()
                 show(view)
-                print(f"\nERROR: the approval was not stored ({got}). Nothing changed.", file=sys.stderr)
-                return 1
-            print(f"warning: the server answered {got}, but the approval was stored", file=sys.stderr)
-            wrong = record_mismatch(rec, args.days)
+                return uncertain(
+                    "approval",
+                    f"{got}, and this approval is not stored yet: the request may still be applied",
+                )
+            print(f"warning: the server gave {got}, but the approval was stored", file=sys.stderr)
+            wrong = record_mismatch(ours[-1], args.days)
         if wrong:
             print()
             show(view)
@@ -469,27 +508,24 @@ def main() -> int:
         if not confirm(f"Revoke {handle}'s approval? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")
             return 1
+        before = view
         answer = send("DELETE", {"reason": args.ticket})
         if answer is not None and answer[0] == 200 and isinstance(answer[1], dict):
             view = answer[1]
         else:
-            if answer is not None and answer[0] < 500:
+            if answer is not None and 400 <= answer[0] < 500:
                 fail("revocation", *answer)
-            got = "no answer" if answer is None else f"HTTP {answer[0]}"
+            got = "no answer" if answer is None else f"HTTP {answer[0]} without a view"
             view = reread()
             if view is None:
                 return uncertain("revocation", f"{got}, and the account could not be read again")
-            after = view.get("record") or {}
-            done = not view.get("record_unreadable") and (
-                not after or after.get("removed_at") is not None
-            )
-            if not done:
+            if not revoked_since(before, view):
                 print()
                 show(view)
-                print(f"\nERROR: the revocation did not happen ({got}). Run it again:", file=sys.stderr)
-                print(f"    {command('revoke')}", file=sys.stderr)
+                print(f"ERROR: the revocation is not stored yet ({got}). Check, then run it again:", file=sys.stderr)
+                print(f"    {command('show')}\n    {command('revoke')}", file=sys.stderr)
                 return 4
-            print(f"warning: the server answered {got}, but the approval is revoked", file=sys.stderr)
+            print(f"warning: the server gave {got}, but the approval is revoked", file=sys.stderr)
     print()
     show(view)
     print()

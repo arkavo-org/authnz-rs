@@ -1270,3 +1270,68 @@ async fn a_lapsed_approval_is_revoked_through_the_route() {
     assert_eq!(v["record"]["removal_reason"], "SUP-4", "{v}");
     assert!(v["record"]["expires_at"].is_i64(), "{v}");
 }
+
+/// Approvals per account are bounded per hour, so a caller cannot push the
+/// history's records past its bound quickly; a revocation is never limited.
+#[tokio::test]
+async fn approvals_per_account_are_limited_and_revocations_are_not() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let max = crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR;
+    for k in 0..max {
+        let (s, v) = f.approve_for(json!(30 + k)).await;
+        assert_eq!(s, StatusCode::CREATED, "{k}: {v}");
+    }
+    let resp = f
+        .router()
+        .oneshot(req(
+            "PUT",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(
+                json!({"handle": f.handle, "reason": "SUP-1", "adult_confirmed": true, "days": 5}),
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=3600).contains(&retry), "{retry}");
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-2"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["approved"], false);
+}
+
+/// Each 409 names its case in a machine-readable code.
+#[tokio::test]
+async fn each_conflict_carries_its_code() {
+    use super::ApprovalError;
+    for (e, code) in [
+        (ApprovalError::Conflict, "changed_concurrently"),
+        (ApprovalError::WouldRemoveEnd, "end_in_force"),
+        (ApprovalError::RecordUnreadable, "record_unreadable"),
+    ] {
+        let resp = axum::response::IntoResponse::into_response(e);
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"], code);
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+}

@@ -375,8 +375,21 @@ command-line tool is `scripts/publishing-approval.py` (below).
   | `changed_concurrently` | the record changed while the request was being written | read the account again, then retry |
 
 - The history keeps the newest 100 records. A change that would add one
-  past that drops the oldest in the same write (a warning in the log), so
-  no approval or revocation is ever refused for it.
+  past that drops the oldest in the same write, so no approval or
+  revocation is ever refused for it. **A dropped record is then only in
+  the log**: one line per record at error level, which is written unless
+  `RUST_LOG` hides errors:
+
+  ```
+  audit publishing_approval_history outcome=dropped user_id=<uuid> granted_by=client:<id> granted_at=<unix> expires_at=<unix or -> ticket=<ticket> removed_by=<… or -> removed_at=<unix or -> removal_ticket=<ticket or ->
+  ```
+
+  An entry that cannot be read is logged as `outcome=dropped_unreadable`
+  with its stored value, escaped and cut.
+- At most 10 approvals (`PUT`s that reach the store) per account per hour:
+  past that `429 {"error": "rate_limited"}` with `Retry-After`, so a
+  caller cannot push the history's records out quickly (a full turnover
+  takes at least ten hours). Revocations are never limited.
 
 Each answer of the three account routes is the account's state, every
 source beside the approval:
@@ -411,11 +424,14 @@ source beside the approval:
 - An approval after a revocation or a lapse, or one that replaces a record
   still in force, moves that record to `history` (oldest first). Nothing is
   deleted except by account deletion and the 100-record bound.
-- A stored record that cannot be read (a damaged row) grants nothing. The
-  answer then has no `record` and says `"record_unreadable": true`. A
-  `DELETE` moves it to the history as stored, with the revocation's who,
-  when and why added, and so does a new approval (which must send `days`
-  or `no_end`). History entries that cannot be read, or a history that is
+- A stored record that cannot be read (a damaged row, or a stored value
+  that is not a map) grants nothing. The answer then has no `record` and
+  says `"record_unreadable": true`. A `DELETE` moves it to the history as
+  stored, with the revocation's who, when and why added (a value that is
+  not a map is kept under `stored`; an earlier revocation that cannot be
+  read is kept under `prior_removed_by`, `prior_removed_at` and
+  `prior_removal_reason`), and so does a new approval (which must send
+  `days` or `no_end`). History entries that cannot be read, or a history that is
   not a list, are left out of `history` and counted in
   `history_unreadable`; they are kept. Both fields appear only when set.
 - `sources`: whether each source grants now. `patreon` and `market` are
@@ -458,9 +474,13 @@ Otherwise (a server from before 0.70.0 ignores `days` and stores an
 approval with no end) it prints an error naming the `revoke` to run and
 exits with status 3. The command it prints is the full one, with
 `--client`, `--env-file` and `--base-url`, quoted for the shell. When the
-answer is a server error or never comes, the tool reads the account again
-and checks what was stored; when it cannot tell, it says to run `show` and
-exits with status 4. Approving without `--days` over an approval in force
+answer is a server error, never comes or is not a view, the tool reads
+the account again and looks for its own record: one that was not there
+before the request, written by its client with its ticket, wherever it is
+now (it never compares clocks). When it finds it, it checks the end as
+above. When it does not, or cannot read the account, it never says that
+nothing changed: the request may still be applied, so it says to run
+`show` and exits with status 4. A revocation is checked the same way. Approving without `--days` over an approval in force
 that has an end, or over an unreadable record, says so, then sends
 `no_end`. `revoke` revokes any record not yet revoked: in force, lapsed or
 unreadable. It never prints the client secret or the token.
@@ -704,15 +724,17 @@ approval attributes.
 does not read `expires_at`: every approval with a term holds until revoked
 again, and one that lapsed grants again. Before such a rollback, revoke
 every unrevoked approval with a term, lapsed ones included, or fix forward
-instead. No route lists them (`show` takes one handle); find them in the
-`credentials` table, read-only:
+instead. No route lists them (`show` takes one handle). Stop approving
+first (no approval with `days` between the scan and the rollback), then
+find them in the `credentials` table, read-only:
 
 ```bash
-aws dynamodb scan --table-name <credentials table> \
+aws dynamodb scan --table-name <credentials table> --consistent-read \
   --filter-expression 'attribute_exists(#a.#e) AND attribute_not_exists(#a.#r)' \
-  --projection-expression '#a.#h' \
+  --projection-expression 'user_id, #a.#h' \
   --expression-attribute-names '{"#a":"publishing_approval","#e":"expires_at","#r":"removed_at","#h":"handle"}'
 ```
 
-then run `revoke` for each handle it prints. After the rollback, an approval
+then run `revoke` for each handle it prints (a record without a handle is
+named by its `user_id`). After the rollback, an approval
 given with `--days` gets no end: the tool says so and exits with status 3.

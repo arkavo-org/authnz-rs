@@ -535,6 +535,9 @@ pub struct AppState {
     pub patreon_links: Arc<edge::AccountLimiter>,
     /// Refresh sessions per account ([`constants::REFRESH_SESSIONS_PER_HOUR`]).
     pub refresh_sessions: Arc<edge::AccountLimiter>,
+    /// Publishing approvals per account (`PUT …/publishing-approval`,
+    /// [`constants::APPROVALS_PER_ACCOUNT_PER_HOUR`]).
+    pub approval_grants: Arc<edge::AccountLimiter>,
     /// client_ids whose service CWTs may read owner-KAS routes and remove
     /// unregistered push tokens (`OWNER_KAS_RELAY_CLIENT_IDS`, #148): the
     /// relay's `owner-kas-relay` client. Empty ⇒ 403.
@@ -963,6 +966,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
         refresh_sessions: Arc::new(edge::AccountLimiter::per_hour(
             constants::REFRESH_SESSIONS_PER_HOUR,
+        )),
+        approval_grants: Arc::new(edge::AccountLimiter::per_hour(
+            constants::APPROVALS_PER_ACCOUNT_PER_HOUR,
         )),
         owner_kas_relay_client_ids: Arc::new(owner_kas_relay_client_ids),
         activity_owner_client_ids: Arc::new(activity_owner_client_ids),
@@ -3707,6 +3713,9 @@ pub(crate) mod test_helpers {
             )),
             refresh_sessions: Arc::new(crate::edge::AccountLimiter::per_hour(
                 crate::constants::REFRESH_SESSIONS_PER_HOUR,
+            )),
+            approval_grants: Arc::new(crate::edge::AccountLimiter::per_hour(
+                crate::constants::APPROVALS_PER_ACCOUNT_PER_HOUR,
             )),
             owner_kas_relay_client_ids: Arc::new(vec!["owner-kas-relay".into()]),
             activity_owner_client_ids: Arc::new(vec!["activity-kas".into()]),

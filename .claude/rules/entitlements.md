@@ -254,17 +254,25 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   on fields, approvals in one second with one term archived one record
   twice and lost another. The history is written whole: at
   `APPROVAL_HISTORY_MAX` (100) the oldest entries are dropped in the same
-  write (warn log), never refused; a history that is not a list becomes its
-  first entry. **A revocation is one write no approval can block**
-  (`attribute_exists(#a) AND attribute_not_exists(#a.#ra)`, `ALL_NEW`): it
+  write, never refused, each logged at **error** level as one
+  `audit publishing_approval_history outcome=dropped` line with who, when,
+  ticket and term (`dropped_line`, its only record from then on); a
+  history that is not a list becomes its first entry. Approvals are
+  limited per account (`APPROVALS_PER_ACCOUNT_PER_HOUR`, 10, `approval_grants`
+  in `AppState`, 429 `rate_limited`), so a full turnover takes ten hours;
+  revocations never are. **A revocation is one write no approval can block**
+  (`attribute_type(#a, M) AND attribute_not_exists(#a.#ra)`, `ALL_NEW`; a
+  stored value that is not a map fails it and is cleared, never a 500): it
   revokes whichever record is current, lapsed ones too; refused means none
   unrevoked was there at that moment, so `NotApproved`. A record that
   cannot be read never fails the read: the view says `record_unreadable`
   (`history_unreadable` counts the history's), it grants nothing, and a
   revocation (`UnreadableCleared`, the only path that retries,
   `REVOKE_ATTEMPTS`) or an approval moves it to the history as stored, the
-  revocation's fields added (`with_revocation`). Stress tests race each
-  path (`db/publishing_approval.rs`).
+  revocation's fields added (`with_revocation`; an earlier unreadable
+  revocation kept under `prior_*`). Stress tests race each path, and
+  `hooks::set_before_clear` (test only) makes the clearing lose its race
+  on demand (`db/publishing_approval.rs`).
   A repeat with no end over a holding record with no end keeps it
   (`AlreadyApproved`, 200); any other approval over a holding record
   replaces it (`Replaced`, 201). **The row is
@@ -276,8 +284,10 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
 - `scripts/publishing-approval.py` checks the `PUT`'s answer: with `--days`
   it must be 201 with `expires_at` = `granted_at` + days × 86,400, else an
   error with the full quoted `revoke` command and exit 3 (an older server
-  ignores `days`). A 5xx or no answer re-reads the account (exit 4 when it
-  cannot tell). `revoke` acts on any unrevoked record, lapsed and
+  ignores `days`). A 5xx, no answer or a body that is not a view re-reads
+  the account and finds its own record by comparing with the view read
+  before the request (`new_ours`, never a clock); not found or not
+  readable is exit 4, never "nothing changed". `revoke` acts on any unrevoked record, lapsed and
   unreadable included. Tested against a stub server by
   `scripts/test_publishing_approval.py` (CI). **A rollback past 0.70.0
   makes every dated approval endless and lapsed ones grant again**: revoke
