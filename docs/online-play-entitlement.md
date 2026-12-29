@@ -32,15 +32,20 @@ server reads it from a token minted for it alone
   peer certificate, #143): a lapsed pass must stop within the hour.
 - **A publishing suspension does not remove it.** The suspension is about
   publishing; the pass is paid network access.
-- **A market outage withholds only what the market would have granted.** A
-  mint always succeeds and keeps what the other sources grant. Two cases
-  differ for `GET /entities/arkavo:<uuid>`:
-  - a linked **membership claim** that cannot be checked, with no other
-    publishing source: 503 `market_unavailable`, as before (it must not
-    report an unknown publishing answer as "not entitled");
-  - a **subscription lookup** that fails: 200 without the online-play value.
-    No decision path reads the pass from `/entities`, and the lookup runs
-    for every account, so an outage must not fail that route for everyone.
+- **A market outage withholds what the market would have granted**: the
+  pass, and the publishing a lifetime membership grants. A mint always
+  succeeds and keeps what the other sources grant. For `GET
+  /entities/arkavo:<uuid>`, with no other publishing source:
+  - a linked **membership claim** that cannot be checked: 503
+    `market_unavailable` (it must not report an unknown publishing answer
+    as "not entitled");
+  - an account lookup that answers `409 unconfirmed`, or fails for an
+    account whose last answer in this identity process was `lifetime`: 503
+    `market_unavailable` too, so a resolver keeps its last answer. A
+    restart forgets the last answers;
+  - any other failed lookup: 200 without the market's values. The lookup
+    runs for every account, so an outage must not fail that route for
+    everyone; no decision path reads the pass from `/entities`.
 - `GET /entities/arkavo:<uuid>` lists it while it holds, because a person's
   entity is the live view of a fresh mint.
 
@@ -110,7 +115,9 @@ The account id is the bare lowercase UUID, never the `arkavo:` OIDC `sub`.
 | `200` with a claim that verifies, `tier` `online-play` | grants online play |
 | `200` with a claim that verifies, `tier` `lifetime` (0.71.0) | grants online play and publishing: a lifetime membership the market holds for the account |
 | `404` | grants nothing: no term covers now |
-| `200` with a claim that does not verify, `401`, `429`, `5xx`, a redirect, a timeout, a network error | a failure: grants nothing, and is never taken for "none" |
+| `409 {"error":"unconfirmed"}` (0.71.0) | this account's purchase cannot be confirmed right now: grants nothing, publishing is unknown for the account (`GET /entities` 503), and every other account is still asked |
+| `200` with a claim that does not verify, any other `409` | this account's failure: grants nothing, never "none", and every other account is still asked |
+| `401`, `429`, `5xx`, a redirect, a timeout, a network error | an outage: grants nothing, never "none", and stops lookups for every account for 60 seconds |
 
 A claim verifies when it is signed by a pinned claim key (`alg` ES256, `typ`
 JWT), its `iss` is `MARKET_ISSUER`, its `aud` is `OIDC_ISSUER`, its `sub` is
@@ -128,10 +135,12 @@ How the lookup is kept from slowing sign-in or hiding a payment:
 - **Cache**, per account, in process: an answer (`200` or `404`) 5 minutes, a
   failure 60 seconds.
 - **Circuit breaker.** After an outage (no response, a timeout, any status
-  but 200 or 404, a body that is not the answer) no account is asked for 60
-  seconds, then one mint probes. A `200` whose claim does not verify is that
-  account's failure alone: it is cached for that account and the breaker
-  stays closed. Meanwhile the answer is unknown for accounts with
+  but 200, 404 or 409, a body that is not the answer) no account is asked
+  for 60 seconds, then one mint probes. A `200` whose claim does not verify,
+  and any `409`, is that account's failure alone: it is cached for that
+  account and the breaker stays closed. **The market answers one account's
+  fault with `409 unconfirmed`, never with a 5xx**, which would withhold
+  every lifetime holder's publishing for a minute. Meanwhile the answer is unknown for accounts with
   nothing cached, and a cached "active" still grants. An outage costs one
   3-second deadline a minute, not one per sign-in.
 - **A renewal rechecks a cached "none".** `POST /session/refresh`, a passkey

@@ -365,6 +365,11 @@ fn a_claim_verifies_only_when_every_check_passes() {
             ClaimError::UnknownTier,
         ),
         (
+            "names an account",
+            sign(&k, &h, &p(json!({"sub": Uuid::new_v4().to_string()}))),
+            ClaimError::NamesAccount,
+        ),
+        (
             "no livemode",
             sign(&k, &h, &p(json!({"livemode": null}))),
             ClaimError::Malformed,

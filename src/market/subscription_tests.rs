@@ -195,10 +195,26 @@ fn a_test_mode_answer_verifies_only_while_test_mode_is_on() {
         verify_answer(&cfg, &claim, &account),
         Err(ClaimError::TestMode)
     );
+    let lifetime = sign(
+        &key,
+        &payload(
+            &cfg,
+            &account,
+            json!({ "livemode": false, "tier": "lifetime" }),
+        ),
+    );
+    assert_eq!(
+        verify_answer(&cfg, &lifetime, &account),
+        Err(ClaimError::TestMode)
+    );
     cfg.accept_test_mode = true;
     assert_eq!(
         verify_answer(&cfg, &claim, &account),
         Ok(Subscription::Active)
+    );
+    assert_eq!(
+        verify_answer(&cfg, &lifetime, &account),
+        Ok(Subscription::Lifetime)
     );
 }
 
@@ -256,19 +272,22 @@ fn membership_claims_and_lookup_answers_are_not_interchangeable() {
         verify_claim(&cfg, &answer, &id),
         Err(ClaimError::WrongPurchase)
     );
-    // With a `jti` added it still is not a membership tier.
-    let with_jti = sign(
-        &key,
-        &payload(
-            &cfg,
-            &account,
-            json!({ "jti": format!("market#{}", id.as_str()) }),
-        ),
-    );
-    assert_eq!(
-        verify_claim(&cfg, &with_jti, &id),
-        Err(ClaimError::UnknownTier)
-    );
+    // With a `jti` added, an answer names an account, so it never links.
+    for tier in ["online-play", "lifetime"] {
+        let with_jti = sign(
+            &key,
+            &payload(
+                &cfg,
+                &account,
+                json!({ "jti": format!("market#{}", id.as_str()), "tier": tier }),
+            ),
+        );
+        assert_eq!(
+            verify_claim(&cfg, &with_jti, &id),
+            Err(ClaimError::NamesAccount),
+            "{tier}"
+        );
+    }
 }
 
 // --------- A local market ---------
@@ -281,6 +300,8 @@ enum Answer {
     Body(String),
     /// This status.
     Status(u16),
+    /// This status with this JSON body.
+    Json(u16, Value),
     Redirect,
     /// Never answers within the deadline.
     Slow,
@@ -328,6 +349,9 @@ async fn lookup_route(
         .into_response(),
         Some(Answer::Body(b)) => b.into_response(),
         Some(Answer::Status(s)) => StatusCode::from_u16(s).unwrap().into_response(),
+        Some(Answer::Json(s, body)) => {
+            (StatusCode::from_u16(s).unwrap(), Json(body)).into_response()
+        }
         Some(Answer::Redirect) => {
             (StatusCode::FOUND, [("location", "/subscriptions/x")]).into_response()
         }
@@ -467,6 +491,15 @@ async fn market_answers_map_to_subscriptions() {
         (h.with(Answer::Status(500)), Subscription::Unavailable),
         (h.with(Answer::Status(503)), Subscription::Unavailable),
         (h.with(Answer::Status(410)), Subscription::Unavailable),
+        (
+            h.with(Answer::Json(409, json!({ "error": "unconfirmed" }))),
+            Subscription::Unconfirmed,
+        ),
+        (
+            h.with(Answer::Json(409, json!({ "error": "conflict" }))),
+            Subscription::Unavailable,
+        ),
+        (h.with(Answer::Status(409)), Subscription::Unavailable),
         (h.with(Answer::Redirect), Subscription::Unavailable),
         // A 200 that does not verify is a failure, never "none".
         (unpinned, Subscription::Unavailable),
@@ -533,6 +566,116 @@ async fn a_lifetime_answer_is_cached_and_a_refund_ends_it() {
     assert_eq!(
         h.source.subscription(&account, false).await,
         Subscription::None
+    );
+}
+
+/// A lifetime answer is cached for the answer window and no longer; a
+/// failure, an unconfirmed purchase included, only briefly.
+#[test]
+fn a_lifetime_answer_is_cached_five_minutes_and_no_longer() {
+    assert_eq!(MARKET_CACHE_TTL_SECONDS, 300);
+    let lookup = SubscriptionLookup::new(LookupToken::parse(Some(&token_text())).unwrap().unwrap());
+    let (account, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let t0 = 1_800_000_000;
+    lookup.record(&account, Subscription::Lifetime, t0, 1);
+    assert_eq!(
+        lookup.cached(&account, t0 + MARKET_CACHE_TTL_SECONDS - 1),
+        Some(Subscription::Lifetime)
+    );
+    assert_eq!(lookup.cached(&account, t0 + MARKET_CACHE_TTL_SECONDS), None);
+    lookup.record(&other, Subscription::Unconfirmed, t0, 2);
+    assert_eq!(
+        lookup.cached(&other, t0 + MARKET_FAILURE_CACHE_TTL_SECONDS - 1),
+        Some(Subscription::Unconfirmed)
+    );
+    assert_eq!(
+        lookup.cached(&other, t0 + MARKET_FAILURE_CACHE_TTL_SECONDS),
+        None
+    );
+}
+
+/// "This account's purchase cannot be confirmed now" is that account's
+/// failure alone: it grants nothing, reads as unknown, and every other
+/// account is still asked.
+#[tokio::test]
+async fn an_unconfirmed_purchase_is_that_accounts_failure_alone() {
+    let h = Harness::new().await;
+    let unconfirmed = h.with(Answer::Json(409, json!({ "error": "unconfirmed" })));
+    assert_eq!(
+        h.source.subscription(&unconfirmed, false).await,
+        Subscription::Unconfirmed
+    );
+    assert!(!h.breaker_open());
+    let other = h.subscriber();
+    assert_eq!(
+        h.source.subscription(&other, false).await,
+        Subscription::Active
+    );
+    // Cached as a failure: not asked again within its window.
+    let asked = h.hits();
+    assert_eq!(
+        h.source.subscription(&unconfirmed, false).await,
+        Subscription::Unconfirmed
+    );
+    assert_eq!(h.hits(), asked);
+}
+
+/// While the market cannot answer, an account whose last answer was
+/// lifetime reads as unconfirmed, never as "none"; one whose last answer
+/// was "none", or that was never asked, reads as unavailable. A later
+/// "none" ends it.
+#[tokio::test]
+async fn a_lifetime_holder_is_unconfirmed_while_the_market_is_down() {
+    let h = Harness::new().await;
+    let holder = Uuid::new_v4();
+    h.answer(
+        &holder,
+        Answer::Active(h.claim(&holder, json!({ "tier": "lifetime" }))),
+    );
+    let without = Uuid::new_v4();
+    assert_eq!(
+        h.source.subscription(&holder, false).await,
+        Subscription::Lifetime
+    );
+    assert_eq!(
+        h.source.subscription(&without, false).await,
+        Subscription::None
+    );
+    h.expire(&holder);
+    h.expire(&without);
+    h.answer(&holder, Answer::Status(503));
+    assert_eq!(
+        h.source.subscription(&holder, false).await,
+        Subscription::Unconfirmed
+    );
+    assert!(h.breaker_open());
+    // Breaker open: neither is asked.
+    assert_eq!(
+        h.source.subscription(&without, false).await,
+        Subscription::Unavailable
+    );
+    assert_eq!(
+        h.source.subscription(&Uuid::new_v4(), false).await,
+        Subscription::Unavailable
+    );
+    // A cached failure, still unconfirmed for the holder.
+    assert_eq!(
+        h.source.subscription(&holder, false).await,
+        Subscription::Unconfirmed
+    );
+    // A refund: the market answers 404, and the next outage is no unknown.
+    h.close_breaker();
+    h.expire(&holder);
+    h.answer(&holder, Answer::Status(404));
+    assert_eq!(
+        h.source.subscription(&holder, false).await,
+        Subscription::None
+    );
+    h.expire(&holder);
+    h.answer(&holder, Answer::Status(503));
+    assert_eq!(
+        h.source.subscription(&holder, false).await,
+        Subscription::Unavailable
     );
 }
 
@@ -1046,11 +1189,12 @@ async fn a_publishing_suspension_keeps_the_term() {
     );
 }
 
-/// An outage withholds the pass and nothing else: the mint goes on, and
-/// `GET /entities` (which answers 5xx for an unknown publishing answer) is
-/// not failed by it.
+/// For an account the market never said holds a purchase, an outage
+/// withholds what the lookup could grant and is no unknown: the mint goes
+/// on, and `GET /entities` (which answers 5xx for an unknown publishing
+/// answer) is not failed by it.
 #[tokio::test]
-async fn a_market_outage_withholds_only_the_pass() {
+async fn a_market_outage_is_no_unknown_for_an_account_without_a_purchase() {
     let Some(f) = MintFixture::new().await else {
         return;
     };
@@ -1088,7 +1232,8 @@ async fn a_renewal_sees_a_term_paid_since_the_last_mint() {
                 .entitlements
         }
     };
-    let load = |recheck| crate::publishing::load_sources(&f.state, Some(account), None, recheck);
+    let load =
+        |recheck| crate::publishing::load_sources(&f.state, Some(account), None, recheck, true);
     assert!(pass(load(false).await.unwrap()).await.is_empty());
     f.subscribe(&account);
     // An ordinary mint within the cache window still says no.
@@ -1177,4 +1322,80 @@ async fn an_app_store_pass_is_asked_about_only_for_publishing_and_grants_once() 
         vec![ENTITLEMENT_ONLINE_PLAY.to_string()]
     );
     assert_eq!(f.h.hits(), 1, "nothing left to decide: no lookup");
+
+    // A caller that reads only online play (a game token) does not ask the
+    // market for publishing when the pass grants online play.
+    let gamer = f.user().await;
+    f.subscribe(&gamer);
+    with_pass(gamer).await;
+    let sources = crate::publishing::load_sources(&f.state, Some(gamer), None, true, false)
+        .await
+        .unwrap();
+    let derived = crate::publishing::derive(&f.state, Some(gamer), None, sources)
+        .await
+        .unwrap();
+    assert_eq!(
+        derived.entitlements,
+        vec![ENTITLEMENT_ONLINE_PLAY.to_string()]
+    );
+    assert_eq!(f.h.hits(), 1, "publishing not wanted: no lookup");
+}
+
+/// An account the market says (or last said) holds a lifetime membership
+/// gets no publishing while it cannot be confirmed, and `GET /entities`
+/// answers it as unknown (503), so a resolver keeps its last answer.
+#[tokio::test]
+async fn an_unconfirmed_lifetime_is_unknown_to_entities() {
+    let Some(f) = MintFixture::new().await else {
+        return;
+    };
+    let lifetime =
+        |account: &Uuid| Answer::Active(f.h.claim(account, json!({ "tier": "lifetime" })));
+    let unconfirmed = f.user().await;
+    f.h.answer(
+        &unconfirmed,
+        Answer::Json(409, json!({ "error": "unconfirmed" })),
+    );
+    assert!(f.derived(unconfirmed).await.is_empty());
+    assert!(matches!(
+        crate::publishing::try_derived_entitlements(&f.state, Some(unconfirmed), None).await,
+        Err(crate::publishing::DeriveError::MarketUnavailable)
+    ));
+
+    let holder = f.user().await;
+    f.h.answer(&holder, lifetime(&holder));
+    assert_eq!(
+        f.derived(holder).await,
+        vec![
+            ENTITLEMENT_CREATOR_PUBLISH.to_string(),
+            ENTITLEMENT_ONLINE_PLAY.to_string()
+        ]
+    );
+    // The state's own source holds the cache: end the answer there.
+    f.state
+        .market
+        .as_ref()
+        .as_ref()
+        .unwrap()
+        .subscriptions
+        .as_ref()
+        .unwrap()
+        .cache
+        .lock()
+        .unwrap()
+        .remove(&holder);
+    f.h.answer(&holder, Answer::Status(503));
+    assert!(f.derived(holder).await.is_empty());
+    assert!(matches!(
+        crate::publishing::try_derived_entitlements(&f.state, Some(holder), None).await,
+        Err(crate::publishing::DeriveError::MarketUnavailable)
+    ));
+    // A suspension decides first: no unknown.
+    f.suspend(&holder).await;
+    assert!(
+        crate::publishing::try_derived_entitlements(&f.state, Some(holder), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

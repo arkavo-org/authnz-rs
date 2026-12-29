@@ -2928,7 +2928,13 @@ async fn user_claims(
                 None => None,
             }
         },
-        crate::publishing::load_sources(app_state, user_id, user.publishing.as_ref(), recheck),
+        crate::publishing::load_sources(
+            app_state,
+            user_id,
+            user.publishing.as_ref(),
+            recheck,
+            true
+        ),
     );
     let publish = match sources {
         // What was granted stands even when the market could not answer: an

@@ -20,7 +20,10 @@
 //!   anything else (malformed, unknown, retired, a deleted account), with
 //!   the same body and never sooner than
 //!   [`MARKET_ACCOUNT_NOT_FOUND_MIN_MILLIS`] after the request arrived, so
-//!   neither the body nor the time tells the cases apart.
+//!   neither the body nor the time tells the cases apart. A path that is
+//!   not a handle at all (not UTF-8) is one of those cases. `503
+//!   {"error":"unavailable"}` when the store cannot be read, never `404`:
+//!   the market must not take a storage fault for "no such account".
 //! - **Limit**: at most [`MARKET_ACCOUNT_LOOKUPS_PER_MINUTE`] answers a
 //!   minute in all (429 with `Retry-After`), counted after the secret is
 //!   checked: a circuit breaker, since the market limits its own callers.
@@ -29,6 +32,7 @@
 use crate::AppState;
 use crate::constants::{MARKET_ACCOUNT_LOOKUPS_PER_MINUTE, MARKET_ACCOUNT_NOT_FOUND_MIN_MILLIS};
 use axum::Json;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -145,7 +149,7 @@ fn refuse(status: StatusCode, error: &'static str) -> Response {
 pub(crate) async fn account_handler(
     Extension(app_state): Extension<AppState>,
     headers: HeaderMap,
-    Path(handle): Path<String>,
+    handle: Result<Path<String>, PathRejection>,
 ) -> Response {
     let arrived = Instant::now();
     let Some(lookups) = app_state
@@ -166,7 +170,13 @@ pub(crate) async fn account_handler(
             .insert(axum::http::header::RETRY_AFTER, retry_after.into());
         return response;
     }
-    match live_owner(&app_state, &handle).await {
+    // Checked only now, after the secret and the limit, and answered as any
+    // other handle that names no account.
+    let found = match handle {
+        Ok(Path(handle)) => live_owner(&app_state, &handle).await,
+        Err(_) => Ok(None),
+    };
+    match found {
         Ok(Some(account_id)) => Json(Found { account_id }).into_response(),
         Ok(None) => {
             tokio::time::sleep_until(

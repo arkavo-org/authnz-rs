@@ -1335,3 +1335,37 @@ async fn each_conflict_carries_its_code() {
         assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
 }
+
+/// The view's `market` source: a lifetime answer is shown, a prepaid term
+/// is not publishing, a lookup that failed is never "no", and a link check
+/// that failed does not hide a lifetime answer.
+#[test]
+fn the_market_source_reads_both_market_answers() {
+    use crate::market::MarketGrant;
+    use crate::market::subscription::Subscription as S;
+    let publish = || MarketGrant::Granted(vec![ENTITLEMENT_CREATOR_PUBLISH.to_string()]);
+    let play = || MarketGrant::Granted(vec![crate::constants::ENTITLEMENT_ONLINE_PLAY.to_string()]);
+    let cases = [
+        (MarketGrant::NotGranted, S::Lifetime, Some(true)),
+        (MarketGrant::NotGranted, S::Active, Some(false)),
+        (MarketGrant::NotGranted, S::None, Some(false)),
+        (MarketGrant::NotGranted, S::Unavailable, None),
+        (MarketGrant::NotGranted, S::Unconfirmed, None),
+        (MarketGrant::Unavailable, S::Lifetime, Some(true)),
+        (MarketGrant::Unavailable, S::None, None),
+        (MarketGrant::Unavailable, S::Active, None),
+        (publish(), S::Unavailable, Some(true)),
+        (publish(), S::None, Some(true)),
+        (play(), S::None, Some(false)),
+        (play(), S::Active, Some(false)),
+        (play(), S::Unavailable, None),
+        (play(), S::Lifetime, Some(true)),
+    ];
+    for (linked, answered, expected) in cases {
+        assert_eq!(
+            super::market_view(&linked, answered),
+            expected,
+            "{linked:?} / {answered:?}"
+        );
+    }
+}

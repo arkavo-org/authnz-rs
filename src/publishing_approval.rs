@@ -387,29 +387,12 @@ async fn view(
         Some(source) => {
             let linked = async {
                 if state.market_links.is_empty() {
-                    return Some(false);
+                    return MarketGrant::NotGranted;
                 }
-                match source.grant(&state.market_links).await {
-                    MarketGrant::Granted(fqns) => Some(
-                        fqns.iter()
-                            .any(|e| e == crate::constants::ENTITLEMENT_CREATOR_PUBLISH),
-                    ),
-                    MarketGrant::NotGranted => Some(false),
-                    MarketGrant::Unavailable => None,
-                }
+                source.grant(&state.market_links).await
             };
-            let answered = async {
-                match source.subscription(&user_id, false).await {
-                    Subscription::Lifetime => Some(true),
-                    Subscription::Active | Subscription::None => Some(false),
-                    Subscription::Unavailable => None,
-                }
-            };
-            match tokio::join!(linked, answered) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            }
+            let (linked, answered) = tokio::join!(linked, source.subscription(&user_id, false));
+            market_view(&linked, answered)
         }
         None => Some(false),
     };
@@ -582,6 +565,31 @@ pub async fn delete_publishing_approval(
         ApprovalRevocation::UserNotFound => return Err(ApprovalError::UserNotFound),
     }
     Ok(Json(view(&app_state, &patreon, user_id).await?))
+}
+
+/// The view's `market` source: whether a linked membership or the lookup's
+/// answer grants publishing. Either is enough (`Some(true)`); while neither
+/// does, one that could not be asked leaves it unknown (`None`). A prepaid
+/// term grants online play only.
+fn market_view(linked: &MarketGrant, answered: Subscription) -> Option<bool> {
+    let linked = match linked {
+        MarketGrant::Granted(fqns) => Some(
+            fqns.iter()
+                .any(|e| e == crate::constants::ENTITLEMENT_CREATOR_PUBLISH),
+        ),
+        MarketGrant::NotGranted => Some(false),
+        MarketGrant::Unavailable => None,
+    };
+    let answered = match answered {
+        Subscription::Lifetime => Some(true),
+        Subscription::Active | Subscription::None => Some(false),
+        Subscription::Unavailable | Subscription::Unconfirmed => None,
+    };
+    match (linked, answered) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 
 /// `GET /admin/users/:id/publishing-approval`: the approval, its history,

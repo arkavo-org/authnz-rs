@@ -203,11 +203,14 @@ pub(crate) enum Sources {
 /// `recheck`: this mint is a renewal, which may
 /// ask again about a subscription cached as "none". `known` is the state this
 /// mint already read with the account row; without it the row is read here.
+/// `publishing_wanted`: false when the caller reads only online play (a game
+/// token), so the market is not asked only to decide publishing.
 pub(crate) async fn load_sources(
     app_state: &AppState,
     user_id: Option<Uuid>,
     known: Option<&PublishingState>,
     recheck: bool,
+    publishing_wanted: bool,
 ) -> Result<Sources, DeriveError> {
     let nothing = |state| Sources::Read {
         state,
@@ -241,7 +244,8 @@ pub(crate) async fn load_sources(
     // membership already grants it, or a suspension withholds it whatever
     // the market says) and online play (unless an App Store pass already
     // grants it): the lifetime tier grants both.
-    let publish_open = !publish_granted
+    let publish_open = publishing_wanted
+        && !publish_granted
         && state.suspension.is_none()
         && !(approvals_on(app_state) && state.approved_at(now));
     let claims = async {
@@ -336,7 +340,7 @@ pub(crate) async fn try_derived_from(
     snap: Option<&ArkavoPatreon>,
     known: Option<&PublishingState>,
 ) -> Result<Vec<String>, DeriveError> {
-    let sources = load_sources(app_state, user_id, known, false).await?;
+    let sources = load_sources(app_state, user_id, known, false, true).await?;
     derive(app_state, user_id, snap, sources).await?.complete()
 }
 
@@ -346,9 +350,11 @@ pub(crate) struct Derived {
     /// The entitlements granted. Each was decided on its own path, so this
     /// is right whatever `market_unavailable` says.
     pub entitlements: Vec<String>,
-    /// A linked market purchase could not be checked and no other source
-    /// grants publishing, so whether the account may publish is unknown.
-    /// A mint goes without it; `GET /entities` answers 503.
+    /// A linked market purchase could not be checked, or the lookup could
+    /// not confirm a lifetime membership ([`Subscription::Unconfirmed`]),
+    /// and no other source grants publishing, so whether the account may
+    /// publish is unknown. A mint goes without it; `GET /entities` answers
+    /// 503.
     pub market_unavailable: bool,
 }
 
@@ -464,6 +470,9 @@ fn market_grants(market: &MarketGrant, fqn: &str) -> bool {
 /// linked purchase, is not `market_unavailable`: the lookup is asked for
 /// every account, so an outage must not turn every account without a
 /// purchase into an unknown. It fails closed, as the online-play pass does.
+/// The exception is [`Subscription::Unconfirmed`]: the market said, or
+/// last said, that this account holds a lifetime membership, so its answer
+/// is unknown, as a linked purchase's is.
 #[allow(clippy::too_many_arguments)]
 fn publishing(
     user_id: &Uuid,
@@ -495,7 +504,8 @@ fn publishing(
     if !patreon_ok && !app_store_ok && !market_ok && !approval_ok {
         return Derived {
             entitlements: Vec::new(),
-            market_unavailable: *market == MarketGrant::Unavailable,
+            market_unavailable: *market == MarketGrant::Unavailable
+                || subscription == Subscription::Unconfirmed,
         };
     }
     if let Some(cfg) = app_store_cfg.filter(|_| app_store_ok) {
@@ -517,8 +527,11 @@ fn publishing(
 /// it, and a publishing suspension does not remove it: the suspension is
 /// about publishing, the pass is paid network access.
 ///
-/// A market that could not answer grants nothing and is not an error: an
-/// outage withholds only the pass, at a mint and in `GET /entities` alike.
+/// A market that could not answer grants nothing here and is not an error:
+/// an outage withholds the pass, at a mint and in `GET /entities` alike.
+/// It also withholds a lifetime membership's publishing, which the
+/// publishing path reports as unknown for an account the market said holds
+/// one ([`Subscription::Unconfirmed`]).
 fn online_play(
     user_id: &Uuid,
     app_store_cfg: Option<&crate::app_store::AppStoreConfig>,

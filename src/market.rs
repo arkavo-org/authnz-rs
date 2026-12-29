@@ -361,6 +361,10 @@ pub(crate) enum ClaimError {
     WrongPurchase,
     #[error("names another account")]
     WrongAccount,
+    /// A membership claim names no account: one that does (`sub`) is an
+    /// account lookup's answer, never a purchase to link.
+    #[error("a membership claim names no account")]
+    NamesAccount,
     #[error("unknown tier")]
     UnknownTier,
     #[error("livemode disagrees with the purchase id")]
@@ -444,6 +448,11 @@ pub(crate) fn verify_claim(
         |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).map(str::to_owned);
     if text(&payload, "jti") != Some(expected.jti()) {
         return Err(ClaimError::WrongPurchase);
+    }
+    // A second barrier beside the `jti`: an answer about an account is never
+    // linked as a purchase to another one.
+    if payload.contains_key("sub") {
+        return Err(ClaimError::NamesAccount);
     }
     let tier = text(&payload, "tier")
         .as_deref()
@@ -577,6 +586,32 @@ impl MarketSource {
         self
     }
 
+    /// `GET /market/accounts/:handle` as `MARKET_ACCOUNT_TOKEN` (`raw`)
+    /// sets it: on with a usable secret that is neither of the other two,
+    /// off otherwise. The state is printed at startup whatever the log
+    /// filter; a value is never printed.
+    fn with_account_secret(
+        self,
+        raw: Option<&str>,
+        lookup: Option<&str>,
+        deletion: Option<&str>,
+    ) -> Self {
+        match account::AccountToken::parse(raw, lookup, deletion) {
+            Ok(Some(token)) => {
+                println!("Market account lookups: ENABLED (GET /market/accounts/:handle)");
+                self.with_account_token(token)
+            }
+            Ok(None) => {
+                println!("Market account lookups: DISABLED (MARKET_ACCOUNT_TOKEN unset)");
+                self
+            }
+            Err(reason) => {
+                error!("market account lookups DISABLED: {reason}");
+                self
+            }
+        }
+    }
+
     /// Turn the subscription lookup on, with the market's shared secret.
     pub fn with_lookup_token(mut self, token: subscription::LookupToken) -> Self {
         self.subscriptions = Some(subscription::SubscriptionLookup::new(token));
@@ -601,33 +636,29 @@ impl MarketSource {
 
     /// Read the configuration from the environment; `None` when it is off.
     pub fn from_env(audience: &str) -> Option<Self> {
-        let config = MarketConfig::from_env(audience)?;
         // Read and parsed here so the value never passes through a type
         // that can be printed.
         let lookup_raw = std::env::var("MARKET_LOOKUP_TOKEN").ok();
         let deletion_raw = std::env::var("MARKET_DELETION_TOKEN").ok();
         let account_raw = std::env::var("MARKET_ACCOUNT_TOKEN").ok();
+        let Some(config) = MarketConfig::from_env(audience) else {
+            if account_raw.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                error!(
+                    "market account lookups DISABLED: MARKET_ACCOUNT_TOKEN is set but market \
+                     purchases are off (MARKET_ISSUER and MARKET_CLAIM_KEYS_PATH)"
+                );
+            }
+            return None;
+        };
         let token = subscription::LookupToken::parse(lookup_raw.as_deref());
         let deletion =
             deletion::DeletionToken::parse(deletion_raw.as_deref(), lookup_raw.as_deref());
-        let accounts = account::AccountToken::parse(
-            account_raw.as_deref(),
-            lookup_raw.as_deref(),
-            deletion_raw.as_deref(),
-        );
-        let source = Self::new(config).map(|source| match accounts {
-            Ok(Some(token)) => {
-                info!("market account lookups ENABLED: GET /market/accounts/:handle answers");
-                source.with_account_token(token)
-            }
-            Ok(None) => {
-                info!("market account lookups DISABLED: MARKET_ACCOUNT_TOKEN unset");
-                source
-            }
-            Err(reason) => {
-                error!("market account lookups DISABLED: {reason}");
-                source
-            }
+        let source = Self::new(config).map(|source| {
+            source.with_account_secret(
+                account_raw.as_deref(),
+                lookup_raw.as_deref(),
+                deletion_raw.as_deref(),
+            )
         });
         let source = source.map(|source| match deletion {
             Ok(Some(token)) => {
