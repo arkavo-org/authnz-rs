@@ -432,7 +432,9 @@ command-line tool is `scripts/publishing-approval.py` (below).
 - At most 10 approvals (`PUT`s that reach the store) per account per hour:
   past that `429 {"error": "rate_limited"}` with `Retry-After`, so a
   caller cannot push the history's records out quickly (a full turnover
-  takes at least ten hours). Revocations are never limited.
+  takes at least ten hours). Revocations are never limited. The count is
+  kept in the server process: a restart starts it again, and each process
+  of a deployment counts its own.
 
 Each answer of the three account routes is the account's state, every
 source beside the approval:
