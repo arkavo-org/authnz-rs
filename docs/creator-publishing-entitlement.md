@@ -335,7 +335,7 @@ command-line tool is `scripts/publishing-approval.py` (below).
 | Request | Body | Answers |
 |---|---|---|
 | `GET /admin/handles/:handle` | none | `200 {handle, user_id}`; `404` for a handle nobody holds, a retired one or one without an owner; `400` for a value that is not a handle |
-| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true, "days": 90}`; `days` optional, or `"no_end": true` in its place | `201` approved, also when it replaces an approval still in force (an extension, or a change to or from no end); `200` already approved with no end and no `days` given (the first record is kept and returned); `409` the approval in force has an end and the request sends neither `days` nor `no_end` (nothing is written) |
+| `PUT /admin/users/:id/publishing-approval` | `{"handle": "…", "reason": "…", "adult_confirmed": true, "days": 90}`; `days` optional, or `"no_end": true` in its place | `201` approved, also when it replaces an approval still in force (an extension, or a change to or from no end); `200` already approved with no end and no `days` given (the first record is kept and returned); `409` with a code, below (nothing is written) |
 | `DELETE /admin/users/:id/publishing-approval` | `{"reason": "…"}` | `200`, whether or not the account was approved |
 | `GET /admin/users/:id/publishing-approval` | none | `200` |
 
@@ -361,11 +361,22 @@ command-line tool is `scripts/publishing-approval.py` (below).
   `400`. It says that no end is meant; it is needed only over an approval in
   force that has one.
 - Any other field, in the `PUT` or the `DELETE`, is refused with `422`: a
-  misspelt `days` never stores an approval without an end.
-- An account that doesn't exist or was deleted is `404`. A concurrent change
-  is `409`; retry. So is a change that would make the history longer than
-  100 records (nothing is written; a revocation adds none, so it still
-  works).
+  misspelt `days` never stores an approval without an end. The caller is
+  checked first: without a valid token the answer is `401`, whatever the
+  body.
+- An account that doesn't exist or was deleted is `404`.
+- Each `409` writes nothing and says why in
+  `{"error": "<code>", "message": "…"}`:
+
+  | `error` | When | What to do |
+  |---|---|---|
+  | `end_in_force` | `PUT` with neither `days` nor `no_end` over an approval in force that has an end | send `days` for a new end, or `no_end: true` to remove it |
+  | `record_unreadable` | `PUT` with neither `days` nor `no_end` over a stored record that cannot be read (it may have had an end) | the same |
+  | `changed_concurrently` | the record changed while the request was being written | read the account again, then retry |
+
+- The history keeps the newest 100 records. A change that would add one
+  past that drops the oldest in the same write (a warning in the log), so
+  no approval or revocation is ever refused for it.
 
 Each answer of the three account routes is the account's state, every
 source beside the approval:
@@ -393,16 +404,20 @@ source beside the approval:
 - `expires_at` is present only on an approval with a term (here 90 days).
 - A revocation adds `removed_by`, `removed_at` and `removal_reason` to
   `record` and sets `approved` to `false`. A record past its `expires_at`
-  has `approved` `false` too, with no removal fields: it lapsed. It needs no
-  revocation, and the tool leaves it; a `DELETE` still records one on it.
+  has `approved` `false` too, with no removal fields: it lapsed. A
+  `DELETE` revokes a lapsed record like one in force, so it shows who
+  closed it. A revocation is one write that a concurrent approval cannot
+  make fail: it revokes whichever record is current.
+- An approval after a revocation or a lapse, or one that replaces a record
+  still in force, moves that record to `history` (oldest first). Nothing is
+  deleted except by account deletion and the 100-record bound.
 - A stored record that cannot be read (a damaged row) grants nothing. The
-  answer then has no `record` and says `"record_unreadable": true`; a
-  `DELETE` moves it to the history as stored, and so does a new approval.
-  History records that cannot be read are left out of `history` and
-  counted in `history_unreadable`. Both fields appear only when set. An approval
-  after a revocation or a lapse, or one that replaces a record still in
-  force, moves that record to `history` (oldest first). Nothing is deleted
-  except by account deletion.
+  answer then has no `record` and says `"record_unreadable": true`. A
+  `DELETE` moves it to the history as stored, with the revocation's who,
+  when and why added, and so does a new approval (which must send `days`
+  or `no_end`). History entries that cannot be read, or a history that is
+  not a list, are left out of `history` and counted in
+  `history_unreadable`; they are kept. Both fields appear only when set.
 - `sources`: whether each source grants now. `patreon` and `market` are
   `null` when Patreon or the market could not be asked. `publishing` is what
   a token minted now carries: `false` while suspended, `null` when no source
@@ -441,11 +456,14 @@ After an approval the tool checks the answer: with `--days` it must be
 `201` with `expires_at` exactly `days` × 86,400 seconds after `granted_at`.
 Otherwise (a server from before 0.70.0 ignores `days` and stores an
 approval with no end) it prints an error naming the `revoke` to run and
-exits with status 3. Approving without `--days` over an approval in force
-that has an end says that the end is removed, then sends `no_end`.
-`revoke` revokes an approval in force or an unreadable record; a lapsed
-approval is left as it is. It never prints the client secret or the
-token.
+exits with status 3. The command it prints is the full one, with
+`--client`, `--env-file` and `--base-url`, quoted for the shell. When the
+answer is a server error or never comes, the tool reads the account again
+and checks what was stored; when it cannot tell, it says to run `show` and
+exits with status 4. Approving without `--days` over an approval in force
+that has an end, or over an unreadable record, says so, then sends
+`no_end`. `revoke` revokes any record not yet revoked: in force, lapsed or
+unreadable. It never prints the client secret or the token.
 
 ### Lapse timing
 
@@ -685,6 +703,16 @@ approval attributes.
 **Rolling back past 0.70.0 removes every term.** A binary from before 0.70.0
 does not read `expires_at`: every approval with a term holds until revoked
 again, and one that lapsed grants again. Before such a rollback, revoke
-every approval with a term (`show` lists the end of each), or fix forward
-instead. After it, an approval given with `--days` gets no end: the tool
-says so and exits with status 3.
+every unrevoked approval with a term, lapsed ones included, or fix forward
+instead. No route lists them (`show` takes one handle); find them in the
+`credentials` table, read-only:
+
+```bash
+aws dynamodb scan --table-name <credentials table> \
+  --filter-expression 'attribute_exists(#a.#e) AND attribute_not_exists(#a.#r)' \
+  --projection-expression '#a.#h' \
+  --expression-attribute-names '{"#a":"publishing_approval","#e":"expires_at","#r":"removed_at","#h":"handle"}'
+```
+
+then run `revoke` for each handle it prints. After the rollback, an approval
+given with `--days` gets no end: the tool says so and exits with status 3.

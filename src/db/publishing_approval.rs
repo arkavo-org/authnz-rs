@@ -21,7 +21,7 @@
 use super::agent_state::{classify, n, s};
 use super::{DynamoDBError, DynamoDBStore};
 use crate::constants::APPROVAL_HISTORY_MAX;
-use aws_sdk_dynamodb::types::AttributeValue;
+use aws_sdk_dynamodb::types::{AttributeValue, ReturnValue};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -116,10 +116,10 @@ pub enum ApprovalGrant {
     /// one has none without saying so (`remove_end`), which would make it
     /// endless. The record in force is returned.
     WouldRemoveEnd(ApprovalRecord),
-    /// Nothing was written: the history holds
-    /// [`APPROVAL_HISTORY_MAX`](crate::constants::APPROVAL_HISTORY_MAX)
-    /// records, and another would make the row grow without bound.
-    HistoryFull,
+    /// Nothing was written: the stored record cannot be read, so whether
+    /// it has an end is unknown, and this approval has none without saying
+    /// so (`remove_end`).
+    RecordUnreadable,
     /// No live `credentials` row for this user.
     UserNotFound,
 }
@@ -131,11 +131,9 @@ pub enum ApprovalRevocation {
     /// lapsed is revoked too, so it shows who closed it.
     Revoked(ApprovalRecord),
     /// The stored record could not be read; it moved to the history as
-    /// stored, and the account has no current record.
+    /// stored, with this revocation's who, when and why on it, and the
+    /// account has no current record.
     UnreadableCleared,
-    /// Nothing was written: the history is full (see
-    /// [`ApprovalGrant::HistoryFull`]).
-    HistoryFull,
     /// The account was not approved (nothing changed).
     NotApproved,
     /// No live `credentials` row for this user.
@@ -227,43 +225,90 @@ pub(super) fn approval_of_item(item: &HashMap<String, AttributeValue>) -> Option
 
 /// The approval state of an item. A record that cannot be read never fails
 /// the read: it is left out and counted, so the routes can still show the
-/// account and repair it.
-fn state_from_item(item: &HashMap<String, AttributeValue>) -> Result<ApprovalState, DynamoDBError> {
+/// account and repair it. A history that is not a list counts as one
+/// unreadable record.
+fn state_from_item(item: &HashMap<String, AttributeValue>) -> ApprovalState {
     let (current, current_unreadable) = match item.get(ATTR).map(from_attr) {
         None => (None, false),
         Some(Ok(r)) => (Some(r), false),
         Some(Err(_)) => (None, true),
     };
     let (mut history, mut history_unreadable) = (Vec::new(), 0);
-    if let Some(v) = item.get(HISTORY_ATTR) {
-        let list = v
-            .as_l()
-            .map_err(|_| DynamoDBError::Internal(format!("{HISTORY_ATTR} is not a list")))?;
-        for entry in list {
-            match from_attr(entry) {
-                Ok(r) => history.push(r),
-                Err(_) => history_unreadable += 1,
+    match item.get(HISTORY_ATTR) {
+        None => {}
+        Some(AttributeValue::L(list)) => {
+            for entry in list {
+                match from_attr(entry) {
+                    Ok(r) => history.push(r),
+                    Err(_) => history_unreadable += 1,
+                }
             }
         }
+        Some(_) => history_unreadable = 1,
     }
-    Ok(ApprovalState {
+    ApprovalState {
         current,
         history,
         current_unreadable,
         history_unreadable,
-    })
+    }
 }
 
-/// Records the history holds, readable or not.
-fn history_len(state: &ApprovalState) -> usize {
-    state.history.len() + state.history_unreadable
+/// The history after archiving `old`: the stored list (a stored value that
+/// is not a list becomes its first entry, so nothing is lost), then `old`,
+/// with the oldest entries dropped past [`APPROVAL_HISTORY_MAX`]. Returns
+/// the list and how many were dropped.
+fn archived(history: Option<&AttributeValue>, old: AttributeValue) -> (Vec<AttributeValue>, usize) {
+    let mut list = match history {
+        None => Vec::new(),
+        Some(AttributeValue::L(l)) => l.clone(),
+        Some(other) => vec![other.clone()],
+    };
+    list.push(old);
+    let dropped = list.len().saturating_sub(APPROVAL_HISTORY_MAX);
+    list.drain(..dropped);
+    (list, dropped)
 }
 
-/// The live row's record as stored, or `None` for no live row.
-type RawState = Option<(Option<AttributeValue>, ApprovalState)>;
+/// A stored record about to be archived because it cannot be read, with
+/// this revocation's fields unless it already carries a readable one.
+fn with_revocation(
+    stored: AttributeValue,
+    removed_by: &str,
+    removed_at: i64,
+    removal_reason: &str,
+) -> AttributeValue {
+    let mut m = match stored {
+        AttributeValue::M(m) => m,
+        other => HashMap::from([("stored".to_string(), other)]),
+    };
+    let revoked = m
+        .get("removed_at")
+        .and_then(|v| v.as_n().ok())
+        .is_some_and(|v| v.parse::<i64>().is_ok());
+    if !revoked {
+        m.insert("removed_by".to_string(), s(removed_by));
+        m.insert("removed_at".to_string(), n(removed_at));
+        m.insert("removal_reason".to_string(), s(removal_reason));
+    }
+    AttributeValue::M(m)
+}
+
+/// The live row's approval attributes as stored, beside their reading.
+struct Raw {
+    current: Option<AttributeValue>,
+    history: Option<AttributeValue>,
+    state: ApprovalState,
+}
+
+/// How many times a revocation tries before it reports a conflict. Only the
+/// clearing of an unreadable record can lose a race (to an approval that
+/// archives it first); the next try then revokes that approval in one write
+/// no approval can block.
+const REVOKE_ATTEMPTS: usize = 5;
 
 impl DynamoDBStore {
-    async fn read_publishing_approval(&self, user_id: &Uuid) -> Result<RawState, DynamoDBError> {
+    async fn read_publishing_approval(&self, user_id: &Uuid) -> Result<Option<Raw>, DynamoDBError> {
         let out = self
             .client
             .get_item()
@@ -280,7 +325,11 @@ impl DynamoDBStore {
         let Some(item) = out.item.filter(|i| !super::account::is_tombstone(i)) else {
             return Ok(None);
         };
-        Ok(Some((item.get(ATTR).cloned(), state_from_item(&item)?)))
+        Ok(Some(Raw {
+            current: item.get(ATTR).cloned(),
+            history: item.get(HISTORY_ATTR).cloned(),
+            state: state_from_item(&item),
+        }))
     }
 
     /// The account's approval state. `Ok(None)` when there is no live row.
@@ -292,29 +341,85 @@ impl DynamoDBStore {
         Ok(self
             .read_publishing_approval(user_id)
             .await?
-            .map(|(_, st)| st))
+            .map(|r| r.state))
+    }
+
+    /// One write that moves `old`, the current record as read, to the
+    /// history and sets the current record to `new` (or removes it),
+    /// conditional on both being as read, so no record is archived twice
+    /// or lost. A full history drops its oldest entries in the same write.
+    async fn archive_current(
+        &self,
+        user_id: &Uuid,
+        raw: &Raw,
+        archived_old: AttributeValue,
+        new: Option<AttributeValue>,
+    ) -> Result<(), DynamoDBError> {
+        let Some(old) = raw.current.clone() else {
+            return Err(DynamoDBError::Internal(format!("{ATTR} absent as read")));
+        };
+        let (list, dropped) = archived(raw.history.as_ref(), archived_old);
+        let mut cond = format!("{} AND #a = :cur", super::account::LIVE_ROW);
+        let mut req = self
+            .client
+            .update_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .expression_attribute_names("#a", ATTR)
+            .expression_attribute_names("#h", HISTORY_ATTR)
+            .expression_attribute_values(":cur", old)
+            .expression_attribute_values(":h", AttributeValue::L(list));
+        req = match &raw.history {
+            None => {
+                cond.push_str(" AND attribute_not_exists(#h)");
+                req
+            }
+            Some(h) => {
+                cond.push_str(" AND #h = :oh");
+                req.expression_attribute_values(":oh", h.clone())
+            }
+        };
+        req = match new {
+            Some(v) => req
+                .update_expression("SET #a = :new, #h = :h")
+                .expression_attribute_values(":new", v),
+            None => req.update_expression("SET #h = :h REMOVE #a"),
+        };
+        req.condition_expression(cond)
+            .send()
+            .await
+            .map_err(|e| classify(e, &self.credentials_table))?;
+        if dropped > 0 {
+            log::warn!(
+                "publishing approval of {user_id}: history at {APPROVAL_HISTORY_MAX} records, \
+                 the oldest {dropped} dropped"
+            );
+        }
+        Ok(())
     }
 
     /// Approve, as of `grant.granted_at`. A repeat with no end while an
     /// approval with no end holds keeps the first record. An approval with
-    /// no end over one in force that has an end is written only with
-    /// `remove_end`; without it nothing is written
-    /// ([`ApprovalGrant::WouldRemoveEnd`]). Any other approval is written:
-    /// over a revoked, lapsed, unreadable or still-holding record, which
-    /// moves to the history as stored in the same write, conditional on the
-    /// whole record still being the one read, so two approvals cannot both
-    /// archive it and none is lost.
+    /// no end over one in force that has an end, or over a record that
+    /// cannot be read, is written only with `remove_end`. Any other approval
+    /// is written: over a revoked, lapsed, unreadable or still-holding
+    /// record, which moves to the history as stored in the same write,
+    /// conditional on the whole record and the history being as read, so
+    /// two approvals cannot both archive it and none is lost.
     pub async fn grant_publishing_approval(
         &self,
         user_id: &Uuid,
         grant: &ApprovalRecord,
         remove_end: bool,
     ) -> Result<ApprovalGrant, DynamoDBError> {
-        let Some((raw, state)) = self.read_publishing_approval(user_id).await? else {
+        let Some(raw) = self.read_publishing_approval(user_id).await? else {
             return Ok(ApprovalGrant::UserNotFound);
         };
+        if raw.state.current_unreadable && grant.expires_at.is_none() && !remove_end {
+            return Ok(ApprovalGrant::RecordUnreadable);
+        }
         let now = grant.granted_at;
-        let replacing = match state.current.clone().filter(|r| r.is_active_at(now)) {
+        let replacing = match raw.state.current.clone().filter(|r| r.is_active_at(now)) {
             Some(cur) if cur.expires_at.is_none() && grant.expires_at.is_none() => {
                 return Ok(ApprovalGrant::AlreadyApproved(cur));
             }
@@ -323,55 +428,49 @@ impl DynamoDBStore {
             }
             held => held.is_some(),
         };
-        if raw.is_some() && history_len(&state) >= APPROVAL_HISTORY_MAX {
-            return Ok(ApprovalGrant::HistoryFull);
-        }
-        let req = self
-            .client
-            .update_item()
-            .table_name(&self.credentials_table)
-            .key("user_id", s(&user_id.to_string()))
-            .expression_attribute_names("#a", ATTR)
-            .expression_attribute_values(":new", to_attr(grant));
-        let req = match raw {
-            None => req
+        let written = match raw.current.clone() {
+            None => self
+                .client
+                .update_item()
+                .table_name(&self.credentials_table)
+                .key("user_id", s(&user_id.to_string()))
                 .update_expression("SET #a = :new")
                 .condition_expression(format!(
                     "{} AND attribute_not_exists(#a)",
                     super::account::LIVE_ROW
-                )),
-            Some(old) => req
-                .update_expression(
-                    "SET #a = :new, #h = list_append(if_not_exists(#h, :empty), :old)",
-                )
-                .condition_expression(format!("{} AND #a = :cur", super::account::LIVE_ROW))
-                .expression_attribute_names("#h", HISTORY_ATTR)
-                .expression_attribute_values(":empty", AttributeValue::L(Vec::new()))
-                .expression_attribute_values(":old", AttributeValue::L(vec![old.clone()]))
-                .expression_attribute_values(":cur", old),
+                ))
+                .expression_attribute_names("#a", ATTR)
+                .expression_attribute_values(":new", to_attr(grant))
+                .send()
+                .await
+                .map(|_| ())
+                .map_err(|e| classify(e, &self.credentials_table)),
+            Some(old) => {
+                self.archive_current(user_id, &raw, old, Some(to_attr(grant)))
+                    .await
+            }
         };
-        match req.send().await {
-            Ok(_) if replacing => Ok(ApprovalGrant::Replaced(grant.clone())),
-            Ok(_) => Ok(ApprovalGrant::Granted(grant.clone())),
-            Err(e) => match classify(e, &self.credentials_table) {
-                // Deleted, or the record changed since the read.
-                DynamoDBError::ConditionalConflict => {
-                    match self.read_publishing_approval(user_id).await? {
-                        None => Ok(ApprovalGrant::UserNotFound),
-                        Some(_) => Err(DynamoDBError::ConditionalConflict),
-                    }
+        match written {
+            Ok(()) if replacing => Ok(ApprovalGrant::Replaced(grant.clone())),
+            Ok(()) => Ok(ApprovalGrant::Granted(grant.clone())),
+            // Deleted, or the record changed since the read.
+            Err(DynamoDBError::ConditionalConflict) => {
+                match self.read_publishing_approval(user_id).await? {
+                    None => Ok(ApprovalGrant::UserNotFound),
+                    Some(_) => Err(DynamoDBError::ConditionalConflict),
                 }
-                other => Err(other),
-            },
+            }
+            Err(e) => Err(e),
         }
     }
 
     /// Revoke: the record gains who revoked it, when and why, and stays. A
-    /// record that lapsed is revoked too. A record that cannot be read
-    /// moves to the history as stored, leaving no current record.
-    /// Idempotent: an account without an approval in its current record is
-    /// `NotApproved`. Each write is conditional on the whole record read; a
-    /// concurrent change is read again, a few times.
+    /// record that lapsed is revoked too. The revocation is one write on
+    /// "a record without a revocation is there", so a concurrent approval
+    /// cannot make it fail: it revokes whichever record is current. A
+    /// record that cannot be read moves to the history as stored, with the
+    /// revocation's fields on it, leaving no current record. Idempotent: an
+    /// account without an unrevoked record is `NotApproved`.
     pub async fn revoke_publishing_approval(
         &self,
         user_id: &Uuid,
@@ -379,57 +478,63 @@ impl DynamoDBStore {
         removed_at: i64,
         removal_reason: &str,
     ) -> Result<ApprovalRevocation, DynamoDBError> {
-        for _ in 0..3 {
-            let Some((raw, state)) = self.read_publishing_approval(user_id).await? else {
-                return Ok(ApprovalRevocation::UserNotFound);
-            };
-            let Some(old) = raw else {
-                return Ok(ApprovalRevocation::NotApproved);
-            };
-            let req = self
+        for _ in 0..REVOKE_ATTEMPTS {
+            let result = self
                 .client
                 .update_item()
                 .table_name(&self.credentials_table)
                 .key("user_id", s(&user_id.to_string()))
-                .condition_expression(format!("{} AND #a = :cur", super::account::LIVE_ROW))
+                .update_expression("SET #a.#rb = :rb, #a.#ra = :ra, #a.#rr = :rr")
+                .condition_expression(format!(
+                    "{} AND attribute_exists(#a) AND attribute_not_exists(#a.#ra)",
+                    super::account::LIVE_ROW
+                ))
                 .expression_attribute_names("#a", ATTR)
-                .expression_attribute_values(":cur", old.clone());
-            let (req, outcome) = match state.current {
-                Some(r) if r.removed_at.is_some() => return Ok(ApprovalRevocation::NotApproved),
-                Some(r) => (
-                    req.update_expression("SET #a.#rb = :rb, #a.#ra = :ra, #a.#rr = :rr")
-                        .expression_attribute_names("#rb", "removed_by")
-                        .expression_attribute_names("#ra", "removed_at")
-                        .expression_attribute_names("#rr", "removal_reason")
-                        .expression_attribute_values(":rb", s(removed_by))
-                        .expression_attribute_values(":ra", n(removed_at))
-                        .expression_attribute_values(":rr", s(removal_reason)),
-                    ApprovalRevocation::Revoked(ApprovalRecord {
-                        removed_by: Some(removed_by.to_string()),
-                        removed_at: Some(removed_at),
-                        removal_reason: Some(removal_reason.to_string()),
-                        ..r
-                    }),
-                ),
-                None if history_len(&state) >= APPROVAL_HISTORY_MAX => {
-                    return Ok(ApprovalRevocation::HistoryFull);
+                .expression_attribute_names("#rb", "removed_by")
+                .expression_attribute_names("#ra", "removed_at")
+                .expression_attribute_names("#rr", "removal_reason")
+                .expression_attribute_values(":rb", s(removed_by))
+                .expression_attribute_values(":ra", n(removed_at))
+                .expression_attribute_values(":rr", s(removal_reason))
+                .return_values(ReturnValue::AllNew)
+                .send()
+                .await;
+            match result {
+                Ok(out) => {
+                    let stored = out.attributes.as_ref().and_then(|a| a.get(ATTR));
+                    match stored.map(from_attr) {
+                        Some(Ok(r)) => return Ok(ApprovalRevocation::Revoked(r)),
+                        // Revoked but unreadable: cleared below.
+                        Some(Err(_)) => {}
+                        None => {
+                            return Err(DynamoDBError::Internal(format!(
+                                "{ATTR} missing after its revocation was recorded"
+                            )));
+                        }
+                    }
                 }
-                None => (
-                    req.update_expression(
-                        "SET #h = list_append(if_not_exists(#h, :empty), :old) REMOVE #a",
-                    )
-                    .expression_attribute_names("#h", HISTORY_ATTR)
-                    .expression_attribute_values(":empty", AttributeValue::L(Vec::new()))
-                    .expression_attribute_values(":old", AttributeValue::L(vec![old])),
-                    ApprovalRevocation::UnreadableCleared,
-                ),
-            };
-            match req.send().await {
-                Ok(_) => return Ok(outcome),
                 Err(e) => match classify(e, &self.credentials_table) {
-                    DynamoDBError::ConditionalConflict => continue,
+                    DynamoDBError::ConditionalConflict => {}
                     other => return Err(other),
                 },
+            }
+            let Some(raw) = self.read_publishing_approval(user_id).await? else {
+                return Ok(ApprovalRevocation::UserNotFound);
+            };
+            let Some(stored) = raw.current.clone() else {
+                return Ok(ApprovalRevocation::NotApproved);
+            };
+            // The write was refused because no unrevoked record was there
+            // at that moment: an approval made since stands, as it would
+            // after a revocation.
+            if !raw.state.current_unreadable {
+                return Ok(ApprovalRevocation::NotApproved);
+            }
+            let archived = with_revocation(stored, removed_by, removed_at, removal_reason);
+            match self.archive_current(user_id, &raw, archived, None).await {
+                Ok(()) => return Ok(ApprovalRevocation::UnreadableCleared),
+                Err(DynamoDBError::ConditionalConflict) => continue,
+                Err(e) => return Err(e),
             }
         }
         Err(DynamoDBError::ConditionalConflict)
@@ -453,6 +558,24 @@ impl DynamoDBStore {
             .send()
             .await
             .expect("damage the approval");
+    }
+
+    /// Store `history` as the account's approval history, as it is.
+    pub(crate) async fn set_publishing_approval_history(
+        &self,
+        user_id: &Uuid,
+        history: AttributeValue,
+    ) {
+        self.client
+            .update_item()
+            .table_name(&self.credentials_table)
+            .key("user_id", s(&user_id.to_string()))
+            .update_expression("SET #h = :h")
+            .expression_attribute_names("#h", HISTORY_ATTR)
+            .expression_attribute_values(":h", history)
+            .send()
+            .await
+            .expect("set the history");
     }
 }
 
@@ -805,11 +928,150 @@ mod tests {
         }
     }
 
-    /// The history holds at most `APPROVAL_HISTORY_MAX` records: past it an
-    /// approval that would add one is refused and nothing changes. A
-    /// revocation adds none, so it still works.
+    /// The record's identity, whatever revocation it carries.
+    fn key(r: &ApprovalRecord) -> (String, i64) {
+        (r.granted_by.clone(), r.granted_at)
+    }
+
+    /// Revocations racing approvals: no revocation gives up or is lost, and
+    /// no approval is lost. Each approval written is kept exactly once, and
+    /// each revocation reported is on the record it names.
     #[tokio::test]
-    async fn a_full_history_refuses_another_record() {
+    async fn revocations_racing_approvals_never_give_up_or_lose_a_record() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let store = std::sync::Arc::new(store);
+        let id = new_user(&store).await;
+        let at = chrono::Utc::now().timestamp();
+        // Three approvers and three revokers, each in a loop, all at once.
+        let grants: Vec<_> = (0..3)
+            .map(|t| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let mut written = Vec::new();
+                    for k in 0..12 {
+                        let grant = ApprovalRecord {
+                            expires_at: Some(at + 86_400),
+                            ..approval(&format!("client:g{t}-{k}"), at)
+                        };
+                        match store.grant_publishing_approval(&id, &grant, false).await {
+                            Ok(ApprovalGrant::Granted(r) | ApprovalGrant::Replaced(r)) => {
+                                written.push(r)
+                            }
+                            Ok(other) => panic!("{other:?}"),
+                            Err(DynamoDBError::ConditionalConflict) => {}
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    written
+                })
+            })
+            .collect();
+        let revokes: Vec<_> = (0..3)
+            .map(|t| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let mut revoked = Vec::new();
+                    for k in 0..20 {
+                        match store
+                            .revoke_publishing_approval(
+                                &id,
+                                "client:mod",
+                                at + 1,
+                                &format!("T-{t}-{k}"),
+                            )
+                            .await
+                            .expect("a revocation never gives up")
+                        {
+                            ApprovalRevocation::Revoked(r) => revoked.push(r),
+                            ApprovalRevocation::NotApproved => {}
+                            other => panic!("{other:?}"),
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    revoked
+                })
+            })
+            .collect();
+        let mut written = Vec::new();
+        for t in grants {
+            written.extend(t.await.unwrap());
+        }
+        let mut revoked = Vec::new();
+        for t in revokes {
+            revoked.extend(t.await.unwrap());
+        }
+        assert!(!revoked.is_empty() && !written.is_empty());
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        let mut kept: Vec<_> = st.history.clone();
+        kept.extend(st.current.clone());
+        assert_eq!(
+            kept.len(),
+            written.len(),
+            "no approval lost or archived twice"
+        );
+        for r in &written {
+            assert_eq!(kept.iter().filter(|k| key(k) == key(r)).count(), 1, "{r:?}");
+        }
+        for r in &revoked {
+            let stored = kept
+                .iter()
+                .find(|k| key(k) == key(r))
+                .expect("revoked record kept");
+            assert_eq!(stored, r, "the revocation reported is the one stored");
+        }
+        // Once the approvals stop, a revocation always ends the current one.
+        store
+            .revoke_publishing_approval(&id, "client:mod", at + 2, "T-end")
+            .await
+            .unwrap();
+        assert!(!approved(&store, &id).await);
+    }
+
+    /// A lapsed approval is revoked like one in force: the record shows who
+    /// closed it.
+    #[tokio::test]
+    async fn a_lapsed_approval_is_revoked() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let id = new_user(&store).await;
+        let now = chrono::Utc::now().timestamp();
+        let lapsed = ApprovalRecord {
+            expires_at: Some(now - 10),
+            ..approval("client:ops", now - 100)
+        };
+        store
+            .grant_publishing_approval(&id, &lapsed, false)
+            .await
+            .unwrap();
+        match store
+            .revoke_publishing_approval(&id, "client:ops", now, "T-7")
+            .await
+            .unwrap()
+        {
+            ApprovalRevocation::Revoked(r) => {
+                assert_eq!(r.removed_at, Some(now));
+                assert_eq!(r.removal_reason.as_deref(), Some("T-7"));
+                assert_eq!(r.expires_at, Some(now - 10));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            store
+                .revoke_publishing_approval(&id, "client:ops", now + 1, "T-8")
+                .await
+                .unwrap(),
+            ApprovalRevocation::NotApproved
+        );
+    }
+
+    /// The history holds at most `APPROVAL_HISTORY_MAX` records, unreadable
+    /// ones counted: a change that would add one past it drops the oldest
+    /// in the same write, and nothing is refused.
+    #[tokio::test]
+    async fn a_full_history_drops_its_oldest_record() {
         let Some(store) = local_store() else {
             return;
         };
@@ -819,48 +1081,71 @@ mod tests {
             expires_at: Some(at + 86_400 + k),
             ..approval("client:ops", at + k)
         };
-        for k in 0..=APPROVAL_HISTORY_MAX as i64 {
-            let r = store
-                .grant_publishing_approval(&id, &dated(k), false)
-                .await
-                .unwrap();
-            assert!(
-                matches!(r, ApprovalGrant::Granted(_) | ApprovalGrant::Replaced(_)),
-                "{k}: {r:?}"
-            );
-        }
+        // A full history whose oldest entries cannot be read.
+        let mut entries = vec![AttributeValue::S("damaged".into()); 3];
+        entries.extend((0..APPROVAL_HISTORY_MAX as i64 - 3).map(|k| to_attr(&dated(k))));
+        store
+            .grant_publishing_approval(&id, &dated(500), false)
+            .await
+            .unwrap();
+        store
+            .set_publishing_approval_history(&id, AttributeValue::L(entries))
+            .await;
         let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
-        assert_eq!(st.history.len(), APPROVAL_HISTORY_MAX);
-        let last = st.current.clone();
+        assert_eq!(
+            (st.history.len(), st.history_unreadable),
+            (APPROVAL_HISTORY_MAX - 3, 3)
+        );
+
+        let next = dated(600);
         assert_eq!(
             store
-                .grant_publishing_approval(&id, &dated(1_000), false)
+                .grant_publishing_approval(&id, &next, false)
                 .await
                 .unwrap(),
-            ApprovalGrant::HistoryFull
+            ApprovalGrant::Replaced(next.clone())
         );
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(st.current, Some(next));
+        assert_eq!(
+            (st.history.len(), st.history_unreadable),
+            (APPROVAL_HISTORY_MAX - 2, 2),
+            "the oldest, unreadable, entry made room"
+        );
+        assert_eq!(st.history.last(), Some(&dated(500)));
+
+        // Clearing an unreadable record at the cap makes room the same way,
+        // and keeps who cleared it and why.
+        store.damage_publishing_approval_end(&id).await;
         assert_eq!(
             store
-                .get_publishing_approval(&id)
-                .await
-                .unwrap()
-                .unwrap()
-                .current,
-            last
-        );
-        assert!(matches!(
-            store
-                .revoke_publishing_approval(&id, "client:ops", at + 2_000, "T-9")
+                .revoke_publishing_approval(&id, "client:ops", at + 700, "T-9")
                 .await
                 .unwrap(),
-            ApprovalRevocation::Revoked(_)
-        ));
+            ApprovalRevocation::UnreadableCleared
+        );
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(st.current, None);
+        assert_eq!(
+            (st.history.len(), st.history_unreadable),
+            (APPROVAL_HISTORY_MAX - 2, 2)
+        );
+        assert!(approval_can_be_given_after(&store, &id, at + 800).await);
+    }
+
+    async fn approval_can_be_given_after(store: &DynamoDBStore, id: &Uuid, at: i64) -> bool {
+        let again = approval("client:ops", at);
+        store
+            .grant_publishing_approval(id, &again, false)
+            .await
+            .unwrap()
+            == ApprovalGrant::Granted(again)
     }
 
     /// A record whose end cannot be read grants nothing and does not stop
     /// the account's approval from being read, revoked or replaced: a
-    /// revocation moves it to the history as stored, and so does a new
-    /// approval.
+    /// revocation moves it to the history as stored with who revoked it and
+    /// why, and so does an approval that says whether it has an end.
     #[tokio::test]
     async fn an_unreadable_record_is_repaired_through_the_routes_calls() {
         let Some(store) = local_store() else {
@@ -872,7 +1157,7 @@ mod tests {
             ..approval("client:ops", at)
         };
 
-        // Revoked: it leaves the current record and is counted.
+        // Revoked: it leaves the current record, with the revocation on it.
         let id = new_user(&store).await;
         store
             .grant_publishing_approval(&id, &dated, false)
@@ -884,7 +1169,7 @@ mod tests {
         assert_eq!((st.current, st.current_unreadable), (None, true));
         assert_eq!(
             store
-                .revoke_publishing_approval(&id, "client:ops", at + 1, "T-3")
+                .revoke_publishing_approval(&id, "client:mod", at + 1, "T-3")
                 .await
                 .unwrap(),
             ApprovalRevocation::UnreadableCleared
@@ -894,6 +1179,19 @@ mod tests {
             (st.current, st.current_unreadable, st.history_unreadable),
             (None, false, 1)
         );
+        let raw = store.read_publishing_approval(&id).await.unwrap().unwrap();
+        let Some(AttributeValue::L(list)) = raw.history else {
+            panic!("history is a list");
+        };
+        let m = list[0].as_m().unwrap();
+        assert_eq!(m.get("removed_by"), Some(&s("client:mod")));
+        assert_eq!(m.get("removal_reason"), Some(&s("T-3")));
+        assert_eq!(m.get("removed_at"), Some(&n(at + 1)));
+        assert_eq!(
+            m.get("expires_at"),
+            Some(&s("not-a-number")),
+            "kept as stored"
+        );
         assert_eq!(
             store
                 .revoke_publishing_approval(&id, "client:ops", at + 2, "T-3")
@@ -901,26 +1199,28 @@ mod tests {
                 .unwrap(),
             ApprovalRevocation::NotApproved
         );
-        let again = approval("client:ops", at + 3);
-        assert_eq!(
-            store
-                .grant_publishing_approval(&id, &again, false)
-                .await
-                .unwrap(),
-            ApprovalGrant::Granted(again.clone())
-        );
+        assert!(approval_can_be_given_after(&store, &id, at + 3).await);
         assert!(approved(&store, &id).await);
 
-        // Replaced by a new approval directly.
+        // An approval over it must say whether it has an end: the stored
+        // one may have had one.
         let id = new_user(&store).await;
         store
             .grant_publishing_approval(&id, &dated, false)
             .await
             .unwrap();
         store.damage_publishing_approval_end(&id).await;
+        let again = approval("client:ops", at + 3);
         assert_eq!(
             store
                 .grant_publishing_approval(&id, &again, false)
+                .await
+                .unwrap(),
+            ApprovalGrant::RecordUnreadable
+        );
+        assert_eq!(
+            store
+                .grant_publishing_approval(&id, &again, true)
                 .await
                 .unwrap(),
             ApprovalGrant::Granted(again.clone())
@@ -928,6 +1228,128 @@ mod tests {
         let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
         assert_eq!(st.current, Some(again));
         assert_eq!((st.history.len(), st.history_unreadable), (0, 1));
+        let id2 = new_user(&store).await;
+        store
+            .grant_publishing_approval(&id2, &dated, false)
+            .await
+            .unwrap();
+        store.damage_publishing_approval_end(&id2).await;
+        let with_end = ApprovalRecord {
+            expires_at: Some(at + 3 + 86_400),
+            ..approval("client:ops", at + 3)
+        };
+        assert_eq!(
+            store
+                .grant_publishing_approval(&id2, &with_end, false)
+                .await
+                .unwrap(),
+            ApprovalGrant::Granted(with_end)
+        );
+    }
+
+    /// Revocations and approvals racing over unreadable records: each
+    /// unreadable record is archived exactly once, and no approval is lost.
+    #[tokio::test]
+    async fn clearing_an_unreadable_record_races_an_approval_safely() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let store = std::sync::Arc::new(store);
+        let id = new_user(&store).await;
+        let at = chrono::Utc::now().timestamp();
+        let mut written = Vec::new();
+        for round in 0..15 {
+            let dated = ApprovalRecord {
+                expires_at: Some(at + 86_400),
+                ..approval(&format!("client:d{round}"), at)
+            };
+            // A fresh record to damage: revoke whatever is current, then
+            // approve.
+            store
+                .revoke_publishing_approval(&id, "client:ops", at, "T-0")
+                .await
+                .unwrap();
+            if let ApprovalGrant::Granted(r) | ApprovalGrant::Replaced(r) = store
+                .grant_publishing_approval(&id, &dated, false)
+                .await
+                .unwrap()
+            {
+                written.push(r);
+            }
+            store.damage_publishing_approval_end(&id).await;
+            let grant = ApprovalRecord {
+                expires_at: Some(at + 86_400),
+                ..approval(&format!("client:n{round}"), at)
+            };
+            let g = {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    match store.grant_publishing_approval(&id, &grant, false).await {
+                        Ok(ApprovalGrant::Granted(r) | ApprovalGrant::Replaced(r)) => Some(r),
+                        Ok(other) => panic!("{other:?}"),
+                        Err(DynamoDBError::ConditionalConflict) => None,
+                        Err(e) => panic!("{e}"),
+                    }
+                })
+            };
+            let r = {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    store
+                        .revoke_publishing_approval(&id, "client:mod", at, "T-r")
+                        .await
+                        .expect("a revocation never gives up")
+                })
+            };
+            written.extend(g.await.unwrap());
+            r.await.unwrap();
+        }
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!(
+            st.history_unreadable, 15,
+            "each damaged record archived once"
+        );
+        let mut kept: Vec<_> = st.history.clone();
+        kept.extend(st.current.clone());
+        let damaged: Vec<_> = (0..15).map(|r| format!("client:d{r}")).collect();
+        for r in written.iter().filter(|r| !damaged.contains(&r.granted_by)) {
+            assert_eq!(kept.iter().filter(|k| key(k) == key(r)).count(), 1, "{r:?}");
+        }
+    }
+
+    /// A history that is not a list does not stop the routes: it reads as
+    /// one unreadable record, a revocation works, and an approval keeps the
+    /// stored value as the history's first entry.
+    #[tokio::test]
+    async fn a_history_that_is_not_a_list_is_kept_and_does_not_block() {
+        let Some(store) = local_store() else {
+            return;
+        };
+        let id = new_user(&store).await;
+        let at = chrono::Utc::now().timestamp();
+        store
+            .grant_publishing_approval(&id, &approval("client:ops", at), false)
+            .await
+            .unwrap();
+        store
+            .set_publishing_approval_history(&id, s("damaged"))
+            .await;
+        let st = store.get_publishing_approval(&id).await.unwrap().unwrap();
+        assert_eq!((st.history.len(), st.history_unreadable), (0, 1));
+        assert!(matches!(
+            store
+                .revoke_publishing_approval(&id, "client:ops", at + 1, "T-1")
+                .await
+                .unwrap(),
+            ApprovalRevocation::Revoked(_)
+        ));
+        assert!(approval_can_be_given_after(&store, &id, at + 2).await);
+        let raw = store.read_publishing_approval(&id).await.unwrap().unwrap();
+        let Some(AttributeValue::L(list)) = raw.history else {
+            panic!("the history is a list again");
+        };
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], s("damaged"));
     }
 
     #[tokio::test]

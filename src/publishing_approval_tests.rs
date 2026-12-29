@@ -1163,6 +1163,7 @@ async fn removing_an_end_must_be_asked_for() {
     assert_eq!(s, StatusCode::CREATED, "{dated}");
     let (s, v) = f.put(f.approve_body()).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "end_in_force", "{v}");
     assert_eq!(f.view().await["record"], dated["record"], "nothing written");
 
     for bad in [
@@ -1203,6 +1204,10 @@ async fn an_unreadable_end_is_shown_and_cleared_by_a_revocation() {
     assert_eq!(v["record_unreadable"], true, "{v}");
     assert_eq!(v["approved"], false);
     assert!(!f.publishes().await);
+    // It may have had an end: an approval over it must say whether it has.
+    let (s, v) = f.put(f.approve_body()).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "record_unreadable", "{v}");
 
     let (s, v) = send(
         &f.router(),
@@ -1220,4 +1225,48 @@ async fn an_unreadable_end_is_shown_and_cleared_by_a_revocation() {
     let (s, v) = f.approve_for(json!(30)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert!(f.publishes().await);
+}
+
+/// The caller is checked before the body: a request without a valid token
+/// gets 401 whatever its body, never a 422 naming the fields.
+#[tokio::test]
+async fn the_caller_is_checked_before_the_body() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    for method in ["PUT", "DELETE"] {
+        let (s, v) = send(
+            &f.router(),
+            req(method, f.uri(), None, Some(json!({"day": 90, "handle": 1}))),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method}: {v}");
+        let text = v.to_string();
+        assert!(!text.contains("day") && !text.contains("handle"), "{text}");
+    }
+}
+
+/// A lapsed approval is revoked through the route like one in force, and
+/// the record says who closed it.
+#[tokio::test]
+async fn a_lapsed_approval_is_revoked_through_the_route() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let (s, v) = f.approve_for(json!(30)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    f.lapse().await;
+    let (s, v) = send(
+        &f.router(),
+        req(
+            "DELETE",
+            f.uri(),
+            Some(&f.service_token(APPROVER)),
+            Some(json!({"reason": "SUP-4"})),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["record"]["removal_reason"], "SUP-4", "{v}");
+    assert!(v["record"]["expires_at"].is_i64(), "{v}");
 }

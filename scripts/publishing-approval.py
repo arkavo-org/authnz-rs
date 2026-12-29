@@ -22,12 +22,15 @@ before asking, and sends `no_end` so the server knows it is meant.
 After an approval the tool checks the server's answer: with `--days` the
 stored record must end exactly N days after it was granted. If it does not
 (a server from before end dates ignores `--days` and stores an approval
-with no end), the tool says so, tells you to revoke it, and exits with
-status 3.
+with no end), the tool says so, prints the full `revoke` command to run and
+exits with status 3. When the answer is an error or never comes, it reads
+the account again and checks what was stored; if it cannot tell, it says
+to run `show` and exits with status 4.
 
-`revoke` revokes an approval in force. A lapsed one grants nothing and is
-left as it is. A record the server cannot read is revoked too, which clears
-it.
+`revoke` revokes any record not yet revoked: one in force, one that lapsed
+(it grants nothing, but the record then says who closed it), and one the
+server cannot read, which it clears. Before rolling the server back below
+0.70.0, revoke every approval with a term, lapsed ones included.
 
 Each command signs in as an approving OIDC client (client_credentials),
 resolves the handle through `GET /admin/handles/:handle`, and shows what it
@@ -53,9 +56,11 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import urllib.error
@@ -192,25 +197,42 @@ def term(rec: dict, now: int) -> str:
     return f"ends at {when(end)}, in about {days} day{'s' if days != 1 else ''}"
 
 
-def approval_mismatch(status: int, view, days: int | None) -> str | None:
-    """Why the server's answer to an approval is not what was asked, or None."""
-    if not isinstance(view, dict):
-        return f"the answer was not an approval view (HTTP {status})"
-    rec = view.get("record")
+def record_mismatch(rec, days: int | None) -> str | None:
+    """Why a stored approval record is not the one asked for, or None."""
     if not isinstance(rec, dict):
-        return f"the answer carries no approval record (HTTP {status})"
+        return "there is no approval record"
     if days is None:
         if rec.get("expires_at") is not None:
             return f"the stored approval has an end date, at {when(rec.get('expires_at'))}"
         return None
-    if status != 201:
-        return f"the server answered HTTP {status}, not 201: it did not write an approval with an end"
     granted, end = rec.get("granted_at"), rec.get("expires_at")
     if end is None:
         return "the stored approval has NO END DATE: the server ignored --days"
     if not isinstance(granted, int) or end != granted + days * 86_400:
         return f"the stored approval ends at {when(end)}, not {days} days after it was granted"
     return None
+
+
+def approval_mismatch(status: int, view, days: int | None) -> str | None:
+    """Why the server's answer to an approval is not what was asked, or None."""
+    if not isinstance(view, dict):
+        return f"the answer was not an approval view (HTTP {status})"
+    if not isinstance(view.get("record"), dict):
+        return f"the answer carries no approval record (HTTP {status})"
+    if days is not None and status != 201:
+        return f"the server answered HTTP {status}, not 201: it did not write an approval with an end"
+    return record_mismatch(view.get("record"), days)
+
+
+def is_ours(rec, client_id: str, ticket: str, since: int) -> bool:
+    """Whether a stored record is the approval this run asked for."""
+    return (
+        isinstance(rec, dict)
+        and rec.get("granted_by") == f"client:{client_id}"
+        and rec.get("reason") == ticket
+        and isinstance(rec.get("granted_at"), int)
+        and rec["granted_at"] >= since - 5
+    )
 
 
 def show(view: dict) -> None:
@@ -333,14 +355,49 @@ def main() -> int:
     if args.command == "show":
         return 0
 
+    def command(name: str) -> str:
+        """The full command for `name` on this account, quoted for a shell."""
+        argv = ["python3", sys.argv[0], name, handle]
+        if name != "show":
+            argv += ["--ticket", args.ticket]
+        argv += ["--client", client_id, "--env-file", env_file, "--base-url", base]
+        return shlex.join(argv)
+
+    def uncertain(what: str, detail: str) -> int:
+        print(f"ERROR: {what}: {detail}.", file=sys.stderr)
+        print(
+            "The outcome is unknown. Check the account before doing anything else:\n"
+            f"    {command('show')}",
+            file=sys.stderr,
+        )
+        return 4
+
+    def send(method: str, body: dict):
+        """The answer, or None when none came (the connection failed)."""
+        try:
+            return api.call(method, path, body)
+        except (OSError, http.client.HTTPException) as e:
+            print(f"warning: no answer from the server ({type(e).__name__})", file=sys.stderr)
+            return None
+
+    def reread():
+        try:
+            status, again = api.call("GET", path)
+        except (OSError, http.client.HTTPException):
+            return None
+        return again if status == 200 and isinstance(again, dict) else None
+
     print()
     if args.command == "approve":
         rec = view.get("record") or {}
         held = bool(view.get("approved"))
+        unreadable = bool(view.get("record_unreadable"))
         if held and args.days is None and rec.get("expires_at") is None:
             print("already approved with no end date: nothing to do")
             return 0
-        removes_end = held and args.days is None and rec.get("expires_at") is not None
+        removes_end = args.days is None and (
+            unreadable or (held and rec.get("expires_at") is not None)
+        )
         if args.days is None:
             what = "with no end date"
         else:
@@ -351,6 +408,8 @@ def main() -> int:
             print(f"Approving replaces it with a new one {what}, starting now.")
             if removes_end:
                 print("That REMOVES its end date: it will hold until revoked.")
+        elif unreadable:
+            print(f"The stored record cannot be read. Approving replaces it with one {what}.")
         if not confirm(f"Approve {handle} to publish {what}? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")
             return 1
@@ -362,36 +421,75 @@ def main() -> int:
             body["days"] = args.days
         if removes_end:
             body["no_end"] = True
-        status, view = api.call("PUT", path, body)
-        if status not in (200, 201) or not isinstance(view, dict):
-            fail("approval", status, view)
-        wrong = approval_mismatch(status, view, args.days)
+        since = int(time.time())
+        answer = send("PUT", body)
+        if answer is not None and answer[0] in (200, 201) and isinstance(answer[1], dict):
+            status, view = answer
+            wrong = approval_mismatch(status, view, args.days)
+        else:
+            # A refusal is final; a server error or no answer may still
+            # have stored the approval, so read the account again.
+            if answer is not None and answer[0] < 500:
+                fail("approval", *answer)
+            got = "no answer" if answer is None else f"HTTP {answer[0]}"
+            view = reread()
+            if view is None:
+                return uncertain("approval", f"{got}, and the account could not be read again")
+            rec = view.get("record")
+            if not is_ours(rec, client_id, args.ticket, since):
+                print()
+                show(view)
+                print(f"\nERROR: the approval was not stored ({got}). Nothing changed.", file=sys.stderr)
+                return 1
+            print(f"warning: the server answered {got}, but the approval was stored", file=sys.stderr)
+            wrong = record_mismatch(rec, args.days)
         if wrong:
             print()
             show(view)
             print()
             print(f"ERROR: {wrong}.", file=sys.stderr)
             print(
-                f"The approval is NOT what you asked for. Revoke it now:\n"
-                f"    python3 scripts/publishing-approval.py revoke {handle} --ticket {args.ticket}\n"
-                f"then check the server's version before approving again.",
+                "The approval is NOT what you asked for. Revoke it now:\n"
+                f"    {command('revoke')}\n"
+                "then check the server's version before approving again.",
                 file=sys.stderr,
             )
             return 3
     else:
         rec = view.get("record") or {}
-        if not view.get("approved") and not view.get("record_unreadable"):
-            if rec and rec.get("removed_at") is None:
-                print(f"the approval {term(rec, int(time.time()))}: it grants nothing, nothing to revoke")
-            else:
-                print("not approved: nothing to revoke")
+        unreadable = bool(view.get("record_unreadable"))
+        if not unreadable and (not rec or rec.get("removed_at") is not None):
+            print("no approval that is not yet revoked: nothing to revoke")
             return 0
+        if unreadable:
+            print("The stored record cannot be read: revoking clears it.")
+        elif not view.get("approved"):
+            print(f"The approval {term(rec, int(time.time()))} and grants nothing;")
+            print("revoking records who closed it.")
         if not confirm(f"Revoke {handle}'s approval? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")
             return 1
-        status, view = api.call("DELETE", path, {"reason": args.ticket})
-        if status != 200 or not isinstance(view, dict):
-            fail("revocation", status, view)
+        answer = send("DELETE", {"reason": args.ticket})
+        if answer is not None and answer[0] == 200 and isinstance(answer[1], dict):
+            view = answer[1]
+        else:
+            if answer is not None and answer[0] < 500:
+                fail("revocation", *answer)
+            got = "no answer" if answer is None else f"HTTP {answer[0]}"
+            view = reread()
+            if view is None:
+                return uncertain("revocation", f"{got}, and the account could not be read again")
+            after = view.get("record") or {}
+            done = not view.get("record_unreadable") and (
+                not after or after.get("removed_at") is not None
+            )
+            if not done:
+                print()
+                show(view)
+                print(f"\nERROR: the revocation did not happen ({got}). Run it again:", file=sys.stderr)
+                print(f"    {command('revoke')}", file=sys.stderr)
+                return 4
+            print(f"warning: the server answered {got}, but the approval is revoked", file=sys.stderr)
     print()
     show(view)
     print()

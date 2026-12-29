@@ -738,9 +738,10 @@ pub const APPROVAL_REASON_MAX_LEN: usize = 64;
 /// The longest term a publishing approval may be given, in days (0.70.0). An
 /// approval given no term holds until revoked.
 pub const APPROVAL_MAX_DAYS: i64 = 366;
-/// The most records a publishing approval's history holds (0.70.0). Beyond
-/// it a change that would add one is refused, so no caller can grow the
-/// account row until its writes fail.
+/// The most records a publishing approval's history holds (0.70.0). A
+/// change that would add one past it drops the oldest in the same write, so
+/// no caller can grow the account row until its writes fail, and no
+/// approval or revocation is refused for it.
 pub const APPROVAL_HISTORY_MAX: usize = 100;
 pub const SUSPENSION_REPORT_ID_MAX_LEN: usize = 128;
 

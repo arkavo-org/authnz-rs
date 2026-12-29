@@ -47,7 +47,7 @@ use crate::market::MarketGrant;
 use crate::patreon::{Materialized, PatreonState};
 use axum::{
     Json,
-    extract::{Extension, Path},
+    extract::{Extension, Path, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -171,8 +171,14 @@ pub enum ApprovalError {
          or no_end: true to remove its end"
     )]
     WouldRemoveEnd,
-    #[error("The approval history is full; nothing was changed")]
-    HistoryFull,
+    #[error(
+        "The stored approval cannot be read: send days to approve with an end, \
+         or no_end: true to approve without one"
+    )]
+    RecordUnreadable,
+    /// The body did not parse, after the caller was checked.
+    #[error("{0}")]
+    Body(JsonRejection),
     #[error("Database error: {0}")]
     Database(Box<DynamoDBError>),
 }
@@ -194,11 +200,20 @@ impl IntoResponse for ApprovalError {
             ApprovalError::UserNotFound | ApprovalError::HandleNotFound => {
                 (StatusCode::NOT_FOUND, self.to_string()).into_response()
             }
+            // Each 409 names its case, so a caller can tell a retry from a
+            // request it must change.
             ApprovalError::Conflict
             | ApprovalError::WouldRemoveEnd
-            | ApprovalError::HistoryFull => {
-                (StatusCode::CONFLICT, self.to_string()).into_response()
+            | ApprovalError::RecordUnreadable => {
+                let code = match self {
+                    ApprovalError::Conflict => "changed_concurrently",
+                    ApprovalError::WouldRemoveEnd => "end_in_force",
+                    _ => "record_unreadable",
+                };
+                let body = serde_json::json!({"error": code, "message": self.to_string()});
+                (StatusCode::CONFLICT, Json(body)).into_response()
             }
+            ApprovalError::Body(rejection) => rejection.into_response(),
             ApprovalError::Database(e) => match *e {
                 DynamoDBError::TableNotExists(table) => (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -398,18 +413,20 @@ async fn view(
 /// the first record when the account is already approved with no end and no
 /// `days` is given (that record is kept); 400 for a handle that is not this
 /// account's, a reason that is not a ticket reference, no confirmation, a
-/// `days` out of range or `null`, or a `no_end` that is not `true`; 409 when
-/// the approval in force has an end and neither `days` nor `no_end` is
-/// sent, or the history is full; 422 for an unknown field; 404 for no live
-/// account.
+/// `days` out of range or `null`, or a `no_end` that is not `true`; 409
+/// `end_in_force` when the approval in force has an end and neither `days`
+/// nor `no_end` is sent, `record_unreadable` when the stored record cannot
+/// be read and neither is sent, `changed_concurrently` on a race; 422 for an
+/// unknown field (after the caller is checked); 404 for no live account.
 pub async fn put_publishing_approval(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<PatreonState>,
     headers: HeaderMap,
     Path(user_id): Path<Uuid>,
-    Json(req): Json<ApprovalRequest>,
+    body: Result<Json<ApprovalRequest>, JsonRejection>,
 ) -> Result<Response, ApprovalError> {
     let claims = require_approver(&app_state, &headers)?;
+    let Json(req) = body.map_err(ApprovalError::Body)?;
     let reason = ticket_reference(req.reason)?;
     let days = term_days(req.days.as_ref())?;
     let remove_end = match &req.no_end {
@@ -478,10 +495,7 @@ pub async fn put_publishing_approval(
             StatusCode::OK
         }
         ApprovalGrant::WouldRemoveEnd(_) => return Err(ApprovalError::WouldRemoveEnd),
-        ApprovalGrant::HistoryFull => {
-            error!("publishing approval: history full for user_id={user_id}");
-            return Err(ApprovalError::HistoryFull);
-        }
+        ApprovalGrant::RecordUnreadable => return Err(ApprovalError::RecordUnreadable),
         ApprovalGrant::UserNotFound => return Err(ApprovalError::UserNotFound),
     };
     Ok((status, Json(view(&app_state, &patreon, user_id).await?)).into_response())
@@ -495,9 +509,10 @@ pub async fn delete_publishing_approval(
     Extension(patreon): Extension<PatreonState>,
     headers: HeaderMap,
     Path(user_id): Path<Uuid>,
-    Json(req): Json<RevocationRequest>,
+    body: Result<Json<RevocationRequest>, JsonRejection>,
 ) -> Result<Json<ApprovalView>, ApprovalError> {
     let claims = require_approver(&app_state, &headers)?;
+    let Json(req) = body.map_err(ApprovalError::Body)?;
     let reason = ticket_reference(req.reason)?;
     match app_state
         .db_store
@@ -512,10 +527,6 @@ pub async fn delete_publishing_approval(
             "audit publishing_approval outcome=unreadable_cleared user_id={} removed_by={}",
             user_id, claims.sub
         ),
-        ApprovalRevocation::HistoryFull => {
-            error!("publishing approval: history full for user_id={user_id}");
-            return Err(ApprovalError::HistoryFull);
-        }
         ApprovalRevocation::NotApproved => info!(
             "audit publishing_approval outcome=not_approved user_id={} removed_by={}",
             user_id, claims.sub

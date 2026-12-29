@@ -536,8 +536,16 @@ No new variable, table or permission. An approval may carry an end
   exits with status 3.
 - **A rollback past 0.70.0 removes every term**: the older binary does not
   read `expires_at`, so every approval with a term holds until revoked, and
-  one that lapsed grants again. Before rolling back, revoke every approval
-  with a term, or fix forward instead.
+  one that lapsed grants again. Before rolling back, revoke every unrevoked
+  approval with a term, lapsed ones included (`revoke` acts on them), or
+  fix forward instead. No route lists them: the read-only scan that finds
+  their handles is in `docs/creator-publishing-entitlement.md`, under
+  "Rollback".
+- A `409` from the approval routes now carries a code
+  (`end_in_force`, `record_unreadable`, `changed_concurrently`). Approving
+  without `days` over an approval in force that has an end used to replace
+  it; it is now `409 end_in_force` until the caller sends `days` or
+  `no_end: true`.
 
 ### Systemd Service Setup
 

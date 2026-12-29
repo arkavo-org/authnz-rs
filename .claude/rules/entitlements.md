@@ -238,20 +238,33 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   approval made without it never lapses. The body is `deny_unknown_fields`
   (422) and `days: null` is 400 (`present`), so only an absent `days` means
   no end. Over an approval in force that has an end, no `days` is 409
-  unless the body says `"no_end": true` (`ApprovalGrant::WouldRemoveEnd`):
-  a caller unaware of terms never makes one endless by repeating itself.
+  `end_in_force` unless the body says `"no_end": true`
+  (`ApprovalGrant::WouldRemoveEnd`): a caller unaware of terms never makes
+  one endless by repeating itself; over an unreadable record likewise, 409
+  `record_unreadable`. Every 409 is `{error, message}` (`changed_concurrently`
+  for a race); the moderation caller in arkavo-rs treats any 409 as "look
+  it up again". The PUT and DELETE take the body as
+  `Result<Json<_>, JsonRejection>` and check the caller first, so a
+  request without a token is 401, never a 422 naming fields.
 - Storage follows the moderator role's (`db/publishing_approval.rs`): the
   current record, a revocation recorded on it, a re-approval moving the
   revoked, lapsed or replaced record to the history in the same conditional
-  write, on the **whole stored map** as read (`#a = :cur`): keyed on fields,
-  approvals in one second with one term archived one record twice and lost
-  another. The history holds at most `APPROVAL_HISTORY_MAX` (100); a write
-  that would add one past it is refused (`HistoryFull`, 409), a revocation
-  adds none. A record that cannot be read never fails the read: the view
-  says `record_unreadable` (`history_unreadable` counts the history's), it
-  grants nothing, and a revocation (`UnreadableCleared`) or an approval
-  moves it to the history as stored. A revocation reads first and writes on
-  the whole map too; a lapsed record is revoked like one in force.
+  write (`archive_current`), conditional on the **whole stored map** and
+  the **whole history** as read (`#a = :cur`, `#h = :oh` or absent): keyed
+  on fields, approvals in one second with one term archived one record
+  twice and lost another. The history is written whole: at
+  `APPROVAL_HISTORY_MAX` (100) the oldest entries are dropped in the same
+  write (warn log), never refused; a history that is not a list becomes its
+  first entry. **A revocation is one write no approval can block**
+  (`attribute_exists(#a) AND attribute_not_exists(#a.#ra)`, `ALL_NEW`): it
+  revokes whichever record is current, lapsed ones too; refused means none
+  unrevoked was there at that moment, so `NotApproved`. A record that
+  cannot be read never fails the read: the view says `record_unreadable`
+  (`history_unreadable` counts the history's), it grants nothing, and a
+  revocation (`UnreadableCleared`, the only path that retries,
+  `REVOKE_ATTEMPTS`) or an approval moves it to the history as stored, the
+  revocation's fields added (`with_revocation`). Stress tests race each
+  path (`db/publishing_approval.rs`).
   A repeat with no end over a holding record with no end keeps it
   (`AlreadyApproved`, 200); any other approval over a holding record
   replaces it (`Replaced`, 201). **The row is
@@ -262,10 +275,14 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   could not be asked), the suspension and what a mint now carries.
 - `scripts/publishing-approval.py` checks the `PUT`'s answer: with `--days`
   it must be 201 with `expires_at` = `granted_at` + days × 86,400, else an
-  error naming the `revoke` and exit 3 (an older server ignores `days`).
-  Tested against a stub server by `scripts/test_publishing_approval.py`
-  (CI). **A rollback past 0.70.0 makes every dated approval endless and
-  lapsed ones grant again**: revoke them first, or fix forward.
+  error with the full quoted `revoke` command and exit 3 (an older server
+  ignores `days`). A 5xx or no answer re-reads the account (exit 4 when it
+  cannot tell). `revoke` acts on any unrevoked record, lapsed and
+  unreadable included. Tested against a stub server by
+  `scripts/test_publishing_approval.py` (CI). **A rollback past 0.70.0
+  makes every dated approval endless and lapsed ones grant again**: revoke
+  them first (the contract's Rollback paragraph has the read-only scan
+  that finds them), or fix forward.
 
 ## moderator.rs: The moderator role (#182)
 
