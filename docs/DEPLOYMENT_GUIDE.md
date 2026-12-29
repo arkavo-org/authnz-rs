@@ -524,6 +524,21 @@ delegation in force keeps minting and its owner renews it as before.
   But it knows no agreement, so after a rollback every authorize counts as
   under `log`: prefer a fixed release to a rollback.
 
+#### Publishing approval terms (0.70.0)
+
+No new variable, table or permission. An approval may carry an end
+(`expires_at` on the `credentials` row's `publishing_approval` map); see
+`docs/creator-publishing-entitlement.md`, "Publishing approval".
+
+- **Deploy the server before using `--days`.** Against a server from before
+  0.70.0, `scripts/publishing-approval.py approve --days N` stores an
+  approval with no end; the tool detects it, prints the `revoke` to run and
+  exits with status 3.
+- **A rollback past 0.70.0 removes every term**: the older binary does not
+  read `expires_at`, so every approval with a term holds until revoked, and
+  one that lapsed grants again. Before rolling back, revoke every approval
+  with a term, or fix forward instead.
+
 ### Systemd Service Setup
 
 > **Not the live deployment.** `identity.arkavo.net` runs on macOS, where there

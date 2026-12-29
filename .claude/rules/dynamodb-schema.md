@@ -121,11 +121,12 @@ paths:
   `removed_at`, and the mint's time is before `expires_at` when there is
   one (an unreadable `expires_at` is not held). Written like `moderator`:
   one conditional `UpdateItem` on `LIVE_ROW AND attribute_not_exists`, or
-  over an existing record on its `granted_at`, `removed_at` and
-  `expires_at` (each equal, or absent as read), appending it to
-  **publishing_approval_history** (List of Map, oldest first) in the same
-  write; revoked by `SET` of the removal fields on `LIVE_ROW AND
-  attribute_exists AND attribute_not_exists(removed_at)`. Read in
+  over an existing record on the whole map as read (`#a = :cur`),
+  appending it to **publishing_approval_history** (List of Map, oldest
+  first, at most `APPROVAL_HISTORY_MAX` 100) in the same write; revoked by
+  `SET` of the removal fields, on the whole map as read too. An unreadable
+  record is not an error for the view: a revocation moves it to the
+  history as stored and `REMOVE`s it. Read in
   `get_publishing_state` (`PublishingState::approval`, asked through
   `approved_at(now)`). Never deleted by a request; the tombstone drops both
   (`db/publishing_approval.rs`).

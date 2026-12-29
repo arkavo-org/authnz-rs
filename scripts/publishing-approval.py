@@ -15,7 +15,19 @@ letters, digits or `. _ : # / -`. Never an email address or a sentence.
 granting by itself then, with nothing to run. Without it the approval holds
 until revoked. Approving again with `--days` before the end replaces the
 term with a new one starting now; after the end it approves afresh. Either
-way the earlier record is kept in the history.
+way the earlier record is kept in the history. Approving without `--days`
+over an approval in force that has an end removes the end: the tool says so
+before asking, and sends `no_end` so the server knows it is meant.
+
+After an approval the tool checks the server's answer: with `--days` the
+stored record must end exactly N days after it was granted. If it does not
+(a server from before end dates ignores `--days` and stores an approval
+with no end), the tool says so, tells you to revoke it, and exits with
+status 3.
+
+`revoke` revokes an approval in force. A lapsed one grants nothing and is
+left as it is. A record the server cannot read is revoked too, which clears
+it.
 
 Each command signs in as an approving OIDC client (client_credentials),
 resolves the handle through `GET /admin/handles/:handle`, and shows what it
@@ -164,19 +176,41 @@ def when(t) -> str:
 
 
 def term(rec: dict, now: int) -> str:
-    """The approval's end in plain words."""
+    """The approval's end, as a clause after "The approval"."""
     end = rec.get("expires_at")
     if end is None:
-        return "no end date: it holds until revoked"
+        return "has no end date: it holds until revoked"
     if not isinstance(end, int):
-        return "an unreadable end date"
-    day = when(end)[:10]
+        return "has an end date this tool cannot read"
     if end <= now:
-        return f"ended on {day}"
-    left = (end - now) // 86_400
-    if left == 0:
-        return f"ends on {day}, in less than a day"
-    return f"ends on {day}, {left} day{'s' if left != 1 else ''} left"
+        return f"ended at {when(end)}"
+    left = end - now
+    if left < 86_400:
+        return f"ends at {when(end)}, in less than a day"
+    # Rounded to the nearest day, so a term of 90 days reads 90 just after.
+    days = (left + 43_200) // 86_400
+    return f"ends at {when(end)}, in about {days} day{'s' if days != 1 else ''}"
+
+
+def approval_mismatch(status: int, view, days: int | None) -> str | None:
+    """Why the server's answer to an approval is not what was asked, or None."""
+    if not isinstance(view, dict):
+        return f"the answer was not an approval view (HTTP {status})"
+    rec = view.get("record")
+    if not isinstance(rec, dict):
+        return f"the answer carries no approval record (HTTP {status})"
+    if days is None:
+        if rec.get("expires_at") is not None:
+            return f"the stored approval has an end date, at {when(rec.get('expires_at'))}"
+        return None
+    if status != 201:
+        return f"the server answered HTTP {status}, not 201: it did not write an approval with an end"
+    granted, end = rec.get("granted_at"), rec.get("expires_at")
+    if end is None:
+        return "the stored approval has NO END DATE: the server ignored --days"
+    if not isinstance(granted, int) or end != granted + days * 86_400:
+        return f"the stored approval ends at {when(end)}, not {days} days after it was granted"
+    return None
 
 
 def show(view: dict) -> None:
@@ -199,17 +233,22 @@ def show(view: dict) -> None:
         )
         print(line)
         if rec.get("removed_at") is None:
-            print(f"             {term(rec, now)}")
+            print(f"             it {term(rec, now)}")
         else:
             print(
                 f"             revoked by {rec.get('removed_by')} at {when(rec.get('removed_at'))}"
                 f" (ticket {rec.get('removal_reason')})"
             )
+    elif view.get("record_unreadable"):
+        print("approval:    UNREADABLE: a record is stored that the server cannot read")
+        print("             it grants nothing; revoke to clear it")
     else:
         print("approval:    none")
     history = view.get("history") or []
-    if history:
-        print(f"history:     {len(history)} earlier record(s)")
+    unreadable = view.get("history_unreadable") or 0
+    if history or unreadable:
+        extra = f", {unreadable} unreadable" if unreadable else ""
+        print(f"history:     {len(history)} earlier record(s){extra}")
     sources = view.get("sources") or {}
     shown = ", ".join(
         f"{k}={'unknown' if v is None else ('yes' if v else 'no')}" for k, v in sources.items()
@@ -301,14 +340,17 @@ def main() -> int:
         if held and args.days is None and rec.get("expires_at") is None:
             print("already approved with no end date: nothing to do")
             return 0
+        removes_end = held and args.days is None and rec.get("expires_at") is not None
         if args.days is None:
             what = "with no end date"
         else:
             end = int(time.time()) + args.days * 86_400
-            what = f"for {args.days} day{'s' if args.days != 1 else ''}, until {when(end)[:10]}"
+            what = f"for {args.days} day{'s' if args.days != 1 else ''}, until {when(end)}"
         if held:
             print(f"The current approval {term(rec, int(time.time()))}.")
             print(f"Approving replaces it with a new one {what}, starting now.")
+            if removes_end:
+                print("That REMOVES its end date: it will hold until revoked.")
         if not confirm(f"Approve {handle} to publish {what}? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")
             return 1
@@ -318,12 +360,31 @@ def main() -> int:
         body = {"handle": handle, "reason": args.ticket, "adult_confirmed": True}
         if args.days is not None:
             body["days"] = args.days
+        if removes_end:
+            body["no_end"] = True
         status, view = api.call("PUT", path, body)
         if status not in (200, 201) or not isinstance(view, dict):
             fail("approval", status, view)
+        wrong = approval_mismatch(status, view, args.days)
+        if wrong:
+            print()
+            show(view)
+            print()
+            print(f"ERROR: {wrong}.", file=sys.stderr)
+            print(
+                f"The approval is NOT what you asked for. Revoke it now:\n"
+                f"    python3 scripts/publishing-approval.py revoke {handle} --ticket {args.ticket}\n"
+                f"then check the server's version before approving again.",
+                file=sys.stderr,
+            )
+            return 3
     else:
-        if not view.get("approved"):
-            print("not approved: nothing to revoke")
+        rec = view.get("record") or {}
+        if not view.get("approved") and not view.get("record_unreadable"):
+            if rec and rec.get("removed_at") is None:
+                print(f"the approval {term(rec, int(time.time()))}: it grants nothing, nothing to revoke")
+            else:
+                print("not approved: nothing to revoke")
             return 0
         if not confirm(f"Revoke {handle}'s approval? Type the handle to confirm: ", handle):
             print("not confirmed: nothing changed")

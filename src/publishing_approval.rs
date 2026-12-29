@@ -25,7 +25,10 @@
 //! [`APPROVAL_MAX_DAYS`](crate::constants::APPROVAL_MAX_DAYS), gives the
 //! approval an end that many days after it is granted; every mint compares
 //! the end with its own time, so the approval lapses by itself. Without
-//! `days` it holds until revoked.
+//! `days` it holds until revoked. Over an approval in force that has an
+//! end, an approval without one must say so (`"no_end": true`), so a caller
+//! that does not know about ends cannot remove one by repeating its usual
+//! request.
 //!
 //! Every approval and revocation is recorded on the `credentials` row
 //! (`db/publishing_approval.rs`: who, when, why; a revocation is kept). That
@@ -72,18 +75,36 @@ pub(crate) fn approval_client_ids(raw: Option<String>) -> Vec<String> {
 }
 
 /// Body of `PUT`. Each field is optional here so a missing one is a 400
-/// naming it, not the extractor's 422.
+/// naming it, not the extractor's 422. An unknown field is refused (the
+/// extractor's 422), so a misspelt `days` never stores an approval without
+/// an end.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApprovalRequest {
     pub handle: Option<String>,
     pub reason: Option<String>,
     pub adult_confirmed: Option<bool>,
-    /// The approval's term in days from now; absent for no end.
+    /// The approval's term in days from now. Absent: no end. Present, it
+    /// must be a number in range; `null` is refused.
+    #[serde(default, deserialize_with = "present")]
     pub days: Option<serde_json::Value>,
+    /// `true`: no end is meant, also over an approval in force that has one.
+    #[serde(default, deserialize_with = "present")]
+    pub no_end: Option<serde_json::Value>,
+}
+
+/// A field that is present, whatever its value: `null` included, so only an
+/// absent field reads as `None`.
+fn present<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// Body of `DELETE`.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevocationRequest {
     pub reason: Option<String>,
 }
@@ -109,11 +130,22 @@ pub struct ApprovalView {
     pub record: Option<ApprovalRecord>,
     /// Earlier records, oldest first.
     pub history: Vec<ApprovalRecord>,
+    /// A current record is stored but cannot be read; it grants nothing. A
+    /// new approval or a revocation moves it to the history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub record_unreadable: bool,
+    /// History records that cannot be read, left out of `history`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub history_unreadable: usize,
     pub sources: Sources,
     pub suspended: bool,
     /// What a token minted now carries: `true` or `false`, or `null` when no
     /// source grants and one could not be checked.
     pub publishing: Option<bool>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +166,13 @@ pub enum ApprovalError {
     HandleNotFound,
     #[error("Publishing approval changed concurrently; retry")]
     Conflict,
+    #[error(
+        "The approval in force has an end date: send days to give it a new end, \
+         or no_end: true to remove its end"
+    )]
+    WouldRemoveEnd,
+    #[error("The approval history is full; nothing was changed")]
+    HistoryFull,
     #[error("Database error: {0}")]
     Database(Box<DynamoDBError>),
 }
@@ -155,7 +194,11 @@ impl IntoResponse for ApprovalError {
             ApprovalError::UserNotFound | ApprovalError::HandleNotFound => {
                 (StatusCode::NOT_FOUND, self.to_string()).into_response()
             }
-            ApprovalError::Conflict => (StatusCode::CONFLICT, self.to_string()).into_response(),
+            ApprovalError::Conflict
+            | ApprovalError::WouldRemoveEnd
+            | ApprovalError::HistoryFull => {
+                (StatusCode::CONFLICT, self.to_string()).into_response()
+            }
             ApprovalError::Database(e) => match *e {
                 DynamoDBError::TableNotExists(table) => (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -202,10 +245,10 @@ pub(crate) fn ticket_reference(raw: Option<String>) -> Result<String, ApprovalEr
     }
 }
 
-/// The approval's term: `None` for no end, otherwise a whole number of days
-/// from 1 to [`APPROVAL_MAX_DAYS`].
+/// The approval's term: `None` for no end (the field absent), otherwise a
+/// whole number of days from 1 to [`APPROVAL_MAX_DAYS`]. `null` is refused.
 pub(crate) fn term_days(raw: Option<&serde_json::Value>) -> Result<Option<i64>, ApprovalError> {
-    let Some(v) = raw.filter(|v| !v.is_null()) else {
+    let Some(v) = raw else {
         return Ok(None);
     };
     match v.as_i64() {
@@ -340,6 +383,8 @@ async fn view(
         approved: approval.is_approved_at(now),
         record: approval.current,
         history: approval.history,
+        record_unreadable: approval.current_unreadable,
+        history_unreadable: approval.history_unreadable,
         sources,
         suspended,
         publishing,
@@ -347,13 +392,16 @@ async fn view(
 }
 
 /// `PUT /admin/users/:id/publishing-approval` `{"handle", "reason",
-/// "adult_confirmed": true, "days"?}`: approve, until revoked or for `days`
-/// from now. 201 with the new record, also when it replaces one still in
-/// force (an extension, or a change to or from no end); 200 with the first
-/// record when the account is already approved with no end and no `days` is
-/// given (that record is kept); 400 for a handle that is not this
-/// account's, a reason that is not a ticket reference, no confirmation or a
-/// `days` out of range; 404 for no live account.
+/// "adult_confirmed": true, "days"?, "no_end"?}`: approve, until revoked or
+/// for `days` from now. 201 with the new record, also when it replaces one
+/// still in force (an extension, or a change to or from no end); 200 with
+/// the first record when the account is already approved with no end and no
+/// `days` is given (that record is kept); 400 for a handle that is not this
+/// account's, a reason that is not a ticket reference, no confirmation, a
+/// `days` out of range or `null`, or a `no_end` that is not `true`; 409 when
+/// the approval in force has an end and neither `days` nor `no_end` is
+/// sent, or the history is full; 422 for an unknown field; 404 for no live
+/// account.
 pub async fn put_publishing_approval(
     Extension(app_state): Extension<AppState>,
     Extension(patreon): Extension<PatreonState>,
@@ -364,6 +412,20 @@ pub async fn put_publishing_approval(
     let claims = require_approver(&app_state, &headers)?;
     let reason = ticket_reference(req.reason)?;
     let days = term_days(req.days.as_ref())?;
+    let remove_end = match &req.no_end {
+        None => false,
+        Some(serde_json::Value::Bool(true)) if days.is_none() => true,
+        Some(serde_json::Value::Bool(true)) => {
+            return Err(ApprovalError::BadRequest(
+                "send either days or no_end, not both".into(),
+            ));
+        }
+        Some(_) => {
+            return Err(ApprovalError::BadRequest(
+                "no_end must be true, or absent".into(),
+            ));
+        }
+    };
     if req.adult_confirmed != Some(true) {
         return Err(ApprovalError::BadRequest(
             "adult_confirmed must be true: the approver confirms the person is 18 or older".into(),
@@ -389,7 +451,7 @@ pub async fn put_publishing_approval(
     };
     let status = match app_state
         .db_store
-        .grant_publishing_approval(&user_id, &grant)
+        .grant_publishing_approval(&user_id, &grant, remove_end)
         .await?
     {
         outcome @ (ApprovalGrant::Granted(_) | ApprovalGrant::Replaced(_)) => {
@@ -414,6 +476,11 @@ pub async fn put_publishing_approval(
                 user_id, claims.sub, existing.granted_by
             );
             StatusCode::OK
+        }
+        ApprovalGrant::WouldRemoveEnd(_) => return Err(ApprovalError::WouldRemoveEnd),
+        ApprovalGrant::HistoryFull => {
+            error!("publishing approval: history full for user_id={user_id}");
+            return Err(ApprovalError::HistoryFull);
         }
         ApprovalGrant::UserNotFound => return Err(ApprovalError::UserNotFound),
     };
@@ -441,6 +508,14 @@ pub async fn delete_publishing_approval(
             "audit publishing_approval outcome=revoked user_id={} removed_by={} granted_by={} granted_at={}",
             user_id, claims.sub, record.granted_by, record.granted_at
         ),
+        ApprovalRevocation::UnreadableCleared => info!(
+            "audit publishing_approval outcome=unreadable_cleared user_id={} removed_by={}",
+            user_id, claims.sub
+        ),
+        ApprovalRevocation::HistoryFull => {
+            error!("publishing approval: history full for user_id={user_id}");
+            return Err(ApprovalError::HistoryFull);
+        }
         ApprovalRevocation::NotApproved => info!(
             "audit publishing_approval outcome=not_approved user_id={} removed_by={}",
             user_id, claims.sub

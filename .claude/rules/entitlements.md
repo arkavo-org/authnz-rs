@@ -235,11 +235,23 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
   free text lands on the row. `adult_confirmed` must be `true` and is stored.
   `days` (`term_days`: 1 to `APPROVAL_MAX_DAYS`, 366) sets `expires_at` =
   `granted_at` + days × 86,400; absent is no end, as before 0.70.0, so an
-  approval made without it never lapses.
+  approval made without it never lapses. The body is `deny_unknown_fields`
+  (422) and `days: null` is 400 (`present`), so only an absent `days` means
+  no end. Over an approval in force that has an end, no `days` is 409
+  unless the body says `"no_end": true` (`ApprovalGrant::WouldRemoveEnd`):
+  a caller unaware of terms never makes one endless by repeating itself.
 - Storage follows the moderator role's (`db/publishing_approval.rs`): the
   current record, a revocation recorded on it, a re-approval moving the
   revoked, lapsed or replaced record to the history in the same conditional
-  write (on the read record's `granted_at`, `removed_at` and `expires_at`).
+  write, on the **whole stored map** as read (`#a = :cur`): keyed on fields,
+  approvals in one second with one term archived one record twice and lost
+  another. The history holds at most `APPROVAL_HISTORY_MAX` (100); a write
+  that would add one past it is refused (`HistoryFull`, 409), a revocation
+  adds none. A record that cannot be read never fails the read: the view
+  says `record_unreadable` (`history_unreadable` counts the history's), it
+  grants nothing, and a revocation (`UnreadableCleared`) or an approval
+  moves it to the history as stored. A revocation reads first and writes on
+  the whole map too; a lapsed record is revoked like one in force.
   A repeat with no end over a holding record with no end keeps it
   (`AlreadyApproved`, 200); any other approval over a holding record
   replaces it (`Replaced`, 201). **The row is
@@ -248,6 +260,12 @@ Contract: [docs/creator-publishing-entitlement.md](docs/creator-publishing-entit
 - The view (`GET`, and the answer of `PUT` and `DELETE`) shows every
   source's state beside the approval (`patreon`/`market` `null` when they
   could not be asked), the suspension and what a mint now carries.
+- `scripts/publishing-approval.py` checks the `PUT`'s answer: with `--days`
+  it must be 201 with `expires_at` = `granted_at` + days × 86,400, else an
+  error naming the `revoke` and exit 3 (an older server ignores `days`).
+  Tested against a stub server by `scripts/test_publishing_approval.py`
+  (CI). **A rollback past 0.70.0 makes every dated approval endless and
+  lapsed ones grant again**: revoke them first, or fix forward.
 
 ## moderator.rs: The moderator role (#182)
 
